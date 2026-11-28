@@ -1,7 +1,7 @@
 # c2scope: see inside the MSVC back end while it compiles
 
 Tools that look inside Microsoft's C++ back end (`c2.dll`) while it compiles your source, so that matching a
-decompiled function becomes prediction instead of guessing. Five compilers are supported, each as one exact build
+decompiled function becomes prediction instead of guessing. Six compilers are supported, each as one exact build
 of `c2.dll` (setup checks its SHA-256):
 
 | product | also called | `cl.exe` | `c2.dll` | option | used by |
@@ -11,6 +11,7 @@ of `c2.dll` (setup checks its SHA-256):
 | Visual Studio 2005 SP1 | VC8, MSVC 2005 | 14.00.50727.762 | the same | default | Fallout 3 |
 | Visual Studio 2008 SP1 | VC9, MSVC 2008 | 15.00.30729.1 | the same | `--c2 15.00` | Spore |
 | Visual Studio 2012 Update 4, x86_amd64 (64-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same | `--c2 17.00` | x64 targets |
+| Xbox 360 XDK 2.0.9328 (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
 
 **Looking for "VC7"?** VC7.1 (Visual Studio .NET 2003) is supported: use `--c2 13.10`. Not supported, because their
 `c2.dll` is a different build (setup refuses it):
@@ -101,7 +102,7 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 | `c2trace.py scratch` | scratch-register picks with the rotation cursor, mapped to listing offsets | docs/c2/regalloc.md §6 |
 | `c2trace.py il` | IL dump at any pass | docs/c2/il*.md |
 | `c2trace.py regmap` | which register each variable should have, from the original's code (inverse constraints) | tracer.md |
-| `tools/c2rs/crates/rasim` | Rust model of c2's priority formula and colouring order: `check`, `order`, `blocks`, `need` | tracer.md |
+| `tools/c2rs` (`c2scope`) | the Rust engine: `c2scope rasim` (c2's priority formula and colouring order: `check`, `order`, `blocks`, `need`; also as `rasim`), and the fast paths of symkeys, slots, the schedulers, NColor and the trace reader | tools/c2rs/README.md |
 | `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
 | `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs | docs/c2/ncolor.md |
 | `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |
@@ -122,6 +123,25 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 
 Worked example: `docs/c2/frontend.md`, "Applied to 0x008e7d40", is the full story of a Fallout 3 function that
 went from 98 differing instructions to byte-exact, and `helpersweep` finds that match automatically in 11 compiles.
+
+## The Rust engine (`c2scope`)
+
+The models that searches run thousands of times are also written in Rust, in one Cargo workspace (`tools/c2rs`) that
+builds one program, `c2scope`, with a subcommand per model: `rasim` (register allocation), `symkeys` (symbol keys and
+the commutative operand sorts: `keys`, `whatif`, `levers`, `compare`), `slots` (the stack-frame packer), `sched` and
+`sched17` (the schedulers), `ncolsim` (the x64 allocator NColor), `trace` (reading the tracer's logs) and `metrics`
+(the edit distances x64 comparisons use). Setup builds it; to rebuild after an update:
+
+```sh
+cargo build --release --manifest-path tools/c2rs/Cargo.toml
+```
+
+You rarely call it directly: `symkeys.py`, `c2slots.py`, `slotwant.py`, `c2sched.py`, `c2sched17.py`, `schedwant.py`,
+`ncolsim.py`, `c2trace.py` and `x64metrics.py` use it when it is built and fall back to their own Python code when it
+is not (or with `C2SCOPE_PY=1`); the output is the same either way, which the tests check case by case
+(`tests/*_rs_diff.py`). What it changes is speed, mostly in searches: `symkeys whatif --batch` 25-34x faster,
+`levers` 15-65x (a 58-minute search takes 53 s), `schedwant --depth 2` up to 37x, reading a large trace about 4x.
+tools/c2rs/README.md lists what each crate covers.
 
 ## Lift a function from a binary
 
@@ -156,7 +176,7 @@ uv run python tools/lift2il64.py check 1401234560 --binary game.exe --flags /O2,
 On 1,000 functions of a retail x64 game, 51% recompile byte-identical: 82% of the ones up to 32 bytes and 14% of
 those between 129 and 256 bytes. docs/c2/lift2il64.md has the details.
 
-## Xbox 360 (PowerPC): the XDK 9328 compiler
+## Xbox 360 (PowerPC): setting up the XDK 9328 compiler
 
 The tracer also runs inside the Xbox 360 cross compiler of XDK 2.0.9328 (cl 15.00.8153, the VS2008 compiler with a
 PowerPC back end; build `xbox360`). Extract the XDK installer (`7z x XDKSetupXenon9328.exe`, nothing is run), then:
