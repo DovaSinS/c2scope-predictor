@@ -6,7 +6,8 @@ usage: uv run python tests/symkeys_rs_diff.py [--quick] [--export FILE.json --c2
                                               [--match REF.json] [--no-sites]] [-v]
 
 Default (and --quick): the fixtures tests/data/symkeys17/symkeys.json (cl 17.00 x64) with
-tests/data/symkeys17_levers/*.json (compare, levers --match), and tests/data/symkeys17_intrin (SSE intrinsic sorts). --export: any `symkeys.py export` file (a work/ export:
+tests/data/symkeys17_levers/*.json (compare, levers --match), tests/data/symkeys17_intrin (SSE intrinsic sorts) and
+tests/data/symkeys17_subtree (weight trees, the --match shape check). --export: any `symkeys.py export` file (a work/ export:
 pass its build); --levers N caps the levers --var / --site runs per function (each is a whole Python search).
 
 Cases, per function: keys (default, --all, --brief, --phase opt --all); whatif --batch (non-compact and --compact)
@@ -186,7 +187,20 @@ def main():
                 func_cases(D, S, os.path.join(I, ex), f, 1 if "--quick" in sys.argv else 4, os.path.join(I, ref))
                 D.case("compare %s %s" % (ex, " ".join(edits)), ["compare", "--from", os.path.join(I, ex), "--func",
                                                                  f.name] + edits + ["--vs", os.path.join(I, ref)])
-        D.case("levers --var r --above 40 (run_tests)", ["levers", "--from", base, "--func", "kparams", "--var", "r", "--above",
+        # weights through subtrees (weight trees, symkeys.md 10.5) and the --match shape check
+        T = os.path.join(HERE, "tests", "data", "symkeys17_subtree")
+        _, ft = load(os.path.join(T, "base.json"))
+        for f in ft:
+            func_cases(D, S, os.path.join(T, "base.json"), f, 1 if "--quick" in sys.argv else 4, os.path.join(T, "pad.json"))
+            D.case("compare sub %s add:frame@v:30" % f.name, ["compare", "--from", os.path.join(T, "base.json"), "--func",
+                                                              f.name, "add:frame@v:30", "--vs", os.path.join(T, "pad.json")])
+        D.case("compare pair.cpp swap:c,a swap:b,a", ["compare", "--from", os.path.join(T, "pair.json"), "--func", "f",
+                                                     "swap:c,a", "swap:b,a", "--vs", os.path.join(T, "pair_var.json")])
+        D.case("levers --match pair_var", ["levers", "--from", os.path.join(T, "pair.json"), "--func", "f", "--var", "a",
+                                           "--above", "40", "--max", "2", "--match", os.path.join(T, "pair_var.json")])
+        D.case("levers --match shape mismatch", ["levers", "--from", base, "--func", "kthis", "--var", "b", "--above", "40",
+                                                 "--max", "2", "--match", os.path.join(T, "shape_ref.json")])
+        D.case("levers --var r --above 40 (run_tests)",["levers", "--from", base, "--func", "kparams", "--var", "r", "--above",
                                                         "40", "--max", "30"])
         D.case("levers --site 1:s>[p (run_tests)", ["levers", "--from", base, "--func", "kx87", "--site", "1:s>[p", "--max", "4",
                                                     "--top", "3"])

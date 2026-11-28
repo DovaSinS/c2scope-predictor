@@ -32,8 +32,8 @@ def _constregs_run(src):
 
 
 def constregs_tests():
-    if lacking("rules"):
-        skip("constregs: constants as register candidates", lacking("rules"))
+    if lacking("rules", "regs_imm"):
+        skip("constregs: constants as register candidates", lacking("rules", "regs_imm"))
         return
     C, asm = _constregs_run(os.path.join(RULES, "RA_constbyte.cpp"))
     g = lambda f, k: C.get(f, {}).get(k)

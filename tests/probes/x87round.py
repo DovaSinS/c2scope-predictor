@@ -29,6 +29,9 @@ X87R_WANT = {k: (X87R_OLD if k.startswith("13.10") else X87R_NEW) for k in ("14.
 
 
 def x87round_tests():
+    if RKEY not in X87R_WANT:
+        skip("x87round: reason classes", "expectations exist for %s only, not %s" % (", ".join(X87R_WANT), RKEY))
+        return
     print("x87round: reason classes (docs/c2/x87round.md)")
     sys.path.insert(0, os.path.join(HERE, "tools"))
     import x87round as XR

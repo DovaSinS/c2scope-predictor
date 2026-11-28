@@ -2691,6 +2691,81 @@ def emitter_mod():
     return il2c
 
 
+_LAYOUT = [None]
+
+
+def layout_dupret(text, va):
+    """Early returns: a `goto L` to a short tail (at most 3 statements ending in `return ...;`, no label, goto or
+    brace in it) becomes a copy of the tail. cl lays a shared return block out once and jumps to it; the
+    original's separate `ret`s are the source's separate return statements."""
+    lines = text.split("\n")
+    tails = {}
+    for n, ln in enumerate(lines):
+        m = re.match(r"^(\s*)(L[0-9a-f]+):;$", ln)
+        if not m:
+            continue
+        tail = []
+        for x in lines[n + 1:n + 5]:
+            if re.match(r"^\s*(L[0-9a-f]+:;|.*\bgoto\b|.*[{}]\s*$|\})", x):
+                break
+            tail.append(x.strip())
+            if x.strip().startswith("return"):
+                tails[m.group(2)] = tail
+                break
+    if not tails:
+        return text
+    out = []
+    for ln in lines:
+        m = re.match(r"^(\s*)goto (L[0-9a-f]+);$", ln)
+        if m and m.group(2) in tails:
+            out += [m.group(1) + t for t in tails[m.group(2)]]
+            continue
+        m = re.match(r"^(\s*)if \((.*)\) goto (L[0-9a-f]+);$", ln)
+        if m and m.group(3) in tails:
+            out.append("%sif (%s) {" % (m.group(1), m.group(2)))
+            out += [m.group(1) + "    " + t for t in tails[m.group(3)]]
+            out.append(m.group(1) + "}")
+            continue
+        out.append(ln)
+    text = "\n".join(out)
+    used = set(re.findall(r"\bgoto (L[0-9a-f]+);", text))
+    return re.sub(r"^\s*(L[0-9a-f]+):;\n", lambda m: m.group(0) if m.group(1) in used else "", text, flags=re.M)
+
+
+def layout_elseswap(text, va):
+    """Every `if (c) { A } else { B }` as `if (!(c)) { B } else { A }` (cl lays the then-arm first)."""
+    lines = text.split("\n")
+
+    def swap(lo, hi):
+        out, k = [], lo
+        while k < hi:
+            ln = lines[k]
+            m = re.match(r"^(\s*)if \((.*)\) \{$", ln)
+            if m:
+                ind = m.group(1)
+                j, e = None, None
+                for q in range(k + 1, hi):
+                    if lines[q] == ind + "} else {" and j is None:
+                        j = q
+                    elif lines[q] == ind + "}" :
+                        e = q
+                        break
+                    elif lines[q].startswith(ind) and not lines[q].startswith(ind + " ") and lines[q] != ind + "} else {":
+                        break
+                if j is not None and e is not None:
+                    out.append("%sif (!(%s)) {" % (ind, m.group(2)))
+                    out += swap(j + 1, e)
+                    out.append(ind + "} else {")
+                    out += swap(k + 1, j)
+                    out.append(ind + "}")
+                    k = e + 1
+                    continue
+            out.append(ln)
+            k += 1
+        return out
+    return "\n".join(swap(0, len(lines)))
+
+
 def make_emitter(il, params, ret):
     il2c = emitter_mod()
     il2c.CTYPE.setdefault("a016", "__m128")
@@ -2702,6 +2777,7 @@ def make_emitter(il, params, ret):
         def __init__(self):
             super().__init__(il, params, ret, False)
             self.gl = set()
+            self.gl16 = set()                 # globals read / written as a 16-byte vector: declared aligned
             self.calls = {}                   # va -> {"sigs": set of param tuples, "ret": type or None}
             self.argty = {}
             self.intrin = False
@@ -2754,6 +2830,8 @@ def make_emitter(il, params, ret):
             va = self.gva(n)
             if va is not None:
                 self.gl.add(va)
+                if ty in ("a016", "b016", "c016") and va % 16 == 0:
+                    self.gl16.add(va)
                 return "(%s)(*(%s*)g_%x)" % (CTYPE.get(ty, "int"), CTYPE.get(ty, "int"), va)
             return super().var(n, ty)
 
@@ -2764,6 +2842,8 @@ def make_emitter(il, params, ret):
                 va = self.gva(m.group(1))
                 if va is not None:
                     self.gl.add(va)
+                    if m.group(2) in ("a016", "b016", "c016") and va % 16 == 0:
+                        self.gl16.add(va)
                     return "*(%s*)g_%x" % (CTYPE.get(m.group(2), "int"), va)
                 mt = re.match(r"^\?gt_([0-9a-f]+)@@3HA$", m.group(1))
                 if mt:
@@ -2879,6 +2959,20 @@ def make_emitter(il, params, ret):
                         out += [("goto", lab) for lab in pending[n][2]]
                     else:
                         out.append(it)
+                if _LAYOUT[0] == "gotos":             # no structuring: the address order, all gotos
+                    refs = {it[-1] for it in out if it[0] in ("br", "goto")}
+                    flat = []
+                    for it in out:
+                        if it[0] == "stmt":
+                            flat.append("    " + it[1])
+                        elif it[0] == "label":
+                            if it[1] in refs:
+                                flat.append("    %s:;" % it[1])
+                        elif it[0] == "goto":
+                            flat.append("    goto %s;" % it[1])
+                        else:
+                            flat.append("    if (%s) goto %s;" % (it[1], it[3]))
+                    return flat
                 return saved(out)
             il2c.structure = structure2
             try:
@@ -3269,6 +3363,8 @@ def variants(img, va, size):
     if re.search(r"^\s*v\d+ = \(__int64\)\(\(__int64\)\(a\d+\)\);$", text, re.M):
         alts.append({"pcopy": 1})                # a parameter copied at entry: passed itself (14 better / 16 worse)
 
+    alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
+    # 4 readings in 7% of 590 the x64 game near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
     if lf.eh_help is not None:                   # the game has a C++ exception frame here: only an EH body can match
         alts = [dict(a, eh=m) for m in ("try", "swallow") for a in [{}] + alts]
         out, seen = [], set()
@@ -3357,6 +3453,7 @@ def unit(img, va, size, opts=None):
                                                                                                  "__int64")
     else:
         ret = "void"
+    _LAYOUT[0] = (opts or {}).get("layout")
     em = make_emitter(il, params, ret)
     body = em.body()
     conflict = {cva: c for cva, c in em.calls.items() if len(c["sigs"]) > 1}
@@ -3392,7 +3489,9 @@ def unit(img, va, size, opts=None):
         head.insert(0, "#include <math.h>")
     if em.prelude:
         head.append("".join(em.prelude))
-    head += ["extern unsigned char g_%x[];" % g for g in sorted(em.gl)]
+    # a char array is 1-aligned: cl moves a vector through it with movups; one used as a vector is 16-aligned
+    head += ["extern %sunsigned char g_%x[];" % ("__declspec(align(16)) " if g in em.gl16 else "", g)
+             for g in sorted(em.gl)]
     head += ["extern __declspec(thread) unsigned char g_%x[];" % g for g in sorted(em.tls)]
     for cva, c in sorted(em.calls.items()):
         r = c["ret"] or "void"
@@ -3408,6 +3507,10 @@ def unit(img, va, size, opts=None):
         text = retslots(text, img, va)
     if lf.opts.get("zeropair"):
         text = zero_pairs(text)
+    if lf.opts.get("layout") == "dupret":
+        text = layout_dupret(text, va)
+    if lf.opts.get("layout") == "elseswap":
+        text = layout_elseswap(text, va)
     text = drop_unused_decls(text, va)
     if lf.opts.get("bytewebs"):
         for n in lf.byte_webs():

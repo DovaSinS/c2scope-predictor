@@ -21,7 +21,12 @@ X64 = ARCH == "x64"
 X64_TESTS = re.compile(r"17|x64|ncol|alias_il")    # test functions that run on an x64 build (cl 17.00)
 if ARCH == "ppc":                                   # the Xbox 360 cross c2 (port-x360.md): its own test group only
     X64_TESTS = re.compile(r"x360")
-if ARCH in ("x64", "ppc") and __name__ == "__main__":   # _X64_FILTER: the top-level checks below are x86 (Color, RegAssign, x87, 32-bit)
+# a build whose register-allocator hooks are not ported (table `lacks` "regs", 13.00.9466: port-1300-9466.md) runs the
+# test groups that need no regs / scratch / rasim trace, through the same filter (the x86 top-level checks need them)
+REGLESS = "regs" in LACKS and ARCH is None
+if REGLESS:
+    X64_TESTS = re.compile(r"^relocmask_tests$")
+if (ARCH in ("x64", "ppc") or REGLESS) and __name__ == "__main__":   # _X64_FILTER: the top-level checks below are x86 (Color, RegAssign, x87, 32-bit)
     import ast
     _src = open(__file__).read()
     _body, _started = [], False
@@ -33,7 +38,7 @@ if ARCH in ("x64", "ppc") and __name__ == "__main__":   # _X64_FILTER: the top-l
             if _txt.startswith('print("regression tests'):
                 _started = True
                 _body.append(ast.parse('print("regression tests, %s build: its own and the build-independent test '
-                                       'functions (the x86 top-level checks are skipped)")' % ARCH).body[0])
+                                       'functions (the x86 top-level checks are skipped)")' % (ARCH or "regs-less")).body[0])
             else:
                 _body.append(_n)
             continue
@@ -46,6 +51,8 @@ if ARCH in ("x64", "ppc") and __name__ == "__main__":   # _X64_FILTER: the top-l
             _body.append(_n)                     # module constants (paths, BUILD, expected values): no compile
         elif isinstance(_n, ast.If) and 'get("arch") == "x64"' in _txt and X64:
             _body.append(_n)                     # an arch dispatch (loadcse17 / ltcgstub17)
+        elif isinstance(_n, ast.If) and '"symkeys" in (c2build.get("hooks")' in _txt and REGLESS:
+            _body.append(_n)                     # the x86 symkeys groups (they need only the symkeys hooks)
         elif _txt.startswith('print("%d of %d passed"') or _txt.startswith("sys.exit(0 if all(results)"):
             _body.append(_n)
     exec(compile(ast.Module(body=_body, type_ignores=[]), __file__, "exec"), dict(globals(), __name__="__x64__"))
@@ -615,11 +622,11 @@ def symkeys_hash_tests():
     d = {k: tuple(c.get(x, 0) - b.get(x, 0) for x in ("walk", "assign", "later")) for k, c in cnt.items()}
     check("symkeys hash: per construct (walk, assignment tail, later) against hb",
           [d.get(k) for k in ("hparen1", "hparen3", "hnoparen", "hleaf", "hcast", "hflag", "hdbl")],
-          [(1, 0, 0), (3, 0, 0), (-2, 0, 0), (1 if BUILD == "13.00.9044" else 0, 0, 0), (1, 0, 0), (1, 2, 1),
-           (3, 0, 0) if BUILD.startswith("13.10") or BUILD == "13.00.9044" else (1, 0, 0)])   # 9044: VC6's front
+          [(1, 0, 0), (3, 0, 0), (-2, 0, 0), (1 if BUILD.startswith("13.00") else 0, 0, 0), (1, 0, 0), (1, 2, 1),
+           (3, 0, 0) if BUILD.startswith(("13.10", "13.00")) else (1, 0, 0)])   # 9044 / 9466: the VC6 / VC7.0 front
     check("symkeys hash: walk / assign / later counts of hb",                                # end parenthesises a load
           tuple(b.get(x, 0) for x in ("walk", "assign", "later")),
-          (51, 4, 6) if BUILD.startswith("13.10") or BUILD == "13.00.9044" else (65, 4, 6))
+          (51, 4, 6) if BUILD.startswith(("13.10", "13.00")) else (65, 4, 6))
     ranks = [sorted(v) for v in hs.values() if v]
     check("symkeys hash: key mod 32 = rank among the function's hash temps (own blocks of 32, no reuse in class)",
           (len(ranks) >= 8, all(key % 32 == i % 32 for r in ranks for i, (_, key) in enumerate(r))), (True, True))
@@ -3877,6 +3884,164 @@ def symkeys17_intrin_tests():
 
 
 symkeys17_intrin_tests()
+
+
+def opsites17_tests():
+    """Wanted operand orders read off the original's code (tools/opsites.py, `symkeys.py levers/sites --asm-vs`;
+    docs/c2/symkeys.md section 13; after DovaSinS's c2scope-predictor). Saved bundles (our traced compile: export,
+    sort pointers, codegen / final IL, listing) of tests/data/symkeys17_intrin (base), tests/data/opsites/
+    opsites_probe.cpp (base, cl 17.00 and 14.00) and zlib 1.2.1 inflate_fast (x64), each against the listing of a
+    variant with known orders as ORIG.s (FLIP_KEYS, SWAP, `dmask = 0;` before `state = ...`); the variant's export
+    is the truth. No compile."""
+    O = os.path.join("tests", "data", "opsites")
+
+    def sk(build, *args):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py")] + list(args),
+                           capture_output=True, text=True, cwd=HERE, env=dict(os.environ, C2_BUILD=build))
+        return r.stdout + r.stderr
+
+    def truth(build, bundle, orig, var, fn):
+        code = ("import sys, json; sys.path.insert(0, 'tools'); import c2trace, symkeys as S, opsites as O, tsweep\n"
+                "b = O.load_json(%r); f = [x for x in S.from_json(b['export']) if c2trace.func_match(%r, x.name)][0]\n"
+                "g = [x for x in S.from_json(O.load_json(%r)) if c2trace.func_match(%r, x.name)][0]\n"
+                "recs = O.analyse(f, b['funcs'][f.name], tsweep.orig_instrs(%r), S)\n"
+                "print(' '.join('%%s=%%d' %% kv for kv in sorted(O.truth(f, recs, g, S).items())))") % (
+            os.path.join(O, bundle), fn, var, fn, os.path.join(O, orig))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE,
+                           env=dict(os.environ, C2_BUILD=build))
+        c = dict(x.split("=") for x in r.stdout.split())
+        return (sum(int(v) for k, v in c.items() if k in ("same/same", "swap/swap")),
+                sum(int(v) for k, v in c.items() if k in ("same/swap", "swap/same")),
+                sum(int(v) for k, v in c.items() if k.endswith("/swap")))
+    # x64 SSE intrinsics: the 10 FLIP_KEYS flips and the kept inner and(m, a) read off pand/por/andps/addps...
+    out = sk("17.00", "sites", "--asm-ours", os.path.join(O, "intrin17.bundle.json.gz"), "--func", "sse_sort_probe",
+             "--asm-vs", os.path.join(O, "intrin17_flip.s"))
+    check("opsites17: intrinsic sorts read off the FLIP_KEYS listing (10 swap, 1 same; the rest constants)",
+          re.findall(r"^# \d+ pass-2 sorts: (\d+) same, (\d+) swap", out, re.M), [("1", "10")])
+    check("opsites17: every read verdict right against flip.json, every real flip read",
+          truth("17.00", "intrin17.bundle.json.gz", "intrin17_flip.s",
+                os.path.join("tests", "data", "symkeys17_intrin", "flip.json"), "sse_sort_probe"), (11, 0, 10))
+    out = sk("17.00", "levers", "--asm-ours", os.path.join(O, "intrin17.bundle.json.gz"), "--func", "sse_sort_probe",
+             "--asm-vs", os.path.join(O, "intrin17_flip.s"), "--top", "6")
+    check("opsites17: levers from the listing alone finds swap:b,a swap:y,x (all sites)",
+          bool(re.search(r"^10/10 sites .*swap:b,a swap:y,x", out, re.M)), True)
+    # the SWAP probe: x64 (SSE registers) and 14.00 (x87; operands held on the stack are reported, not read)
+    # (17.00: since e0e6ca3 compare pairs a subtree by its weight tree, so one more verdict of acc3 and iacc is paired)
+    for build, tag, cases in (("17.00", "probe17", (("acc2", (1, 0), "1/1", "swap:t,s"),
+                                                     ("acc3", (9, 0), "2/2", "swap:t,s"),
+                                                     ("iacc", (3, 0), "2/2", "swap:v,u"))),
+                              ("14.00", "probe14", (("acc2", (11, 0), "1/1", "swap:_t,_s"),
+                                                     ("acc3", (12, 0), "2/2", "swap:_t,_s"),
+                                                     ("iacc", (2, 0), "2/2", "swap:_v,_u")))):
+        got, want = [], []
+        for fn, tr, sat, edit in cases:
+            t = truth(build, tag + ".bundle.json.gz", "%s_%s.s" % (tag, fn), os.path.join(O, tag + "_swap.json.gz"), fn)
+            out = sk(build, "levers", "--asm-ours", os.path.join(O, tag + ".bundle.json.gz"), "--func", fn, "--asm-vs",
+                     os.path.join(O, "%s_%s.s" % (tag, fn)), "--top", "3")
+            m = re.search(r"^(\d+/\d+) sites +\d+ other flips +(.*)$", out, re.M)
+            got.append((fn, t[:2], m.groups() if m else None))
+            want.append((fn, tr[:2], (sat, edit)))
+        check("opsites17 %s: SWAP verdicts right (read, wrong), levers' first edit set is the swap" % tag, got, want)
+    # zlib inflate_fast (x64): the one flip `dmask = 0;` before `state = ...` makes, and levers' known lever first
+    check("opsites17: inflate_fast, 12 verdicts right of 12 read, the one real flip among them",
+          truth("17.00", "inffast17.bundle.json.gz", "inffast17_dmask.s", os.path.join(O, "inffast17_dmask.json.gz"),
+                "inflate_fast"), (12, 0, 1))
+    out = sk("17.00", "levers", "--asm-ours", os.path.join(O, "inffast17.bundle.json.gz"), "--func", "inflate_fast",
+             "--asm-vs", os.path.join(O, "inffast17_dmask.s"), "--asm-keep", "--top", "3")
+    check("opsites17: inflate_fast levers --asm-keep from the listing alone: swap:dmask,state first, all 12 sites",
+          re.search(r"^(\d+/\d+) sites +\d+ other flips +(.*)$", out, re.M).groups() if "sites" in out else None,
+          ("12/12", "swap:dmask,state"))
+
+
+opsites17_tests()
+
+
+def symkeys17_subtree_tests():
+    """Weights through subtrees on cl 17.00 x64 (docs/c2/symkeys.md 10.5; rules after DovaSinS's c2scope-predictor):
+    the sortx hook's OptLeftWeightTree records give every pass-2 operand a weight tree (single-definition temps as
+    their definition, [t + d] as t's definition, subtrees by their sources) that reproduces the recorded hash at every
+    node. Exports of tests/data/symkeys.cpp and tests/data/symkeys17_subtree/sub.cpp (base / PAD = 30 dead locals
+    before v, `add:frame@v:30`), no compile."""
+    env = dict(os.environ, C2_BUILD="17.00", C2SCOPE_PY="1")
+    T = os.path.join("tests", "data", "symkeys17_subtree")
+    code = ("import sys, json, collections; sys.path.insert(0, 'tools'); import symkeys as S\n"
+            "def F(p): return S.from_json(json.load(open(p)))\n"
+            "n = u = c = 0\n"
+            "for p in ('tests/data/symkeys17/symkeys.json', '%s/base.json'):\n"
+            "    for f in F(p):\n"
+            "        for e in f.events:\n"
+            "            if e[0] == 'sort' and e[1] == 2:\n"
+            "                for o in e[4]:\n"
+            "                    n += 1; u += S.wt_used(o) is not None; c += o['kind'] == 7 or (o.get('wt') or {}).get('ok') and not o['wt']['kd']\n"
+            "ok = tot = 0\n"
+            "pad = {f.name: f for f in F('%s/pad.json')}\n"
+            "for f in F('%s/base.json'):\n"
+            "    nk = S.keys_after(f, S.apply_edits(f, ['add:frame@v:30']))\n"
+            "    t = lambda e, ws: (e[2], tuple(sorted(ws, reverse=True)))\n"
+            "    A = collections.Counter(t(e, [S.op_weight(o, nk) for o in e[4]]) for e in f.events if e[0] == 'sort' and e[1] == 2)\n"
+            "    B = collections.Counter(t(e, [o['w'] for o in e[4]]) for e in pad[f.name].events if e[0] == 'sort' and e[1] == 2)\n"
+            "    ok += sum((A & B).values()); tot += sum(B.values())\n"
+            "print(n, u, c, ok, tot)") % (T, T, T)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE, env=env)
+    check("symkeys17 subtree: every pass-2 operand of symkeys.cpp and sub.cpp modelled (a weight tree) or key-free",
+          r.stdout.split()[:3], ["171", "145", "26"])
+    check("symkeys17 subtree: add:frame@v:30 predicts every pass-2 sort weight of the PAD compile (26 sorts)",
+          r.stdout.split()[3:], ["26", "26"])
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "compare", "--from",
+                        os.path.join(T, "base.json"), "--func", "s_arr", "add:frame@v:30", "--vs", os.path.join(T, "pad.json")],
+                       capture_output=True, text=True, cwd=HERE, env=env)
+    m = re.search(r"sorts .*?: (\d+); predicted order = traced for (\d+)", r.stdout)
+    check("symkeys17 subtree: compare s_arr ([t+d] operands whose base temps hash by a moved local): 7/7 orders",
+          m.groups() if m else None, ("7", "7"))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "compare", "--from",
+                        os.path.join(T, "pair.json"), "--func", "f", "swap:c,a", "swap:b,a", "--vs",
+                        os.path.join(T, "pair_var.json")], capture_output=True, text=True, cwd=HERE, env=env)
+    m = re.search(r"sorts .*?: (\d+); predicted order = traced for (\d+) .*?; (\d+) really changed order, (\d+) of them", r.stdout)
+    check("symkeys17 subtree: compare pairs subtrees whose inner sort flips (pair.cpp, swap:c,a swap:b,a): 17/17, 7 flips",
+          m.groups() if m else None, ("17", "17", "7", "7"))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "levers", "--from",
+                        os.path.join("tests", "data", "symkeys17", "symkeys.json"), "--func", "kthis", "--var", "b",
+                        "--above", "40", "--max", "2", "--match", os.path.join(T, "shape_ref.json")],
+                       capture_output=True, text=True, cwd=HERE, env=env)
+    check("symkeys17 levers --match: a wanted order that (SU, count) contradicts is a shape mismatch, not searched",
+          (bool(re.search(r"^# 1 of them are shape mismatches", r.stdout, re.M)),
+           bool(re.search(r"wanted b~1 \(SU0 n1 h0020\) before \(a~1,s~1 d091\) \(SU1 n4 h60e1\)", r.stdout)),
+           "no key search" in r.stdout), (True, True, True))
+
+
+symkeys17_subtree_tests()
+
+
+def symkeys_subtree_x86_tests():
+    """Weights through subtrees on x86 (docs/c2/symkeys.md 7.2): exports of tests/data/symkeys17_subtree/sub.cpp under
+    14.00, 15.00, 13.10.3077, 13.10.3052, 13.00.9466 and 13.00.9044 (tests/data/symkeys_subtree_x86, base / PAD): every
+    pass-2 weight tree reproduces
+    its recorded weights, and `add:frame@_v:30` predicts every pass-2 sort weight of the PAD compile. No compile."""
+    D = os.path.join("tests", "data", "symkeys_subtree_x86")
+    code = ("import sys, json, collections; sys.path.insert(0, 'tools'); import symkeys as S\n"
+            "def F(p): return S.from_json(json.load(open(p)))\n"
+            "b = sys.argv[1]; n = ok_t = 0; ok = tot = 0\n"
+            "pad = {f.name: f for f in F('%s/pad.%%s.json' %% b)}\n"
+            "for f in F('%s/base.%%s.json' %% b):\n"
+            "    nk = S.keys_after(f, S.apply_edits(f, ['add:frame@_v:30']))\n"
+            "    t = lambda e, ws: (e[2], tuple(sorted(ws, reverse=True)))\n"
+            "    E = [e for e in f.events if e[0] == 'sort' and e[1] == 2]\n"
+            "    n += sum(len(e[4]) for e in E); ok_t += sum(1 for e in E for o in e[4] if o.get('wt') and o['wt']['ok'])\n"
+            "    A = collections.Counter(t(e, [S.op_weight(o, nk) for o in e[4]]) for e in E)\n"
+            "    B = collections.Counter(t(e, [o['w'] for o in e[4]]) for e in pad[f.name].events if e[0] == 'sort' and e[1] == 2)\n"
+            "    ok += sum((A & B).values()); tot += sum(B.values())\n"
+            "print(n == ok_t, ok, tot)") % (D, D)
+    got = []
+    for b in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466", "13.00.9044"):
+        r = subprocess.run([sys.executable, "-c", code, b], capture_output=True, text=True, cwd=HERE,
+                           env=dict(os.environ, C2_BUILD=b, C2SCOPE_PY="1"))
+        got.append(r.stdout.split())
+    check("symkeys x86 subtree: every pass-2 weight tree ok; add:frame@_v:30 predicts every PAD sort weight "
+          "(14.00, 15.00, 13.10.3077, 13.10.3052, 13.00.9466, 13.00.9044)", got,
+          [["True", "26", "26"], ["True", "26", "26"]] + [["True", "25", "25"]] * 4)
+
+
+symkeys_subtree_x86_tests()
 
 
 def symkeys17_rs_tests():

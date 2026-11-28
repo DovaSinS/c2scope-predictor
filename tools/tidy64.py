@@ -425,6 +425,13 @@ class Unit:
         self.locals = []             # declared locals in order
         self.arrays = []             # array locals (lift2il's frame buffers), declared as written
         self.frame = 0               # lift2il64's frame object: struct { __int64 q[N]; } lframe
+        self.frame_class = None      # ehlocal64's: struct LFrame { __int64 q[N]; ~LFrame() { .. } }; LFrame lframe;
+        self.frame_at = None         # its declaration as a statement (a block-scope object), else at the top
+        fcls = {}
+        for l in self.head:
+            m = re.match(r"^struct (\w+) \{ __int64 q\[(\d+)\]; (~\1\(\) \{.*\}) \};$", l)
+            if m:
+                fcls[m.group(1)] = (int(m.group(2)), m.group(3))
         self.stmts = []              # (indent, kind, text-parts...)
         for l in body:
             ind = len(l) - len(l.lstrip())
@@ -444,6 +451,15 @@ class Unit:
                 self.frame = int(m.group(1))
                 self.vars["lframe"] = "Locals"
                 continue
+            m = re.match(r"^(\w+) lframe;$", s)
+            if m and m.group(1) in fcls and not self.frame:
+                self.frame, self.frame_class = fcls[m.group(1)][0], m.group(1)
+                self.frame_dtor = fcls[m.group(1)][1]
+                self.vars["lframe"] = "Locals"
+                if self.stmts or ind != 4:
+                    self.stmts.append([ind, "framedecl", None])
+                    self.frame_at = True
+                continue
             if s.startswith("struct {"):
                 raise ValueError("frame object")
             self.stmts.append(self.parse_line(ind, s))
@@ -457,6 +473,7 @@ class Unit:
             if m:
                 return [ind, kind, P(m.group(1))]
         for kind, rx in (("else", r"^\} else \{$"), ("close", r"^\}$"), ("do", r"^do \{$"), ("ret0", r"^return;$"),
+                         ("block", r"^\{$"),
                          ("break", r"^break;$"), ("continue", r"^continue;$")):
             if re.match(rx, s):
                 return [ind, kind, None]
@@ -1128,7 +1145,11 @@ class Unit:
                     if n[0] == "un" and n[1] == "*" and n[2][0] == "cast" and n[2][2][0] == "id":
                         loads[n[2][2][1]] = loads.get(n[2][2][1], 0) + 1
         typed = {}
+        keep = {"DAT_" + x for l in self.head if not l.startswith("extern")
+                for x in re.findall(r"\b(?:g|DAT)_([0-9a-f]+)\b", l)}     # also used by a header helper
         for g, ts in uses.items():
+            if g in keep:
+                continue
             tys = ts - {"@"}
             refs = sum(1 for s in self.stmts for e in self.exprs(s) for n in walk(e) if n == ("id", g))
             if len(tys) == 1 and refs == loads.get(g, 0) and not next(iter(tys)).endswith("*") is None:
@@ -1167,6 +1188,14 @@ class Unit:
         out = []
         sk = None
         for l in self.head:
+            if self.frame_class and getattr(self, "frame_layout", None) and \
+                    re.match(r"^struct %s \{ __int64 q\[" % self.frame_class, l):
+                out.append("struct Locals {")
+                for t, nm in self.frame_layout:
+                    out.append("    %s %s;" % (t, nm))
+                out.append("    " + self.frame_dtor.replace("~%s()" % self.frame_class, "~Locals()"))
+                out.append("};")
+                continue
             m = re.match(r"^extern (?:\"C\" )?(__declspec\(thread\) )?unsigned char (g_[0-9a-f]+)\[\];$", l)
             if m:
                 g = "DAT_" + m.group(2)[2:]
@@ -1196,7 +1225,9 @@ class Unit:
         for s in self.stmts:
             for e in self.exprs(s):
                 used.update(ids(e))
-        if getattr(self, "frame_layout", None):
+        if self.frame_class and not self.frame_at:
+            out.append("    Locals locals;")
+        if getattr(self, "frame_layout", None) and not self.frame_class:
             out.append("    struct Locals {")
             for t, nm in self.frame_layout:
                 out.append("        %s %s;" % (t, nm))
@@ -1227,6 +1258,10 @@ class Unit:
                 out.append(pad + "}")
             elif k == "do":
                 out.append(pad + "do {")
+            elif k == "block":
+                out.append(pad + "{")
+            elif k == "framedecl":
+                out.append(pad + "Locals locals;")
             elif k == "ret0":
                 out.append(pad + "return;")
             elif k in ("break", "continue"):
@@ -1355,9 +1390,33 @@ def candidates(text, o):
     return sorted(u.cands)
 
 
+HELPER = re.compile(r"^inline (?P<ret>[\w ]+?) (?P<name>ehdtor_(?P<va>[0-9a-f]+))\((?P<args>[^)]*)\)\n\{\n.*?^\}\n",
+                    re.M | re.S)
+
+
+def tidy_helpers(text):
+    """ehlocal64's destructor helpers (inline ehdtor_D in the header) tidied as units of their own, without typed
+    globals (the main unit declares every global as a char array); their globals become DAT_ like the body's."""
+    def one(m):
+        fn = m.group(0)
+        externs = [l for l in text.split("\n") if l.startswith("extern ")]
+        unit = "\n".join(externs) + "\n\n" + fn.replace("inline ", "", 1).replace(m.group("name"), "FUN_" + m.group("va"), 1)
+        try:
+            t = _tidy_one(unit, dict(copy=1, inline=1, decl=1, typed=0))
+        except (ValueError, KeyError, IndexError, AssertionError, StopIteration):
+            t = unit
+        i = t.index("FUN_%s(" % m.group("va"))
+        i = t.rindex("\n", 0, i) + 1
+        body = t[i:].replace("FUN_%s(" % m.group("va"), m.group("name") + "(", 1)
+        return "inline " + re.sub(r"\bg_([0-9a-f]+)\b", r"DAT_\1", body)
+    return HELPER.sub(one, text)
+
+
 def tidy(text):
     """[(opts, text)] most rewritten first, each text once. Raises ValueError for shapes tidy64 leaves alone
     (frame objects, gotos)."""
+    if HELPER.search(text):
+        text = tidy_helpers(text)
     out, seen = [], set()
     err = None
     for o in LADDER:

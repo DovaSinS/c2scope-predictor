@@ -20,6 +20,9 @@ def addrsum_tests():
     if lacking("rules"):
         skip("addrsum: base + index*size", lacking("rules"))
         return
+    if RKEY.startswith("13.00"):     # the rule was measured on 13.10 .. 15.00 (immcand.md 6.6); VC6's front end differs
+        skip("addrsum: base + index*size", "measured on 13.10 .. 15.00 only (immcand.md 6.6), not on " + RKEY)
+        return
     asm = rule_compile("RA_addrsum.cpp")
     kind = lambda f: _addrsum_kind(rule_proc(asm, "?%s@@" % f))
     check("addrsum: a sum evaluated once is a chain, however it is spelled (p + i, &p[i], (char*)p + i * size, a "

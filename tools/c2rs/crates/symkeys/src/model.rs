@@ -80,6 +80,30 @@ pub struct Op {
     pub mem2: Option<Mem>,
     /// 17.00 x64: what a temporary operand stands for (OPARG x, OPARG(OPINTRINSIC(..))), symkeys.py `_def_tree`
     pub tree: Option<Tree>,
+    /// 17.00 x64: the operand's weight tree (index into Func::wn), only when op_weight hashes it (symkeys.py
+    /// `wt_used`: ok, a key under it, the operand's weight), with the symbols under it
+    pub wt: Option<usize>,
+    pub wt_syms: Vec<usize>,
+}
+
+/// A node of a weight tree (symkeys.py `_wt_record`, export `wn`): a symbol leaf (hash function 0 h16, 1 64*key,
+/// 2 the folded key), a fixed or unknown hash, a memory leaf c + (hash(base) << 8), an instruction
+/// c + sum(hash(src_i) << (i & 7)) whose sources a sort ordered (`srt`: re-sorted by their new weights).
+#[derive(Clone)]
+pub enum WNode {
+    Sym { s: usize, f: u8 },
+    Fix,
+    Unk,
+    Mem { c: i64, a: usize },
+    Op { c: i64, a: Vec<usize>, srt: bool },
+}
+
+#[derive(Clone)]
+pub struct WN {
+    pub n: WNode,
+    pub w: Option<i64>,
+    pub ok: bool,
+    pub kd: bool,
 }
 
 /// A def tree (symkeys.py `tree` of an operand): a leaf symbol, or an instruction with its hash constant
@@ -115,6 +139,7 @@ impl Op {
         if let Some(t) = &self.tree {
             t.leaves(&mut out);
         }
+        out.extend(self.wt_syms.iter().copied());
         out
     }
 }
@@ -167,6 +192,8 @@ pub struct Func {
     /// alloc/free events before event i (an `#E` anchor's op index)
     pub ops_before: Vec<usize>,
     pub label_count: HashMap<String, usize>,
+    /// weight tree nodes (export `wn`, children before parents)
+    pub wn: Vec<WN>,
 }
 
 fn opt_i(v: &Value) -> Option<i64> {
@@ -206,11 +233,28 @@ fn load_mem(v: Option<&Value>) -> Option<Mem> {
     Some(Mem { bkey: a.first().and_then(opt_i), disp, sym: a.get(2).and_then(sym_ix) })
 }
 
-fn load_op(o: &Value) -> Op {
+fn wn_leaves(wn: &[WN], i: usize, out: &mut Vec<usize>) {
+    match &wn[i].n {
+        WNode::Sym { s, .. } => out.push(*s),
+        WNode::Mem { a, .. } => wn_leaves(wn, *a, out),
+        WNode::Op { a, .. } => a.iter().for_each(|&x| wn_leaves(wn, x, out)),
+        _ => {}
+    }
+}
+
+fn load_op(o: &Value, wn: &[WN]) -> Op {
     let g = |k: &str| o.get(k).unwrap_or(&Value::Null);
+    let w = opt_i(g("w"));
+    let wt = sym_ix(g("wt")).filter(|&i| i < wn.len() && wn[i].ok && wn[i].kd && wn[i].w == w && w.is_some());
+    let mut wt_syms = vec![];
+    if let Some(i) = wt {
+        wn_leaves(wn, i, &mut wt_syms);
+    }
     Op {
+        wt,
+        wt_syms,
         kind: opt_i(g("kind")).unwrap_or(0),
-        w: opt_i(g("w")),
+        w,
         key: opt_i(g("key")),
         dkey: opt_i(g("dkey")),
         sym: sym_ix(g("sym")),
@@ -264,6 +308,27 @@ pub fn load(data: &Value) -> Vec<Func> {
         let g = |k: &str| d.get(k).unwrap_or(&Value::Null);
         let mut syms = vec![];
         let mut nopt = 0;
+        let mut wn: Vec<WN> = vec![];
+        for n in g("wn").as_array().unwrap_or(&empty) {
+            let ng = |k: &str| n.get(k).unwrap_or(&Value::Null);
+            let (mut ok, mut kd) = (truthy(ng("ok")), truthy(ng("kd")));
+            let a: Vec<usize> = ng("a").as_array().map(|v| v.iter().filter_map(sym_ix).collect()).unwrap_or_default();
+            let node = match ng("t").as_str().unwrap_or("") {
+                "sym" => match sym_ix(ng("s")) {
+                    Some(s) => WNode::Sym { s, f: match ng("f").as_str().unwrap_or("") { "t6" => 1, "fold" => 2, _ => 0 } },
+                    None => {
+                        ok = false;
+                        kd = false;
+                        WNode::Unk
+                    }
+                },
+                "fix" => WNode::Fix,
+                "mem" => WNode::Mem { c: opt_i(ng("c")).unwrap_or(0), a: a.first().copied().unwrap_or(0) },
+                "op" => WNode::Op { c: opt_i(ng("c")).unwrap_or(0), a, srt: truthy(ng("srt")) },
+                _ => WNode::Unk,
+            };
+            wn.push(WN { n: node, w: opt_i(ng("w")), ok, kd });
+        }
         let rx_old = Regex::new(r"^\$[tfg]\d+$").unwrap();
         for s in g("syms").as_array().unwrap_or(&empty) {
             let sg = |k: &str| s.get(k).unwrap_or(&Value::Null);
@@ -333,7 +398,7 @@ pub fn load(data: &Value) -> Vec<Func> {
                 },
                 "sort" => {
                     let raw = a.get(4).cloned().unwrap_or(Value::Null);
-                    let ops = raw.as_array().map(|v| v.iter().map(load_op).collect()).unwrap_or_default();
+                    let ops = raw.as_array().map(|v| v.iter().map(|o| load_op(o, &wn)).collect()).unwrap_or_default();
                     sorts.push(Sort {
                         pass: a.get(1).and_then(opt_i).unwrap_or(0),
                         opn: a.get(2).and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -363,6 +428,7 @@ pub fn load(data: &Value) -> Vec<Func> {
             sort_ev,
             ops_before,
             label_count,
+            wn,
         });
     }
     out

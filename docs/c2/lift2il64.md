@@ -77,6 +77,12 @@ pool there; lint off and /W0 as the local bench). The client reads its connectio
 stops with a message and every tool runs on the local x64check. Rows carry the same metrics as the local path
 (edits, shape, mapcost; regfix64 also needs `regpairs`, which laptop64 computes the same way as x64metrics).
 
+Two more backends of the same runner, picked by environment: `LAPTOP64_LOCAL` (the compile kit directory) with
+`LAPTOP64_MSVC_ROOT` (a VS2012 unpack) runs it here under Wine; `LAPTOP64_POD` (`user@host:port`, with
+`LAPTOP64_POD_KEY` and `LAPTOP64_POD_ROOT`) runs it on a Linux box over ssh that holds the kit, the unpack and the
+game image. For a whole-list bench, run lbench64 itself on that box in many small shards (`xargs -P <cores>`), so
+lifting and compiling overlap there.
+
 ## C++ EH tables
 
 `tools/ehinfo64.py VA` decodes a function's `__CxxFrameHandler3` FuncInfo: states and their cleanup funclets (each
@@ -231,6 +237,37 @@ reproduce: both that and the cookie form need T rebuilt (ctor from the loop body
 gives the original's code exactly: size, inlined allocator, `test rax, rax` null check, the count stored as a
 dword at the block, the ctor loop inlined. Lifting it means rebuilding T (ctor from the loop body) and the class
 operator new[] from the allocation.
+
+## Layout readings, aligned vector globals
+
+- opts `layout`: `dupret` (a goto to a short tail ending in `return` becomes a copy of the tail: the source's early
+  returns), `gotos` (no structuring, address order), `elseswap` (every if / else's arms swapped, condition negated).
+  Measured on 590 the x64 game near-misses (295 under 150 bytes, 295 mid): one of them beat the 4 usual readings in 41
+  (dupret 25, gotos 13, elseswap 3), best edits -0.8% overall, no match. dupret and gotos are appended to the
+  variants; elseswap is opt-in.
+- a global read or written as a 16-byte vector (at a 16-aligned address) is declared
+  `extern __declspec(align(16)) unsigned char g_X[];`: as a plain char array cl moves it with movups / movdqu where
+  the original has movaps / movdqa (4% of small near-misses).
+
+## EH local objects (`tools/ehlocal64.py`)
+
+For a function whose FuncInfo states destroy one local of its own frame (`[rsp + off]`, ehinfo64's ("frame", off))
+and that has no try / catch, ehlocal64 turns the lift's frame region (`lframe`) into an object of a class whose
+inline destructor is the cleanup funclet's destructor D lifted (`inline __int64 ehdtor_D(__int64 a0)`; a leaf D
+without .pdata is lifted up to its first ret). cl then writes the funclet and the state table: its own copy of the
+destructor stands in for the original's out-of-line one, and the checker takes it. The normal path's inlined copy
+of D, at each point where ip2state leaves the object's state, is found by aligning D's compares, branches, calls,
+stores and arithmetic (register moves, loads and lea vary with the caller) and its statements are dropped (MARKS).
+Variants: function or block scope (the block ends with the last top-level statement before the state's end: a
+block-scope local or a temporary destroyed before the code after it), and the object's size (what the body touches,
+or the gap to the next used slot / the frame's end, less 0, 8 or 16 bytes).
+the x64 game: of 749 open EH functions, 175 destroy only frame locals; 37 qualify today, 4 match straight from the tool
+(F543488, F64509f, F99aec2, F4137cd: a functor {vtable, owner} on the stack around one call).
+Fc8db16 matched by hand: the temporary is the argument of an inlined base constructor
+(`base_init(this, f())`), which the tool does not write (7 edits). Not handled: several locals, try / catch, locals
+reached through a pointer in a slot ("framep"). tidy64 takes the result: a bare `{ }` block, the frame object as
+`struct Locals { fields; ~Locals() { .. } }` declared where the block declares it, and the ehdtor_ helpers tidied
+as units of their own (no typed globals; the body leaves globals they use untyped).
 
 ## Not yet handled
 - Re-rolling loops. cl rotated and duplicated the loop tests, so the goto-shaped lift gets re-optimised

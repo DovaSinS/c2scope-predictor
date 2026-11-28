@@ -553,9 +553,20 @@ fn stable_names(m: &Model, nocallee: bool) -> HashMap<usize, String> {
 }
 
 fn sort_sig(m: &Model, names: &HashMap<usize, String>, nk: Option<&NK>, pass: i64) -> IndexMap<SigKey, SigVal> {
+    sort_sig_ev(m, names, nk, pass, None)
+}
+
+/// sort_sig with symkeys.py's `evs`: {key: (sort index, the name of each of its operands)}.
+fn sort_sig_ev(m: &Model, names: &HashMap<usize, String>, nk: Option<&NK>, pass: i64,
+               mut evs: Option<&mut IndexMap<SigKey, (usize, Vec<String>)>>) -> IndexMap<SigKey, SigVal> {
     let nm = |o: &Op| -> String {
         if let Some(t) = &o.tree {
             return m.tree_text(t, &|x: usize| names.get(&x).cloned().unwrap_or_else(|| "?".into()));
+        }
+        if let Some(i) = o.wt {
+            if matches!(m.f.wn[i].n, WNode::Op { .. }) {
+                return wt_name(&m.f.wn, i, names);
+            }
         }
         let s = o.sym.or(o.dsym).or(o.mem.as_ref().and_then(|x| x.sym));
         let mut n = match s {
@@ -573,7 +584,7 @@ fn sort_sig(m: &Model, names: &HashMap<usize, String>, nk: Option<&NK>, pass: i6
     };
     let mut out = IndexMap::new();
     let mut cnt: HashMap<(String, Vec<String>), usize> = HashMap::new();
-    for e in &m.f.sorts {
+    for (si, e) in m.f.sorts.iter().enumerate() {
         if e.pass != pass || e.ops.len() < 2 {
             continue;
         }
@@ -589,6 +600,9 @@ fn sort_sig(m: &Model, names: &HashMap<usize, String>, nk: Option<&NK>, pass: i6
             sorted.sort();
             let c = cnt.entry((e.opn.clone(), sorted.clone())).or_insert(0);
             *c += 1;
+            if let Some(ev) = evs.as_deref_mut() {
+                ev.insert(SigKey { opn: e.opn.clone(), names: sorted.clone(), k: *c }, (si, e.ops.iter().map(|o| nm(o)).collect()));
+            }
             out.insert(SigKey { opn: e.opn.clone(), names: sorted, k: *c }, SigVal { first: nms[0].clone(), line: e.line, ord: nms });
             continue;
         }
@@ -598,6 +612,9 @@ fn sort_sig(m: &Model, names: &HashMap<usize, String>, nk: Option<&NK>, pass: i6
         sorted.sort();
         let c = cnt.entry((e.opn.clone(), sorted.clone())).or_insert(0);
         *c += 1;
+        if let Some(ev) = evs.as_deref_mut() {
+            ev.insert(SigKey { opn: e.opn.clone(), names: sorted.clone(), k: *c }, (si, vec![nm(a), nm(b)]));
+        }
         if let Some(nk) = nk {
             let wa = m.op_weight(a, nk);
             let wb = m.op_weight(b, nk);
@@ -609,6 +626,49 @@ fn sort_sig(m: &Model, names: &HashMap<usize, String>, nk: Option<&NK>, pass: i6
         out.insert(SigKey { opn: e.opn.clone(), names: sorted, k: *c }, SigVal { first: x.clone(), line: e.line, ord: vec![x, y] });
     }
     out
+}
+
+/// symkeys.py wt_canon: a weight tree as text independent of the order its commutative nodes' sorts gave.
+fn wt_canon(wn: &[WN], i: usize, names: &HashMap<usize, String>) -> String {
+    let n = &wn[i];
+    match &n.n {
+        WNode::Sym { s, .. } => names.get(s).cloned().unwrap_or_else(|| "?".into()),
+        WNode::Fix => format!("#{:x}", n.w.unwrap_or(0) & 0xffff),
+        WNode::Unk => "?".into(),
+        WNode::Mem { c, a } => format!("[{}+{:x}]", wt_canon(wn, *a, names), c),
+        WNode::Op { c, a, srt } => {
+            let mut v: Vec<String> = a.iter().map(|&x| wt_canon(wn, x, names)).collect();
+            if *srt {
+                v.sort();
+            }
+            format!("{:x}({})", c, v.join(","))
+        }
+    }
+}
+
+fn wt_syms(wn: &[WN], i: usize, out: &mut Vec<usize>) {
+    match &wn[i].n {
+        WNode::Sym { s, .. } => out.push(*s),
+        WNode::Mem { a, .. } => wt_syms(wn, *a, out),
+        WNode::Op { a, .. } => a.iter().for_each(|&x| wt_syms(wn, x, out)),
+        _ => {}
+    }
+}
+
+/// symkeys.py wt_name: up to three of the subtree's symbols and a 16-bit FNV-1a of its canonical text.
+fn wt_name(wn: &[WN], i: usize, names: &HashMap<usize, String>) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for b in wt_canon(wn, i, names).bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x01000193);
+    }
+    let mut s = vec![];
+    wt_syms(wn, i, &mut s);
+    let mut lv: Vec<String> = s.iter().map(|x| names.get(x).cloned().unwrap_or_else(|| "?".into())).collect();
+    lv.sort();
+    lv.dedup();
+    let more = if lv.len() > 3 { ",.." } else { "" };
+    lv.truncate(3);
+    format!("({}{} {:04x})", lv.join(","), more, (h ^ (h >> 16)) & 0xffff)
 }
 
 fn as_set(v: &[String]) -> Vec<&String> {
@@ -625,6 +685,29 @@ fn mismatches(sa: &IndexMap<SigKey, SigVal>, sb: &IndexMap<SigKey, SigVal>) -> V
     }).map(|(k, _)| k.clone()).collect()
 }
 
+/// symkeys.py shape_mismatch: the first pair of a wanted order (names, first to last) whose (SU, count) say the
+/// other way round, as (A, B, weight A, weight B).
+fn shape_mismatch(ops: &[Op], names: &[String], want: &[String]) -> Option<(String, String, Option<i64>, Option<i64>)> {
+    let mut u: Vec<&String> = names.iter().collect();
+    u.sort();
+    u.dedup();
+    if u.len() != names.len() || want.iter().any(|n| !names.contains(n)) {
+        return None;
+    }
+    let op = |n: &String| &ops[names.iter().position(|x| x == n).unwrap()];
+    for (i, x) in want.iter().enumerate() {
+        for y in &want[i + 1..] {
+            let (a, b) = (op(x), op(y));
+            if let (Some(wa), Some(wb)) = (a.w, b.w) {
+                if wa >> 16 < wb >> 16 {
+                    return Some((x.clone(), y.clone(), a.w, b.w));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn load_funcs(path: &str) -> Vec<Func> {
     load(&c2core::read_json(path))
 }
@@ -638,11 +721,25 @@ fn levers_match(m: &Model, a: &Args, pts: &[Pt], mf: &str, ns: &[usize]) {
     let rm = Model::new(rf, m.p.clone());
     let sb = sort_sig(&rm, &stable_names(&rm, true), None, 2);
     let names = stable_names(m, true);
-    let sa0 = sort_sig(m, &names, None, 2);
+    let mut evs = IndexMap::new();
+    let sa0 = sort_sig_ev(m, &names, None, 2, Some(&mut evs));
     let base = mismatches(&sa0, &sb);
     println!("# --match {}: {} operand orders differ now:", mf, base.len());
     for k in base.iter().take(12) {
         println!("    line {} {} #{}: now 1st {}, wanted 1st {}", sa0[k].line, k.opn, k.k, sa0[k].first, sb[k].first);
+    }
+    let shape: Vec<(&SigKey, (String, String, Option<i64>, Option<i64>))> = base.iter()
+        .filter_map(|k| { let (si, nms) = &evs[k]; shape_mismatch(&f.sorts[*si].ops, nms, &sb[k].ord).map(|s| (k, s)) })
+        .collect();
+    if !shape.is_empty() {
+        println!("# {} of them are shape mismatches: (SU, count) put the operands the other way round, so no key edit reaches them (they stay in the counts below):", shape.len());
+        for (k, (x, y, wa, wb)) in shape.iter().take(12) {
+            println!("    line {} {} #{}: wanted {} ({}) before {} ({})", sa0[*k].line, k.opn, k.k, x, wstr(*wa), y, wstr(*wb));
+        }
+        if shape.len() == base.len() {
+            println!("# nothing left for keys to do: no key search");
+            return;
+        }
     }
     let t0 = Instant::now();
     let mclasses: Vec<String> = a.classes.clone().unwrap_or_else(|| "frame,tmp,hash".into()).split(',').map(|x| x.to_string()).collect();
@@ -884,7 +981,7 @@ fn levers_sites(m: &Model, a: &Args) {
             if comp == "SU" || comp == "count" {
                 let (wa, wb) = (wparts(oa.w.unwrap()), wparts(ob.w.unwrap()));
                 let gap = if comp == "SU" { (wb.0 - wa.0, "SU") } else { (wb.1 - wa.1, "node(s)") };
-                println!("#   {} line {} {}: {} ({}) vs {} ({}): decided by {}, A is {} {} behind", sites[k].text, e.line, e.opn, m.opname(oa),
+                println!("#   {} line {} {}: {} ({}) vs {} ({}): shape mismatch, decided by {}, A is {} {} behind", sites[k].text, e.line, e.opn, m.opname(oa),
                          wstr(oa.w), m.opname(ob), wstr(ob.w), comp, gap.0, gap.1);
                 for x in need_lines(oa, ob, comp) {
                     println!("#       to change it: {}", x);
@@ -1002,8 +1099,8 @@ fn levers_sites(m: &Model, a: &Args) {
         for i in 0..pool.len() {
             for j in i + 1..pool.len() {
                 let (ea, eb) = (&pool[i].3[0], &pool[j].3[0]);
-                if stem(ea) == stem(eb) {
-                    continue;
+                if !ea.starts_with("swap:") && stem(ea) == stem(eb) {
+                    continue; // the same edit with another n (two swaps are two edits)
                 }
                 let c = vec![ea.clone(), eb.clone()];
                 if (ea.starts_with("sub:") || eb.starts_with("sub:")) && !m.realizable(&c, &keep).or_die() {

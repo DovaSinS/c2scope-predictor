@@ -96,7 +96,9 @@ HOOKS = {
     "sortx": "@OptLeftWeightTree@4/xeax>0x28>0x28>8,eax>0x28>0x28>0x18>0x1c,eax>0x28>0x28>0x2c>0x18>0x1c,"
              "eax>0x28>0x28>0x28,eax>0x28>0x28>0>8,eax>0x28>0x28>0>0x18>0x1c,"
              "eax>0x28>0>0x28>8,eax>0x28>0>0x28>0x18>0x1c,eax>0x28>0>0x28>0x2c>0x18>0x1c,eax>0x28>0>0x28>0x28,"
-             "eax>0x28>0>0x28>0>8,eax>0x28>0>0x28>0>0x18>0x1c",
+             "eax>0x28>0>0x28>0>8,eax>0x28>0>0x28>0>0x18>0x1c,"
+             # then the node and its sources with their definitions (weight trees, _wt_record; 69 words)
+             "eax,eax>4,eax>8,eax>0x10,eax>0x28,eax>0x28>8,eax>0x28>0x10,eax>0x28>4,eax>0x28>0x18>0x1c,eax>0x28>0x18>4,eax>0x28>0x18>0x14,eax>0x28>0x18,eax>0x28>0x2c,eax>0x28>0x2c>8,eax>0x28>0x2c>0x18>0x1c,eax>0x28>0x2c>0x18>4,eax>0x28>0x2c>0x18>0x14,eax>0x28>0x28,eax>0x28>0x30>8,eax>0x28>0x30>0x18>0x14,eax>0x28>0,eax>0x28>0>8,eax>0x28>0>0x10,eax>0x28>0>4,eax>0x28>0>0x18>0x1c,eax>0x28>0>0x18>4,eax>0x28>0>0x18>0x14,eax>0x28>0>0x18,eax>0x28>0>0x2c,eax>0x28>0>0x2c>8,eax>0x28>0>0x2c>0x18>0x1c,eax>0x28>0>0x2c>0x18>4,eax>0x28>0>0x2c>0x18>0x14,eax>0x28>0>0x28,eax>0x28>0>0x30>8,eax>0x28>0>0x30>0x18>0x14,eax>0x28>0>0,eax>0x28>0>0>8,eax>0x28>0>0>0x10,eax>0x28>0>0>4,eax>0x28>0>0>0x18>0x1c,eax>0x28>0>0>0x18>4,eax>0x28>0>0>0x18>0x14,eax>0x28>0>0>0x18,eax>0x28>0>0>0x2c,eax>0x28>0>0>0x2c>8,eax>0x28>0>0>0x2c>0x18>0x1c,eax>0x28>0>0>0x2c>0x18>4,eax>0x28>0>0>0x2c>0x18>0x14,eax>0x28>0>0>0x28,eax>0x28>0>0>0x30>8,eax>0x28>0>0>0x30>0x18>0x14,eax>0x28>0>0>0,eax>0x28>0>0>0>8,eax>0x28>0>0>0>0x10,eax>0x28>0>0>0>4,eax>0x28>0>0>0>0x18>0x1c,eax>0x28>0>0>0>0x18>4,eax>0x28>0>0>0>0x18>0x14,eax>0x28>0>0>0>0x18,eax>0x28>0>0>0>0x2c,eax>0x28>0>0>0>0x2c>8,eax>0x28>0>0>0>0x2c>0x18>0x1c,eax>0x28>0>0>0>0x2c>0x18>4,eax>0x28>0>0>0>0x2c>0x18>0x14,eax>0x28>0>0>0>0x28,eax>0x28>0>0>0>0x30>8,eax>0x28>0>0>0>0x30>0x18>0x14,eax>0x28>0>0>0>0",
     # the operand list again right after the sort (a probe in OptLeftWeightTree, node in ebp): third and fourth
     # sorted operands (kind, weight, leaf key, first source's kind and key, memory base key, displacement; the fourth
     # without its source and displacement) and the fifth one's kind, so that n-ary sorts (an OPADD of three
@@ -221,6 +223,7 @@ def _parse(lines, img):
     inl = []              # open inline expansions: [name, id]
     nread = 0
     sorts, nopt, lastsort = [], 0, None
+    wrec = {}             # tuple pointer -> its latest OptLeftWeightTree record in this pass (_wt_record)
     bykeys = {}           # frozenset of a sort's operand keys -> its event index (an intrinsic's args, sorted earlier)
     pend3 = None          # the operand list of the sort just logged, until the sort3 probe adds operands 3 and 4
     live, bykey = {}, {}  # sym ptr / key -> Sym (current function)
@@ -266,6 +269,7 @@ def _parse(lines, img):
             funcs.append(f)
             live, bykey, stack, uvar, equiv, inl, nread = {}, {}, [], [], [], [], 0
             sorts, nopt, lastsort = [], 0, None
+            wrec = {}
             bykeys = {}
             pend3 = None
             counts = {}
@@ -352,6 +356,7 @@ def _parse(lines, img):
             if f.optidx is None:
                 f.optidx = len(ev)
             nopt += 1
+            wrec = {}
             ev.append(("mark", "OptFuncExpr"))
         elif hk == "gc":
             ev.append(("mark", "GC"))
@@ -441,28 +446,42 @@ def _parse(lines, img):
             if vals[11] is not None and len(pend3) == 4:
                 pend3.append(dict(kind=tkind(vals[11] & 0xff), w=None, key=None, dkey=None, op=None, sym=None, dsym=None, nth=True))
             pend3 = None
+        elif hk == "sortx" and not ent and len(v) >= WT_AT + WT_FIELDS:
+            # every OptLeftWeightTree exit (17.00 x64): the node, its sources and their definitions (_wt_record)
+            rec = _wt_record(v, wrec, bykey, lastsort is not None)
+            if lastsort is not None:
+                if rec is not None and rec["t"] == "op":
+                    for o, ch in zip(lastsort, rec["a"]):
+                        o["wt"] = ch
+                _sortx_srcs(lastsort, v, bykey)
+                lastsort = None
         elif hk == "sortx" and not ent and lastsort is not None:
-            def num(x):
-                return int(x, 16) if x != "?" else None
-            for o, j in zip(lastsort, (0, 6)):
-                if o["kind"] != 13:
-                    continue
-                sk, key, base, disp, sk2, key2 = (num(x) for x in v[j:j + 6])
-                sk = tkind(sk & 0xff) if sk is not None else None
-                sk2 = tkind(sk2 & 0xff) if sk2 is not None else None
-                if sk2 is not None and (sk2 & 0xff) in (1, 2) and key2 is not None:
-                    o["dkey2"], o["dsym2"] = key2, bykey.get(key2)
-                elif sk2 is not None and (sk2 & 0xff) == 6 and o.get("b2") is not None:
-                    o["mem2"] = (o["b2"], None, bykey.get(o["b2"]))     # second source [base+d] (13.10)
-                sk = sk & 0xff if sk is not None else None
-                if sk in (1, 2) and key is not None:
-                    o["dkey"], o["dsym"] = key, bykey.get(key)
-                elif sk == 6 and base is not None:
-                    o["mem"] = (base, disp, bykey.get(base))
+            _sortx_srcs(lastsort, v, bykey)
             lastsort = None
     for f in funcs:
         name_syms(f)
     return funcs
+
+
+def _sortx_srcs(lastsort, v, bykey):
+    """sortx (OptLeftWeightTree's exit right after a sort): first and second source of the two operands."""
+    def num(x):
+        return int(x, 16) if x != "?" else None
+    for o, j in zip(lastsort, (0, 6)):
+        if o["kind"] != 13:
+            continue
+        sk, key, base, disp, sk2, key2 = (num(x) for x in v[j:j + 6])
+        sk = tkind(sk & 0xff) if sk is not None else None
+        sk2 = tkind(sk2 & 0xff) if sk2 is not None else None
+        if sk2 is not None and (sk2 & 0xff) in (1, 2) and key2 is not None:
+            o["dkey2"], o["dsym2"] = key2, bykey.get(key2)
+        elif sk2 is not None and (sk2 & 0xff) == 6 and o.get("b2") is not None:
+            o["mem2"] = (o["b2"], None, bykey.get(o["b2"]))     # second source [base+d] (13.10)
+        sk = sk & 0xff if sk is not None else None
+        if sk in (1, 2) and key is not None:
+            o["dkey"], o["dsym"] = key, bykey.get(key)
+        elif sk == 6 and base is not None:
+            o["mem"] = (base, disp, bykey.get(base))
 
 
 # 17.00 x64 (docs/c2/symkeys.md 10.1, c2scope issue #2): an operand that is a temporary with a single definition
@@ -596,7 +615,220 @@ def op_syms(o):
     out += [o[k][2] for k in ("mem", "mem2") if o.get(k) and o[k][2] is not None]
     if o.get("tree") is not None:
         out += tree_leaves(o["tree"])
+    if wt_used(o) is not None:
+        out += wt_leaves(o["wt"])
     return out
+
+
+# Weights through subtrees (17.00 x64; T33, the rules after DovaSinS's c2scope-predictor, docs/c2/symkeys.md 10.5).
+# The sortx hook logs at every OptLeftWeightTree exit (0x100abf60) after its 12 words WT_FIELDS more: the node
+# (pointer, opcode, kind, weight) and per source (four; a fifth one's pointer) WT_SRC words: pointer, kind, weight,
+# opcode, symbol key, symbol kind byte, single definition, +0x28, memory base (pointer, kind, symbol key, kind
+# byte, definition), displacement, index kind and definition. OptLeftWeightTree weighs a source first: a symbol
+# leaf whose SYM has a single definition (+0x18), and a memory operand whose base (else index) is such a leaf, take
+# that definition's weight whole (OptLeftWeightTree run on it: 0x100ac0d9, 0x100ac150, 0x100ac1a2); another leaf
+# count 1 (0 for constants, kinds 7-8) | OptHashNode; a subtree its own weight. A node: count 1 + sum, SU the
+# Sethi-Ullman max(SU_0, SU_i + 1) (+7 kind 14, +5 an intrinsic: x64 kinds; the code uses 14.00's numbers, tkind),
+# hash (OptHashNode 0x100ac8c0) opcode - 0x4f6 +
+# sum(hash(src_i) << (i & 7)) over the stored source weights in list order (after the sort of a commutative node);
+# a memory leaf fold(d) + opcode - 0x4f6 + (hash(base) << 8). Each record is a node of a weight tree; a sort's
+# operands get the tree of their source (`wt`). A node is `ok` when it reproduces its recorded hash at the traced
+# keys and all below it do; only then (and when a key is under it: `kd`) op_weight hashes it with new keys,
+# re-sorting the sources of sorted nodes (`srt`) by their new weights.
+WT_AT, WT_FIELDS, WT_SRC = 12, 69, 16
+# OptHashNode's opcode base for instructions and memory leaves (x64 0x4f6; 13.10.3077 0x24a, 14.00 0x274, 15.00 0x2bf)
+WT_OP0 = int(c2trace.c2build.get("symkeys_wt_op0", "274"), 16)
+# a memory source takes its base's definition's weight: "else" (17.00, 14.00, 15.00; 13.10 has no index check and its
+# index words repeat the base) when the base is a single-def leaf, else the index's; "both" (13.00.9466, 13.00.9044)
+# only when the base is one and the index is absent or one too
+WT_IDX = c2trace.c2build.get("symkeys_wt_idx", "else")
+WT_FN = {"h16": h16, "t6": lambda k: (k << 6) & 0xffff, "fold": lambda k: ((k >> 16) ^ k) & 0xffff}
+
+
+def _s32(x):
+    return x - (1 << 32) if x >= 1 << 31 else x
+
+
+def _wt_leaf(kind, key, skb, w, bykey):
+    """A symbol leaf (OptHashNode 0x100ac914): kind 3 the folded key; a SYM of kind byte 3 (a temporary without a
+    single definition) 64*key; else h16."""
+    s = bykey.get(key) if key is not None else None
+    if s is None:
+        return dict(t="unk", w=w)
+    fn = "fold" if kind == 3 else "t6" if skb is not None and skb & 0xff == 3 else "h16"
+    return dict(t="sym", s=s, f=fn, w=w)
+
+
+def _wt_ref(wrec, ptr, w):
+    """The record of a subtree or definition (logged just before: OptLeftWeightTree recursed into it)."""
+    r = wrec.get(ptr) if ptr else None
+    if r is None or (w is not None and r["w"] != w):
+        return dict(t="unk", w=w)
+    return r
+
+
+def _wt_src(s, wrec, bykey):
+    P, k, pw, popc, key, skb, sdef, _c28, base, bk, bkey, bskb, bsdef, disp, ik, isdef = s
+    k, bk, ik = (tkind(x & 0xff) if x is not None else None for x in (k, bk, ik))   # 14.00's kind numbers
+    if k in (1, 2):
+        return _wt_ref(wrec, sdef, pw) if sdef else _wt_leaf(k, key, skb, pw, bykey)
+    if k == 3:
+        return _wt_leaf(3, key, skb, pw, bykey)
+    if k in (5, 6):
+        if WT_IDX == "both" and bk in (1, 2) and bsdef:
+            # 13.00 (9466 1070eea3, 9044 1071fd83): the base's definition only with no index or a single-def one;
+            # else OptHashNode hashes the base by its definition (not followed here)
+            if ik is None or (ik in (1, 2) and isdef):
+                return _wt_ref(wrec, bsdef, pw)
+            return dict(t="unk", w=pw)
+        if bk in (1, 2) and bsdef:
+            return _wt_ref(wrec, bsdef, pw)
+        if WT_IDX != "both" and ik in (1, 2) and isdef:
+            return _wt_ref(wrec, isdef, pw)
+        if bk in (1, 2, 3) and popc is not None and disp is not None:
+            c = ((_s32(disp) >> 16) ^ (disp & 0xffff)) + (popc & 0xffff) - WT_OP0
+            return dict(t="mem", c=c & 0xffff, a=[_wt_leaf(bk, bkey, bskb, None, bykey)], w=pw)
+        return dict(t="unk", w=pw)
+    if k in (4, 7, 8, 9, 10, 11, 12):
+        return dict(t="fix", w=pw)
+    if k is not None and k >= 13:
+        return _wt_ref(wrec, P, pw)
+    return dict(t="unk", w=pw)
+
+
+def _wt_su(kind, ws):
+    """(SU, count) OptLeftWeightTree gives a node over sources of weights ws (0x100ac075..0x100ac0cd)."""
+    cnt, su = ((ws[0] >> 16) & 0xff) + 1, ws[0] >> 24
+    for x in ws[1:]:
+        cnt += (x >> 16) & 0xff
+        su = max(su, (x >> 24) + 1)
+    su += 7 if kind == 15 else 5 if kind == 19 else 0
+    return su & 0xff, cnt & 0xff
+
+
+def _wt_check(n):
+    """Set n["ok"] (the node reproduces its recorded hash from its sources' recorded ones, and they are ok) and
+    n["kd"] (a symbol key is under it)."""
+    t, w = n["t"], n["w"]
+    if t == "sym":
+        n["ok"], n["kd"] = w is None or WT_FN[n["f"]](n["s"].key) == w & 0xffff, True
+    elif t == "fix":
+        n["ok"], n["kd"] = w is not None, False
+    elif t == "unk":
+        n["ok"], n["kd"] = False, False
+    elif t == "mem":
+        b = n["a"][0]
+        if "ok" not in b:
+            _wt_check(b)
+        n["ok"] = b["ok"] and w is not None and (n["c"] + (WT_FN[b["f"]](b["s"].key) << 8)) & 0xffff == w & 0xffff
+        n["kd"] = b["kd"]
+    else:
+        a = n["a"]
+        ok = not n.get("more") and w is not None and all(x["ok"] and x["w"] is not None for x in a)
+        if ok:
+            h = n["c"]
+            for i, x in enumerate(a):
+                h += (x["w"] & 0xffff) << (i & 7)
+            ok = h & 0xffff == w & 0xffff and (not n["srt"] or all(a[i]["w"] >= a[i + 1]["w"] for i in range(len(a) - 1)))
+        n["ok"], n["kd"] = ok, any(x["kd"] for x in a)
+        n["su"] = w is not None and all(x["w"] is not None for x in a) and \
+            _wt_su(n["k"], [x["w"] for x in a]) == (w >> 24, (w >> 16) & 0xff)
+
+
+def _wt_record(v, wrec, bykey, srt):
+    """One OptLeftWeightTree exit record -> its node (also kept in wrec by tuple pointer), or None."""
+    x = [int(y, 16) if y != "?" else None for y in v[WT_AT:WT_AT + WT_FIELDS]]
+    ptr, opc, kind, w = x[0:4]
+    if not ptr or w is None or kind is None:
+        return None
+    kind = tkind(kind & 0xff)
+    srcs = []
+    for i in range(4):
+        s = x[4 + WT_SRC * i:4 + WT_SRC * (i + 1)]
+        if not s[0]:
+            break
+        srcs.append(s)
+    if kind < 13 or not srcs or opc is None:
+        n = dict(t="unk", w=w)      # a leaf weighed as a node, or no sources (the weight is not recomputed)
+    else:
+        n = dict(t="op", c=((opc & 0xffff) - WT_OP0) & 0xffff, a=[_wt_src(s, wrec, bykey) for s in srcs], w=w,
+                 srt=srt, k=kind, op=opc & 0xffff, more=bool(x[4 + 4 * WT_SRC]))
+        for c in n["a"]:
+            if "ok" not in c:
+                _wt_check(c)
+    _wt_check(n)
+    wrec[ptr] = n
+    return n
+
+
+def wt_hash(n, newkey):
+    """The low 16 bits of a weight tree's hash with the keys in newkey (id(sym) -> key); None if unknown."""
+    t = n["t"]
+    if t == "sym":
+        s = n["s"]
+        return WT_FN[n["f"]](newkey.get(id(s), s.key))
+    if t == "fix":
+        return n["w"] & 0xffff
+    if t == "unk" or n.get("more"):
+        return None
+    hs = []
+    for a in n["a"]:
+        h = wt_hash(a, newkey)
+        if h is None:
+            return None
+        hs.append(h)
+    if t == "mem":
+        return (n["c"] + (hs[0] << 8)) & 0xffff
+    if n.get("srt") and len(hs) > 1:
+        ws = [(a["w"] & ~0xffff) | h for a, h in zip(n["a"], hs)]
+        hs = [hs[i] for i in sorted(range(len(hs)), key=lambda i: -ws[i])]
+    h = n["c"]
+    for i, x in enumerate(hs):
+        h += x << (i & 7)
+    return h & 0xffff
+
+
+def wt_leaves(n, out=None):
+    out = [] if out is None else out
+    if n["t"] == "sym":
+        out.append(n["s"])
+    for a in n.get("a", ()):
+        wt_leaves(a, out)
+    return out
+
+
+def wt_canon(n, names):
+    """A weight tree as text that does not depend on the order sorts gave the sources of its commutative nodes
+    (their texts sorted): symbols by `names` (stable names), constants by hash, a node by its opcode constant."""
+    t = n["t"]
+    if t == "sym":
+        return names.get(id(n["s"]), "?")
+    if t == "fix":
+        return "#%x" % (n["w"] & 0xffff)
+    if t == "unk":
+        return "?"
+    a = [wt_canon(x, names) for x in n["a"]]
+    if t == "mem":
+        return "[%s+%x]" % (a[0], n["c"])
+    if n.get("srt"):
+        a.sort()
+    return "%x(%s)" % (n["c"], ",".join(a))
+
+
+def wt_name(n, names):
+    """compare / --match name of a subtree operand: up to three of its symbols and a 16-bit FNV-1a of wt_canon, so
+    that a subtree whose inner sort flips with the edit (and so whose first source changes) still pairs."""
+    h = 0x811c9dc5
+    for b in wt_canon(n, names).encode():
+        h = ((h ^ b) * 0x01000193) & 0xffffffff
+    lv = sorted({names.get(id(s), "?") for s in wt_leaves(n)})
+    return "(%s%s %04x)" % (",".join(lv[:3]), ",.." if len(lv) > 3 else "", (h ^ (h >> 16)) & 0xffff)
+
+
+def wt_used(o):
+    """The operand's weight tree when op_weight hashes it (ok, and a key under it), else None."""
+    t = o.get("wt")
+    return t if t is not None and t.get("ok") and t.get("kd") and t["w"] == o["w"] else None
 
 
 def _parse_order(f, nopt, v, bykey):
@@ -1538,6 +1770,10 @@ def op_weight(o, newkey):
     if w is None:
         return None
     lo = w & 0xffff
+    wt = wt_used(o)
+    if wt is not None:
+        h = wt_hash(wt, newkey)
+        return (w & ~0xffff) | h if h is not None else w
     if o.get("tree") is not None and tree_hash(o["tree"], {}) == lo:
         h = tree_hash(o["tree"], newkey)
         return (w & ~0xffff) | h if h is not None else w
@@ -2072,7 +2308,7 @@ def levers_sites(f, a):
             if comp in ("SU", "count"):
                 gap = (wparts(B["w"])[0] - wparts(A["w"])[0], "SU") if comp == "SU" else \
                     (wparts(B["w"])[1] - wparts(A["w"])[1], "node(s)")
-                print("#   %s line %d %s: %s (%s) vs %s (%s): decided by %s, A is %d %s behind" % (
+                print("#   %s line %d %s: %s (%s) vs %s (%s): shape mismatch, decided by %s, A is %d %s behind" % (
                     st["text"], e[3], e[2], opname(A), wstr(A["w"]), opname(B), wstr(B["w"]), comp, gap[0], gap[1]))
                 for x in need_lines(A, B, comp):
                     print("#       to change it: %s" % x)
@@ -2170,8 +2406,9 @@ def levers_sites(f, a):
         for i in range(len(pool)):
             for j in range(i + 1, len(pool)):
                 ea, eb = pool[i][3][0], pool[j][3][0]
-                if ea.rsplit(":", 1)[0] == eb.rsplit(":", 1)[0]:
-                    continue                    # the same edit with another n: covered by the n list
+                if not ea.startswith("swap:") and ea.rsplit(":", 1)[0] == eb.rsplit(":", 1)[0]:
+                    continue                    # the same edit with another n: covered by the n list (two swaps
+                    #                             are two edits: `swap:b,a swap:y,x`)
                 if (ea.startswith("sub:") or eb.startswith("sub:")) and not realizable(f, [ea, eb], keep):
                     continue
                 combos.append([ea, eb])
@@ -2231,6 +2468,21 @@ def levers_sites(f, a):
     return res
 
 
+def shape_mismatch(e, names, want):
+    """A wanted order (operand names, first to last) that the sort's (SU, count) contradicts, as (A, B, op A, op B)
+    with A wanted before B but of a smaller SU << 8 | count: no key edit reaches it (keys move only the hash; after
+    DovaSinS's c2scope-predictor). None when the order is reachable as far as the shape goes."""
+    if len(set(names)) != len(names) or any(n not in names for n in want):
+        return None
+    ops = {n: o for n, o in zip(names, e[4])}
+    for i, x in enumerate(want):
+        for y in want[i + 1:]:
+            A, B = ops[x], ops[y]
+            if A["w"] is not None and B["w"] is not None and A["w"] >> 16 < B["w"] >> 16:
+                return x, y, A, B
+    return None
+
+
 def mismatches(sa, sb):
     return [k for k in sa if k in sb and set(sigord(sa[k])) == set(sigord(sb[k])) and sigord(sa[k]) != sigord(sb[k])]
 
@@ -2244,9 +2496,20 @@ def levers_match(f, a, pts, ops, tgt, ns):
     sb = sort_sig(ref[0], nocallee=True)
     base = mismatches(sort_sig(f, nocallee=True), sb)
     print("# --match %s: %d operand orders differ now:" % (a.match, len(base)))
-    sa0 = sort_sig(f, nocallee=True)
+    evs = {}
+    sa0 = sort_sig(f, nocallee=True, evs=evs)
     for k in base[:12]:
         print("    line %d %s #%d: now 1st %s, wanted 1st %s" % (sa0[k][2], k[0], k[-1], sa0[k][0], sb[k][0]))
+    shape = [(k, sm) for k in base for sm in [shape_mismatch(evs[k][0], evs[k][1], list(sigord(sb[k])))] if sm]
+    if shape:
+        print("# %d of them are shape mismatches: (SU, count) put the operands the other way round, so no key edit "
+              "reaches them (they stay in the counts below):" % len(shape))
+        for k, (x, y, A, B) in shape[:12]:
+            print("    line %d %s #%d: wanted %s (%s) before %s (%s)" % (sa0[k][2], k[0], k[-1], x, wstr(A["w"]), y,
+                                                                      wstr(B["w"])))
+        if len(shape) == len(base):
+            print("# nothing left for keys to do: no key search")
+            return []
     import time
     t0 = time.time()
     mclasses = (a.classes or "frame,tmp,hash").split(",")
@@ -2324,16 +2587,20 @@ def stable_names(f, nocallee=False):
     return out
 
 
-def sort_sig(f, newkey=None, pass_=2, nocallee=False):
+def sort_sig(f, newkey=None, pass_=2, nocallee=False, evs=None):
     """{(opcode, operand names, ordinal): (first operand, second operand, line)} (stable names) for the pass's
     two-operand sorts; with newkey the order is the predicted one.  Sorts are matched by opcode and operand set
-    (k-th sort of that set), not by visit order: a flip upstream changes the order later sorts are visited in."""
+    (k-th sort of that set), not by visit order: a flip upstream changes the order later sorts are visited in.
+    evs: a dict that gets {key: (sort event, the name of each of its operands)}."""
     names = stable_names(f, nocallee)
     out, cnt = {}, {}
 
     def nm(o):
         if o.get("tree") is not None:          # a temp standing for OPARG x / an intrinsic: what it computes
             return tree_text(o["tree"], lambda x: names.get(id(x), "?"))
+        wt = wt_used(o)
+        if wt is not None and wt["t"] == "op":  # a subtree: by what it computes, whatever order its inner sorts gave
+            return wt_name(wt, names)
         s = o.get("sym") or o.get("dsym") or (o.get("mem") or (0, 0, None))[2]
         n = names.get(id(s), "?") if s is not None else "%s/%s" % (o["kind"], (o["w"] or 0) >> 16)
         if o["kind"] == 13 and (s is None or n == "?"):
@@ -2354,11 +2621,15 @@ def sort_sig(f, newkey=None, pass_=2, nocallee=False):
             names_ = tuple(nm(o) for o in ops)
             k = (e[2], tuple(sorted(names_)))
             cnt[k] = cnt.get(k, 0) + 1
+            if evs is not None:
+                evs[k + (cnt[k],)] = (e, [nm(o) for o in e[4]])
             out[k + (cnt[k],)] = (names_[0], names_[1], e[3], names_)
             continue
         a, b = e[4]
         k = (e[2], tuple(sorted((nm(a), nm(b)))))     # line offsets move when the edit adds lines
         cnt[k] = cnt.get(k, 0) + 1
+        if evs is not None:
+            evs[k + (cnt[k],)] = (e, [nm(a), nm(b)])
         if newkey is not None:
             wa, wb = op_weight(a, newkey), op_weight(b, newkey)
             if wa < wb:
@@ -2424,6 +2695,31 @@ def to_json(funcs):
     out = []
     for f in funcs:
         idx = {id(s): i for i, s in enumerate(f.syms)}
+        wn, wix = [], {}
+
+        def wnode(n):
+            """A weight tree node's index in the function's `wn` table (children first; a node without a key
+            under it, or not ok, is kept as its recorded weight)."""
+            if id(n) not in wix:
+                if not (n["ok"] and n["kd"]):
+                    d = dict(t="fix" if n["ok"] else "unk", w=n["w"])
+                else:
+                    d = dict(t=n["t"], w=n["w"])
+                    if n["t"] == "sym":
+                        d.update(s=idx.get(id(n["s"])), f=n["f"])
+                    else:
+                        d.update(c=n["c"], a=[wnode(a) for a in n["a"]])
+                        if n.get("srt"):
+                            d["srt"] = 1
+                        if n["t"] == "op":
+                            d.update(k=n["k"], op=n["op"])
+                if n["ok"]:
+                    d["ok"] = 1
+                if n["kd"] and n["ok"]:
+                    d["kd"] = 1
+                wix[id(n)] = len(wn)
+                wn.append(d)
+            return wix[id(n)]
         syms = [dict((k, getattr(s, k)) for k in Sym.__slots__ if k not in ("base",)) for s in f.syms]
         for d, s in zip(syms, f.syms):
             d["base"] = idx.get(id(s.base)) if s.base is not None else None
@@ -2438,6 +2734,8 @@ def to_json(funcs):
                     o[k] = [o[k][0], o[k][1], idx.get(id(o[k][2])) if o[k][2] is not None else None]
             if o.get("tree") is not None:
                 o["tree"] = tree_map(o["tree"], lambda y: idx.get(id(y)))
+            if o.get("wt") is not None:
+                o["wt"] = wnode(o["wt"])
             return o
         evs = [["alloc", idx[id(e[1])]] if e[0] == "alloc" else
                ["sort", e[1], e[2], e[3], [sop(o) for o in e[4]]] if e[0] == "sort" else list(e) for e in f.events]
@@ -2446,6 +2744,8 @@ def to_json(funcs):
                              for o in e["ops"]]) for e in f.orders]
         out.append(dict(name=f.name, optidx=f.optidx, line0=f.line0, syms=syms, events=evs, imms=f.imms,
                         orders=ords))
+        if wn:
+            out[-1]["wn"] = wn
     return out
 
 
@@ -2459,6 +2759,17 @@ def from_json(data):
         f.syms = [Sym(**{k: v for k, v in s.items() if k != "base"}) for s in d["syms"]]
         for s, sd in zip(f.syms, d["syms"]):
             s.base = f.syms[sd["base"]] if sd["base"] is not None else None
+        wn = []
+        for n in d.get("wn", ()):          # weight tree nodes (children before parents)
+            n = dict(n, ok=bool(n.get("ok")), kd=bool(n.get("kd")), srt=bool(n.get("srt")))
+            if "s" in n:
+                n["s"] = f.syms[n["s"]] if n["s"] is not None else None
+                if n["s"] is None:
+                    n["t"], n["ok"], n["kd"] = "unk", False, False
+            if "a" in n:
+                n["a"] = [wn[i] for i in n["a"]]
+            wn.append(n)
+
         def lop(o):
             o = dict(o)
             o["sym"] = f.syms[o["sym"]] if o["sym"] is not None else None
@@ -2470,6 +2781,8 @@ def from_json(data):
                     o[k] = (o[k][0], o[k][1], f.syms[o[k][2]] if o[k][2] is not None else None)
             if o.get("tree") is not None:
                 o["tree"] = tree_map(o["tree"], lambda i: f.syms[i])
+            if o.get("wt") is not None:
+                o["wt"] = wn[o["wt"]]
             return o
         nopt = 0
         for sy in f.syms:                    # exports made before optimiser symbols were named `$o<n>`
@@ -2602,7 +2915,20 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, help="levers --match: worker processes (default min(8, cores))")
     ap.add_argument("--batch", help="whatif: edit sets from FILE (or - for stdin), one per line; the export is loaded once")
     ap.add_argument("--compact", action="store_true", help="whatif --batch: one line per edit set")
+    # wanted orders read off the original's code (tools/opsites.py, after DovaSinS's c2scope-predictor)
+    ap.add_argument("--asm-vs", help="levers / sites: the original's code (ORIG.s); the wanted order of every pass-2 "
+                    "sort it shows becomes a --site (docs/c2/symkeys.md section 13)")
+    ap.add_argument("--asm-func", help="levers / sites --asm-vs: unused (ORIG.s holds one function); kept for symmetry")
+    ap.add_argument("--asm-ours", help="levers / sites --asm-vs: our compile as saved by --asm-save (no compile)")
+    ap.add_argument("--asm-save", help="levers / sites --asm-vs: save our traced compile (export, IL, listing) here")
+    ap.add_argument("--asm-all", action="store_true", help="levers --asm-vs: list every sort, not only those read")
+    ap.add_argument("--asm-keep", action="store_true", help="levers --asm-vs: also constrain the orders read as "
+                    "already right (default: only those to change are --site; the rest count as other flips)")
     a = ap.parse_intermixed_args(argv)
+    if a.asm_vs and a.cmd in ("levers", "sites"):
+        import opsites
+        if opsites.prepare(a, cl, sys.modules[__name__]):
+            return 0
     if a.cmd in RUST_CMDS and not a.imm and rust_engine():
         return run_rust(a, cl)
     if a.from_:

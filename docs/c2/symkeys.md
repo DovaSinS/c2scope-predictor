@@ -209,8 +209,9 @@ expansions of one helper in one statement exists only as such an edit: the M&B 0
 temps from the hash pool (blocks of 32, no free list of their own; after the optimiser they are freed onto the
 temp list, section 8.1). As a memory base they hash by `64*key`, so
 through the `<< 8` of a memory operand only `key & 3` reaches the weight (`[$o key 8554+0]` h8025, 8557 h4025;
-model: `KEYED_BASE` in symkeys.py); a reader temporary as a base may hash by its single definition and is still
-taken as fixed. Edits: `add:hash@V:n` / `sub:hash@V:n` (V any symbol, `$o<n>` included: the n-th symbol the
+model: `KEYED_BASE` in symkeys.py); a reader temporary as a base may hash by its single definition, which only the
+weight trees of 7.2 / 10.5 follow (every build: 13.00.9044, 13.00.9466, 13.10.3052 / 3077, 14.00, 15.00, 17.00; not
+the Xbox 360 table). Edits: `add:hash@V:n` / `sub:hash@V:n` (V any symbol, `$o<n>` included: the n-th symbol the
 optimiser made), and `levers` tries hash edits at the first value-numbering temp of every source line (for
 `--match` over the whole function, since those temps come after any reader target; `--classes` picks the
 classes). `compare` and `levers --match` name optimiser symbols `$o~k` (the k-th one a sort depends on), so a
@@ -243,7 +244,8 @@ the last dependency (`FastKeys`, equal to the full replay on the M&B export).
 
 Predictive mode is a replay of the traced stream with edits (add/sub n allocations of a class at a point, delete a
 symbol, swap two first references); the sort model recomputes every two-operand weight whose hash depends on a key it
-can follow (named leaves, field views, multi-def temps, member operands, the first two sources of a subtree). `compare` and `levers --match` pair
+can follow (named leaves, field views, multi-def temps, member operands, the first two sources of a subtree; on
+every build but Xbox 360 whole subtrees and single-definition temps through the weight trees, 7.2 / 10.5). `compare` and `levers --match` pair
 the sorts of two compiles by opcode and operand set (the k-th sort of that set), not by visit order, which a flip
 upstream changes (before this the table's first and last rows counted 788 and 131 pairs). Pure
 source analysis is not attempted: the temp counts come from the reader and the optimiser. The cheapest input is one
@@ -261,8 +263,8 @@ traced compile (3-5 s for 0x00806ab0). Measured accuracy, prediction vs a traced
 
 The edit is only as right as its translation of the source change: a construct that also adds temps or reorders
 first references needs those edits too, and a different helper (another inline body) is not modelled (it changes which
-symbols meet at the site). Sorts whose operands are deeper subtrees are taken as unchanged (none differed in the runs
-above). Keys made after the first OptFuncExpr (optimiser temps) are replayed with the traced stream, so they are right
+symbols meet at the site). Sorts whose operands are deeper subtrees are taken as unchanged where no weight tree
+covers them (none differed in the runs above). Keys made after the first OptFuncExpr (optimiser temps) are replayed with the traced stream, so they are right
 only while the edit does not change what the optimiser makes.
 
 ## 6. Fallout 3
@@ -326,8 +328,8 @@ model then moves a member operand's weight by `(hash(new) - hash(old)) << 8` (`<
 `whatif add:frame@_p:6` on l0 predicts that flip and `compare --vs l6` scores 5/5 keys, 1/1 orders; the /FAs listings
 change from `fld [p]; fmul [q]` to `fld [q]; fmul [p]`; the same on 3052. 13.10.3052 has the same hooks as 3077, found
 by unique byte context and read side by side (port-1310.md section 16). Not modelled (as on 14.00): a member operand
-whose base is an address temporary with one definition (`[t64+0]`, hash from its definition). **[C: runs; I: that no
-other 13.10 site creates views]**
+whose base is an address temporary with one definition (`[t64+0]`, hash from its definition), except through the
+weight trees of 7.2 (13.10.3077). **[C: runs; I: that no other 13.10 site creates views]**
 
 ### 7.1 What a global costs in keys (13.10.3077, probe tests/data/symkeys_glob.cpp) **[C]**
 
@@ -354,6 +356,73 @@ hash (04e2) is tiny and its operand sorts last in the four-operand adds above; a
 (4095: ffe1). Keys move by whole blocks of 32 when a block boundary is crossed (rule 6), so the number of globals
 to remove is found with `levers`, not by subtraction. The constraint is function-wide and
 coupled across sites, which is what `levers --site` is for.
+
+### 7.2 Weights through subtrees on x86 (T33) **[C]**
+
+OptLeftWeightTree has the 17.00 code shape on 13.10.3077 (0x1075d908), 14.00 (0x10bb64b0) and 15.00 (0x511037e0):
+a source whose SYM (+0x18) has a single definition (+0x14) takes that definition's weight whole; a memory source
+whose base (14.00 / 15.00 +0x2c, 13.10 +0x34) is such a leaf does too, then (14.00 / 15.00 only) the index (+0x30);
+any other leaf count 1 (0 for kinds 7-9) | OptHashNode; a node SU / count as 10.5 (+7 kind 15, +5 an intrinsic, kind
+19). OptHashNode: `opcode - B + Σ hash_i << (i & 7)` over the stored hashes (+0x10), memory `fold(d) + opcode - B +
+(hash(base) << 8)`, B = 0x24a (13.10.3077), 0x274 (14.00), 0x2bf (15.00) (`symkeys_wt_op0`; 17.00 0x4f6). The
+`sortx` hook of those three builds logs the same 69 words with their offsets (tuple: opcode +4, kind +8, weight
++0x10, sources +0x28, next +0; SYM +0x18: kind byte +4, definition +0x14, key +0x1c; 13.10's index fields repeat
+the base, which its OptLeftWeightTree does not check), so the parser and model of 10.5 apply unchanged (kinds in
+14.00's numbers). Every tree reproduces its recorded weights, so it is enabled on the three builds:
+
+| build | input | pass-2 operands | trees ok | modelled before / after | the rest |
+|---|---|---|---|---|---|
+| 14.00 | tests/data/symkeys.cpp, symkeys_nary, symkeys_hash, symkeys_glob | 437 | 437 (460 instruction nodes: hash and SU / count all) | 208 / 370 | 67 constants |
+| 15.00 | the same | 437 | 437 (460) | 208 / 370 | 67 constants |
+| 13.10.3077 | the same | 426 | 426 (236) | 225 / 359 | 67 constants |
+| 14.00 | Fallout 3 0x005c6320 (work/scratch/symkeys/f3/5c6320/c8.cpp; keys 6 504/6 504 as before) | 266 | 264 | 160 / 188 | 76 constants, 2 calls' subtrees (SU9) not reproduced: fixed as before |
+| 14.00 | zlib 1.2.1, the 12 library .c files | 5 934 | 5 934 (1 259 instruction nodes) | 2 563 / 3 821 | 2 113 constants |
+| 15.00 | the same | 5 950 | 5 950 (1 263) | 2 564 / 3 836 | 2 114 constants |
+| 13.10.3077 | the same | 5 847 | 5 847 (1 216) | 3 063 / 3 768 | 2 079 constants |
+| 14.00 | Fallout 3 0x00806ab0 (best1.cpp; keys 48 486/48 486) | 1 588 | 1 588 (1 543) | 904 / 1 427 | 161 constants |
+
+What-if against compiles: sub.cpp /DPAD as `add:frame@_v:30` (tests/data/symkeys_subtree_x86): every pass-2 sort
+weight predicted, 26 of 26 on 14.00 and 15.00 (old model 23), 25 of 25 on 13.10.3077 (old 24); orders 26/26, 25/25
+(1 really changed, predicted). Fallout 3 0x00806ab0, ba0.cpp against pk3 / pk15 (3 or
+15 dead locals before `vC01`, section 5's rows) as `add:frame@_vC01:3` / `:15`: every pass-2 sort weight tuple predicted,
+794 of 794 both (old model 516 and 507); orders 794/794 (15 and 20 really changed, all predicted);
+keys 711 / 709 of 712 (the misses are optimiser temporaries, section 5).
+
+On 13.10.3077, 13 operands of symkeys_hash.cpp differ from the old model under a key shift: `[$o83 key 167+..]`
+second sources taken as a hash-class base (64*key through `<< 9`) are single-definition temporaries, whose
+definition the tree follows.
+
+**13.10.3052, 13.00.9466, 13.00.9044.** OptLeftWeightTree read on each (3052 0x107701d4, 9466 0x1070eea3, 9044
+0x1071fd83) next to 3077's, with its SU / count helper (3052 0x1077025e, 9466 0x1070e30b, 9044 0x1071f734: the same
+loop, +7 kind 15, +5 kind 19 in 14.00's numbers, count 0 for kinds 7-9) and OptHashNode (`sub ax, B`: 3052 0x24a,
+9466 0x248 = 3077's minus 2 like every pseudo-opcode, 9044 0x247; memory `fold(d) + opcode - B + (hash(base) << 8)`).
+3052 is 3077's code byte for byte (index words repeat the base). 9466 and 9044 differ in one rule: a memory source
+takes its base's definition's weight only when the index (9466 +0x38, 9044 +0x34) is absent or a single-definition
+leaf too (9466 0x10710b4e..0x10710b9e, 9044 0x1071fe2d..0x1071fe78); otherwise OptHashNode hashes it, the base by its
+definition, which the parser leaves unfollowed (`unk`). Build key `symkeys_wt_idx: "both"`; the sortx index words
+read the index there. In every input below no pass-2 memory source had an index (the case never arose), so the
+rule is code-read only. 9044's layout (weight +0xc, sources +0x1c, leaf SYM +0x14, memory base +0x30, displacement
++0x2c) goes into its 69 words (work/port1300/mktable9044.py `WTX`); 9466's are 3077's with the index at +0x38
+(work/port9466/mktable9466.py); 3052's are 3077's at its address. Traced on a RunPod CPU pod (tools/pod), zlib 1.2.1
+the official sources (inflate.c without the game patch used in the rows above):
+
+| build | input | pass-2 operands | trees ok | instruction nodes (hash, SU / count) | modelled before / after | the rest |
+|---|---|---|---|---|---|---|
+| 13.10.3052 | tests/data/symkeys.cpp, symkeys_nary, symkeys_hash, symkeys_glob | 426 | 426 | 236 / 236 | 225 / 359 | 67 constants |
+| 13.00.9466 | the same | 426 | 426 | 237 / 237 | 225 / 359 | 67 constants |
+| 13.00.9044 | the same (6 functions in symkeys.cpp) | 364 | 364 | 208 / 208 | 189 / 310 | 54 constants |
+| 13.10.3052 | zlib 1.2.1, the 12 library .c files | 5 881 | 5 866 | 1 223 / 1 223 | 3 072 / 3 780 | 2 086 constants; 15 fifth operands of five-operand sorts (no record) |
+| 13.00.9466 | the same | 5 911 | 5 896 | 1 225 / 1 225 | 3 087 / 3 810 | 2 086 constants; 15 fifth operands |
+| 13.00.9044 | the same | 5 315 | 5 308 | 1 015 / 1 015 | 2 864 / 3 404 | 1 904 constants; 7 fifth operands |
+
+Every recorded tree reproduces (hash, SU and count at every node), so the trees are enabled on the three builds.
+What-if against traced compiles: sub.cpp /DPAD as `add:frame@_v:30`: 25 of 25 pass-2 sort weights on each (old
+model 23; the same script gives 23 on 3077's fixture), keys 55/55, orders 25/25 (1 really changed, predicted).
+zlib dead-local variants as 10.5's (1, 3 at the top of adler32 and longest_match, 6 / 30 inflate_fast, 5 / 17 inflate,
+2 / 7 compress_block, 3 / 5 send_tree; `add:frame@<first local>:n`, 12 compiles per build): weights 1 666 / 1 666
+(3052, 9466; old model 1 454) and 1 656 / 1 656 (9044; old 1 446), keys 548/548 (9044 540/540), orders 1 666/1 666
+(1 656/1 656), 2 really changed (inflate +17), both predicted. Fixtures tests/data/symkeys_subtree_x86/*.13.10.3052,
+*.13.00.9466, *.13.00.9044 (run_tests symkeys_subtree_x86_tests).
 
 ## 8. The optimiser's value-numbering temps (hash class)
 
@@ -522,7 +591,8 @@ are not the same ones (`$o~k` pairing). **[C: compare run]**
   re-sorted). The input order of a list is not traced, so operands that end with equal weights are taken in the
   traced order.
 - 13.10: the `free2` probe is the only path for non-temp frees seen. Member operands based on single-definition
-  address temporaries (`[t+d]`) are taken as fixed on every build.
+  address temporaries (`[t+d]`) are followed through their definition on every build (weight trees, 7.2 and 10.5;
+  13.10.3052, 13.00.9466 and 13.00.9044 since the tree hooks of 7.2).
 
 ## 10. cl 17.00 x64
 
@@ -553,7 +623,7 @@ in the build table (`hooks.symkeys` and the `symkeys_*` keys) and in parser swit
 | hshwalk / hshasg | 100a4b80 / 100d8d20 | `HshBuildTable` / `HshEnterAssign` | |
 | pool | 10093a80 | `SymAllocPool` exit | first key of the block (`eax>4>0x20`) |
 | sort | 1016ede0 | `MscMergeSort<Tuple>` called from 0x100ac143 (`symkeys_sort_ret` 100ac148) | node edi: opcode (+8), line (+0x20); per operand kind (+0xc), weight (+0x18), leaf key (+0x24>0x20), first source kind / key; the two displacements (+0x38); per operand the def tree of a temp (18 words, below) |
-| sortx | 100abf60 | `OptLeftWeightTree` exit | sources of the first two operands (memory: base +0x30, displacement +0x38) |
+| sortx | 100abf60 | `OptLeftWeightTree` exit | sources of the first two operands (memory: base +0x30, displacement +0x38); then, at every call, the node and its first four sources with their definitions (69 words, weight trees: 10.5) |
 | sort3 | 100ac148 | probe at the sort's return | third and fourth operands, fifth one's kind |
 | (skip) | 100a8bc0 / 100a7370 / 100a7410 : 5, 100a7260 : 7, 100cec10 : 4 | SymMakeTmpReg / SymMakeTmpVar / SymMakeHashVar, Tuple::MakeTmpReg, Tuple::MakeTmpVar | forwarders between SymAlloc and the creator |
 
@@ -603,7 +673,8 @@ the 9 `a`/`b` and `x`/`y` sites and the outer nested select, with the inner `and
 with m declared first (`/DM_FIRST`, `swap:m,a`): 7 of 7 pass-2 orders (1 changed, predicted) and all 18 OPINTRINSIC
 operand weights of both passes predicted exactly, the nested arms of pass 1 included; `levers --site '11:a>m'` finds
 `swap:m,a` first. On non-intrinsic code nothing changes: no operand of symkeys.cpp, symkeys_nary.cpp or ncol/fp.cpp
-gets a tree (the OPARG temps appear only in intrinsic sorts). run_tests symkeys17_intrin_tests; the Rust engine has
+gets a tree (the OPARG temps appear only in intrinsic sorts). Since T33 the weight trees of 10.5 cover these operands
+too (and take precedence when they reproduce the recorded weights); `tree` still names them in `sites` and `compare`. run_tests symkeys17_intrin_tests; the Rust engine has
 the same model (tests/symkeys_rs_diff.py covers the fixtures). Not covered: more than two arguments, a nesting whose
 inner intrinsic is the OPARG's source directly (kind 13) rather than through a temp, and naming the intrinsic itself
 (the arm is printed as its leaves, `(m key 9, b key 6)`).
@@ -666,7 +737,8 @@ In all, 855 of 857 keys and 2 385 of 2 385 pass-2 orders, the 8 orders that real
 keys missed are optimiser temporaries of the unused-parameter probe: the parameters' new keys flip a pass-1 sort,
 which changes the tuple order the optimiser numbers its temps in (section 5: optimiser symbols are right only while
 the edit does not change what the optimiser makes). Few orders change because on x64 most commutative operands are
-temporaries that hash by their definition, constants, or `[$o+d]` members whose base is an address temp (the x64
+temporaries that hash by their definition (followed since T33: 10.5), constants, or `[$o+d]` members whose base is
+an address temp (the x64
 code loads a pointer member's address into a temp first: `p->fx * q->fx` sorts `[$o22 key 64+0]` against
 `[$o21 key 65+0]`, not `[p+0]` against `[q+0]`), and a pad at the top shifts every later frame key alike; what flips
 orders is a key crossing into a later block (rule 6) against an operand of another class.
@@ -704,11 +776,90 @@ and their exports; run_tests symkeys17_levers_tests).
 - A memory leaf's displacement is logged at the sort (`symkeys_sort_disp`), not in `sort3` (shown as `+?` for the
   third and fourth operands when absent); the hash itself is recorded, so the model is not affected.
 - Sorts whose first source changes with the edit (an inner sort flips, so the outer OPADD's subtree is named by
-  another symbol) are not paired by `compare` (k_two: 3 of its 4 sorts paired).
+  another symbol) were not paired by `compare` (k_two: 3 of its 4 sorts paired); with weight trees they are (10.5).
 - The creator column stops after 16 stack words; `Tuple::MakeTmpVar` and deeper forwarders can still appear as
   the creator.
 - tests/run_tests.py's symkeys checks expect x86 names (`_c:1`, `_r@S::meth#1:7`); on x64 the same rows read
   `c:1`, `r@S::meth#1:7`, so the tests would need x64 expectations before they run on this build.
+
+### 10.5 Weights through subtrees (T33)
+
+The rules are DovaSinS's (https://github.com/DovaSinS/c2scope-predictor, MIT; docs/msvc17-findings.md section 1.3,
+conv.cpp `op_terms` / `LeafRec` / `op_weight_eval`): every pass-2 operand weight is a linear form of symbol keys
+through its subtree, so key edits move operands that symkeys used to take as fixed (a single-definition temporary,
+a `[t + d]` member whose base is such a temporary, a subtree deeper than its first two sources). His converter reads
+the trees off an IL dump at pass 2's entry and matches them to the sort events by weight; here they come from the
+trace itself, so every rule is checked against the weight the compiler stored. **[C]**
+
+What OptLeftWeightTree (0x100abf60) and OptHashNode (0x100ac8c0) do, read and then traced:
+
+- A source that is a symbol leaf whose SYM has a single definition (+0x18): OptLeftWeightTree is run on that
+  definition and the source takes its whole weight (SU, count and hash; 0x100ac0d9). A memory source whose base
+  (+0x30) is such a leaf takes the base's definition's weight whole, whatever the displacement (0x100ac150); else
+  the same for the index (+0x34, 0x100ac1a2). DovaSinS saw `[tree_base + 0]` only; the code ignores the displacement.
+- Any other leaf: count 1 (0 for constants, kinds 7-8), SU 0, OptHashNode: a named symbol h16(key), a SYM of kind
+  byte 3 (a temporary without a single definition) 64*key, kind 3 the folded key, a memory leaf
+  `fold(d) + opcode - 0x4f6 + (hash(base) << 8)`, constants their folded value.
+- A subtree (kind 12 and up): its own weight, computed first. A node over sources w_0..w_n (in list order, i.e.
+  after the sort for a commutative node): count `1 + Σ count_i` (8 bits), SU `max(SU_0, SU_i + 1)` (the code's
+  Sethi-Ullman loop; +7 for kind 14, +5 for an intrinsic, kind 18), hash `opcode - 0x4f6 + Σ hash_i << (i & 7)`
+  over the stored 16-bit hashes.
+
+The `sortx` hook (OptLeftWeightTree's exit, every call) logs 69 more words: the node (pointer, opcode, kind,
+weight) and its first four sources (pointer, kind, weight, opcode, SYM key, SYM kind byte, single definition, +0x28,
+memory base pointer, kind, key, kind byte and definition, displacement, index kind and definition), and a fifth
+source's pointer. The parser (`_wt_record`) makes one node per record, keyed by tuple pointer for the pass, so a
+definition or subtree is the record logged just before (OptLeftWeightTree recursed into it); each sort operand gets
+the tree of its source (`wt`; export: the function's `wn` table). A node is `ok` when its hash from its sources'
+recorded hashes equals its recorded one and every node below is ok; only such trees with a symbol under them are
+used. op_weight then hashes the tree with the new keys, re-sorting the sources of nodes that were sorted (stable,
+by their new weights) before hashing their parent; any other operand keeps the old model. `levers`, `whatif`,
+`compare` and `sites` read it through op_weight and op_syms; Rust has the same (`WNode`, `wt_hash`).
+
+Checked against the recorded weights (every pass-2 operand of each compile; `ok` = all its nodes reproduce):
+
+| input | pass-2 operands | trees ok | modelled before / after | the rest |
+|---|---|---|---|---|
+| tests/data/symkeys.cpp | 118 | 118 (60 instruction nodes: hash 60/60, SU and count 60/60) | 57 / 100 | 18 constants |
+| tests/data/symkeys17_subtree/sub.cpp (base) | 53 | 53 | 36 / 45 | 2 constants, 6 temps of calls |
+| zlib 1.2.1, all 14 .c files | 6 485 | 6 485 (SU and count: every node, with the +7 / +5 above) | 3 180 / 4 075 | 2 338 constants, 64 temps whose tree has no key, 8 that a +1 / +97 key shift leaves equal |
+
+Of the operands both models follow, 2 of 57 on symkeys.cpp and 98 of 3 161 on zlib differ under a key shift: the
+old model took a single-definition temporary as 64*key when the recorded hash was within 0x100 of it (`_tmp_ok`), and
+the tree, which reproduces every node, says it hashes by its definition. DovaSinS's other two rules do not appear in
+the trace: the weighed tree has no OPASSIGN definitions (a temp's definition is the instruction that computes it, so
+"a single-source OPASSIGN weighs as its source" is the IL dump's copy, not OptLeftWeightTree's input), and the node's
+opcode is read as weighed, so `x + (-c)` needs no OPSUB rewrite here (it is one in the IL at pass 2's entry).
+
+What-if against compiles (`compare` orders, and the multiset of pass-2 sort weight tuples predicted exactly):
+
+| edit | sorts | weights predicted, new / old model | orders predicted (really changed) |
+|---|---|---|---|
+| kx87 lever (10.3): `add:frame@s:1 add:frame@q:4` | 7 | 7 / 3 | 7/7 (1) |
+| sub.cpp /DPAD: 30 dead locals before v, `add:frame@v:30` (6 functions) | 26 | 26 / 21 | 26/26 (1) |
+| the other fixtures (kparams, kdead, intrinsic probes) | 37 | as before | as before |
+| zlib: 1, 3 dead initialised ints at the top of adler32, longest_match; 6, 30 inflate_fast; 5, 17 inflate; 2, 7 compress_block; 3, 5 send_tree (`add:frame@<first local>:n`, 12 compiles) | 1 644 | 1 644 / 1 415 | 1 644/1 644 (5: send_tree +3, +5 two each, as 10.3; inflate +17 one) |
+
+Keys 568 of 568 in the zlib rows. Every pass-2 weight of the 12 zlib variants (and of the two probes above) is predicted exactly with the trees;
+the orders were right before as well (where the old model got a weight wrong it did not cross the other operand), so
+what the trees add is weights the search can trust: `levers` now sees the operands it took as fixed move.
+
+**Pairing subtrees in `compare` / `levers --match`.** Sorts are paired by opcode and operand names; a subtree used
+to be named by its first source, which changes when an inner sort flips with the edit, so such sorts went unpaired
+or were paired with the wrong one (a coordinator's check, work/verify/t33b = tests/data/symkeys17_subtree/pair.cpp,
+`((a & b) + (c | d)) * ((b ^ c) + (d & a)) + ...` with `c = 0; b = 0;` at the top as `swap:c,a swap:b,a`: 15
+sorts paired, `line 7 OPADD #1: predicted 1st b~1, traced 1st d~1`, although all 17 pass-2 weight tuples were
+predicted exactly: the two OPADDs of line 7 had been crossed). A subtree with a weight tree is now named by what it
+computes: up to three of its symbols and a 16-bit FNV-1a of its canonical text, the sources of sorted nodes in text
+order (`(a~1,s~1 d091)`). That compare now pairs 17 of 17, predicted 17/17, 7 really changed, all predicted.
+
+Shape check (T33 item 3): keys move only the low 16 bits, so a wanted order whose operands' `(SU, count)` say the
+other way round cannot be reached. `levers --match` now lists such orders as shape mismatches (`# N of them are
+shape mismatches ... wanted A (SU0 n1 h0020) before B (SU1 n4 h60e1)`) and runs no search when all differing orders
+are; `levers --site` reported them already (now worded "shape mismatch, decided by SU / count").
+
+Fixtures: tests/data/symkeys17_subtree (sub.cpp, base / pad exports, pair.cpp / pair_var.cpp and their exports,
+shape_ref.json: symkeys.cpp's kthis with one pass-2 order reversed); run_tests symkeys17_subtree_tests; the 17.00 fixtures were re-exported with the new hook.
 
 ## 11. cl 13.00.9044 (VC6 Processor Pack 5)
 
@@ -736,7 +887,7 @@ instructions over 5 bytes, nothing branches into them, no overlaps). **[C]** unl
 | hshwalk / hshasg | 107338f0 / 107224d5 | `HshBuildTable` (GlobalOptimize 1073e27e; walk, then every OPASSIGN 0x25d through `HshEnterAssign(ecx, 1)`) / `HshEnterAssign` | |
 | pool | 1071c6fb | `SymAllocPool` exit | first key of the block (`eax>4>0x1c`) |
 | sort | 10725527 | `MscMergeSort` (`ecx` list, `edx` compare = OptCmpHashVal 10724175, unsigned weight at +0xc, descending) called from 1071fedf (`symkeys_sort_ret` 1071fee4) | entry: return address, weight / kind / memory base key (+0x30) / displacement (+0x2c) of the first two list members, each one's second-source base key; exit: node (`ebp`) opcode and line (+0x10), per operand kind, weight (+0xc), leaf key (+0x14>0x1c), first source kind / key (+0x1c) |
-| sortx | 1071fd83 | `OptLeftWeightTree` exit | first two sources of the first two operands (as 3077's, offsets -4 / -0xc) |
+| sortx | 1071fd83 | `OptLeftWeightTree` exit | first two sources of the first two operands (as 3077's, offsets -4 / -0xc); then the 69 weight-tree words (7.2: weight +0xc, sources +0x1c, SYM +0x14, memory base +0x30, displacement +0x2c, index +0x34) |
 | sort3 | 1071fdfc | the join after the sort (`mov ecx,ebp; call OptExpr2`) | third and fourth operands, fifth one's kind |
 | immnew, immwalk, immfree, newgr | 1072e93b, 10730589, 1073059c, 1070637f | `keys --imm` only (11.5): GrgRewriteImmedAsReg, the bucket walk of 1073053e and its frees, GrgNewGlobreg | |
 | (skip) | 1070260e : 3, 10722a72 : 3, 107025f6 : 2, 1071329e : 2 | SymMakeTmpReg, SymMakeHashVar, TupMakeTmpReg, TupMakeTmpVar | forwarders between SymAlloc and the creator |
@@ -1013,8 +1164,9 @@ C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python c
   Without a build, or with `C2SCOPE_PY=1`, everything runs in Python as before. `sites`, `events`, `export`, `tmps`
   and `keys --imm` are Python only.
 - The output is Python's, byte for byte except the timing figures. `tests/symkeys_rs_diff.py` diffs the two per
-  command (stdout, stderr, exit code): 231 of 231 cases on the symkeys17 and symkeys17_intrin fixtures (17.00;
-  run_tests runs the 162 `--quick` ones); on work/ exports 13.10 g1310 + mem1310 201 of 201, Fallout 3 0x00806ab0 (best1, `--match jp18`)
+  command (stdout, stderr, exit code): 351 of 351 cases on the symkeys17, symkeys17_intrin and symkeys17_subtree
+  fixtures (17.00; run_tests runs the 249 `--quick` ones), 79 of 79 on each tests/data/symkeys_subtree_x86 base
+  export (14.00, 15.00, 13.10.3077, `--match` the PAD one); on work/ exports 13.10 g1310 + mem1310 201 of 201, Fallout 3 0x00806ab0 (best1, `--match jp18`)
   14 of 14, 0x005c6320 15 of 15, Spore RotateSH 13 of 13, M&B Operation::execute 13 of 13. A change to these commands
   in symkeys.py has to be made in the crate too; the test fails otherwise.
 - The same applies to tools/x64metrics.py: `lev` and the difflib opcodes `metrics()` uses run in the extension module
@@ -1035,3 +1187,87 @@ Measured (M-series laptop with 10 cores, wall clock, one process each, Python wi
 | `levers --site` x3 g_visitor_scene `--classes glob --n 1,2,4,8 --depth 2` (section 5's M&B run) | 562 s | 13.1 s | 43x |
 | `levers --site` x3 `--depth 3 --pool 12 --classes frame,tmp,glob,hash --per-expansion`, M&B | 3485 s | 53.3 s | 65x |
 | the 191 fixture cases (small functions: interpreter start-up dominates) | 28.8 s | 2.8 s | 10x |
+
+## 13. Wanted orders read off the original's code (`--asm-vs`, tools/opsites.py)
+
+The method is DovaSinS's, from https://github.com/DovaSinS/c2scope-predictor (MIT; its docs/msvc17-findings.md
+section 2 and conv.cpp `asm_values`): a register-independent value graph over the original's code and ours, in
+which commutative instructions pair by the values of their operands, so the original's operand order can be read
+against ours whatever registers either allocator chose. tools/opsites.py is our own implementation of the idea
+(T33 item 2), wired into `levers` and `sites`:
+
+```sh
+uv run tools/symkeys.py sites  tu.cpp --func F --asm-vs ORIG.s [--asm-save B.json] -- <cl args>   # wanted vs ours, per sort
+uv run tools/symkeys.py levers tu.cpp --func F --asm-vs ORIG.s [--asm-keep] [levers options] -- <cl args>
+uv run tools/symkeys.py levers --asm-ours B.json --func F --asm-vs ORIG.s ...                     # saved compile: no trace
+uv run tools/opsites.py orig variant.cpp --func F --out ORIG.s -- <cl args>       # a compile's listing as an ORIG.s
+```
+
+`levers --asm-vs` turns every order it reads into a `--site` (by default only the sorts to change; `--asm-keep`
+also holds those read as already right, which pins the search to the original's code at every visible site), then
+runs the usual search (Python or the Rust engine; neither needed anything new, see the last point below).
+
+**How a sort is tied to an instruction.** The traced compile adds one field to the `sort` hook (the node register at
+its exit: the tuple OptLeftWeightTree sorted) and dumps the IL at dop2_Codegen and at EncEmitFunc. The tuple a
+pass-2 sort orders is the object codegen lowers, so its pointer names the final instruction (exact, on all
+builds; DovaSinS matches sorts to codegen-IL sites by leaf keys instead). Two lowerings make a new tuple: an
+intrinsic (found by the final instruction that writes the sort's result temp, `t76`) and x87 `fmul m` / `fadd m`,
+which take the tuple of the load they fold (found through the sources' definitions, OPCONVERT / OPPAREN / OPASSIGN,
+four deep). The final IL is aligned with our listing by mnemonic.
+
+**Values** (one hash-consed table for both columns): registers hold the value last written; affine forms for add /
+sub / lea / inc / dec / neg / shl / imul by a constant; sorted operand sets for and / or / xor / imul; commutative
+pairs for SSE add / mul and packed integer ops; zero idioms; call clobbers (x64: rax, rcx, rdx, r8-r11, xmm0-5;
+x86: eax, ecx, edx, xmm); globals by order of first use (the original names them by address, our object by
+relocation); loads by address. Unlike conv.cpp, stores are forwarded to later loads of the same address, so a spill
+or frame variable reads back as the value stored whatever slot either frame gave it (x87 `fadd [esp+0x14]` against
+`fadd [esp+0x10]` pairs). The x87 stack is modelled (fld, fst, fxch, the arithmetic forms, a call's st0).
+
+**Sites and verdicts.** A site is a commutative instruction with two non-constant operands (add, and, or, xor, imul,
+test, cmp; SSE scalar / packed add, mul, and, or, xor; packed integer add, mul, compare-equal, min, max, avg; x87
+fadd, fmul) or an address `[base + index]` (scale 1). Ours and the original's pair by (kind, family, width, operand
+values) when both have equally many such sites (the k-th with the k-th), else by (family, values) when that is
+unique. Same order: the sort is right; the other order: swap. Not read, and reported per sort (`sites --asm-vs`):
+
+| status | meaning |
+|---|---|
+| fixed | a constant operand (sorted last by weight) |
+| forced | the codegen IL writes an operand (`s2 = s2 + s1`): `add s2, s1` whatever the order |
+| gone | the tuple is no instruction of its own (folded into an address, deleted) |
+| memory | SSE / integer site with a memory operand: codegen folds the load into the second position whatever the sort says (kx87: `[p+0]` first or `s` first both give `mulss xmm2, [rcx]`) |
+| hidden | x87: an operand that reached the stack before this block, was used before (copied by `fld st(i)`, stored), or stays after the op (`fadd st(3)`): its place comes from the x87 stack allocation, not from the sort |
+| unpaired / equal / ambiguous | no partner in the original, or several; both operands one value; a `--site` text that would select a sort with the other wanted order, or one instruction found for two sorts |
+| n-ary | three or more operands: chains are not read |
+
+An x87 site's order is the order its two operands reached the stack (a memory operand at the instruction): stack
+positions alone fail when the original schedules an fxch between the loads and the op (0x00806ab0 line 293: ours
+`faddp st(2)`, the original `fxch st(2); faddp st(1)`, the same order).
+
+**Measured** (verdicts against the variant's export, sorts paired as `compare` pairs them; "real" = orders that do
+differ; levers from the listing alone):
+
+| case | build | read (same + swap) | wrong | real flips read | levers |
+|---|---|---|---|---|---|
+| tests/data/symkeys17_intrin base vs FLIP_KEYS | 17.00 | 11 (1 + 10) | 0 | 10 of 10 | `swap:b,a swap:y,x` among the 3 sets that satisfy all 10 |
+| zlib inflate_fast vs `dmask = 0;` before `state = ...` | 17.00 | 12 (11 + 1) | 0 | 1 of 1 | `swap:dmask,state` first (also with `--asm-keep`: 12/12) |
+| zlib adler32 vs s2 declared before s1 | 17.00 | 1 (1 + 0) | 0 | 0 of 17 | nothing to do: the 17 flips are `s2 += s1` / `s1 += buf[i]` (forced); the code differs only in registers |
+| symkeys17_levers kdead, kparams (no order changes) | 17.00 | 5 (5 + 0) | 0 | - | - |
+| symkeys17_levers kx87 (two added parameters move s to the stack) | 17.00 | 0 | 0 | 0 of 1 | the flip is a memory operand; s's value differs (unpaired) |
+| tests/data/opsites/opsites_probe.cpp base vs SWAP: acc2, acc3, iacc | 17.00 | 1, 8, 2 | 0 | 1/1, 2/2, 2/2 | `swap:t,s`, `swap:t,s`, `swap:v,u` first |
+| the same | 14.00 | 11, 12, 2 | 0 | 1/1, 1/2, 2/2 | the same, first |
+| the same | 15.00 | 11, 12, 2 | 0 | 1/1, 1/2, 2/2 | |
+| the same | 13.10 | 6, 12, 2 | 0 | 0/1, 0/2, 2/2 | (acc2's product: loop-carried x87 operands, hidden) |
+| Fallout 3 0x00806ab0 ba0 vs the original (best1 = the matching draft as truth) | 14.00 | 312 (311 + 1) | 0 | the x of fC01Dot read; fC01Vel's x hidden ($T5944.x held for both products) | `--asm-keep --classes frame`: 441 edit sets give all 312, the known +16 (`add:frame@_center:16`) among them; the top ones flip 5 sorts no listing shows |
+| 0x00806ab0 jp18 vs the original | 14.00 | 312 (308 + 4) | 0 | 4 of 4 (the `[$o] * $T` crosses) | `add:hash@$o20695:3` gives the 4 but breaks 9 read orders (the later $o temps, section 5); default mode ranks 1287 sets that give the 4, it not first; the compensating sub is not found |
+
+So far no order read was wrong (734 read, 0 wrong); what the listing does not show is reported. Offline checks:
+run_tests opsites17_tests (bundles and listings in tests/data/opsites, gzip).
+
+**Gaps.** n-ary sorts (address chains, `a + b + c`) are not read; nor are the memory-operand SSE / integer sites
+(about half of the x64 float sorts); x87 operands held across blocks or reused are hidden (13.10's register-
+resident loop variables); the original must be the same function compiled with the same structure (an inlining or
+signature difference leaves values unpaired). levers: with `--asm-keep` the pool of pairs is taken from the best
+singles, which on a large function are edits that change nothing (jp18: 308 of 312 for the empty edit), so a two-edit
+fix whose first edit alone breaks read orders is not combined; one fix was needed in levers itself, in Python and in
+the Rust engine: two `swap:` edits were never combined (the "same edit with another n" filter took `swap` for the
+edit's stem), so `swap:b,a swap:y,x` could not be found (tests/symkeys_rs_diff.py 162/162 after it).

@@ -719,6 +719,12 @@ impl<'a> Model<'a> {
         let syms = &self.f.syms;
         let lo = w & 0xffff;
         let hi = w & !0xffff;
+        if let Some(i) = o.wt {
+            return Some(match self.wt_hash(i, nk) {
+                Some(h) => hi | h,
+                None => w,
+            });
+        }
         if let Some(t) = &o.tree {
             let base = NK(vec![NONE; syms.len()]);
             if self.tree_hash(t, &base) == Some(lo) {
@@ -782,6 +788,44 @@ impl<'a> Model<'a> {
             return Some(hi | ((lo + d2) & 0xffff));
         }
         Some(w)
+    }
+
+    /// wt_hash: the low 16 bits of weight tree node i's hash with the new keys (symkeys.py `wt_hash`).
+    pub fn wt_hash(&self, i: usize, nk: &NK) -> Option<i64> {
+        let n = &self.f.wn[i];
+        match &n.n {
+            WNode::Sym { s, f } => {
+                let k = nk.or(*s, self.f.syms[*s].key);
+                Some(match f {
+                    0 => h16(k),
+                    1 => (k << 6) & 0xffff,
+                    _ => ((k >> 16) ^ k) & 0xffff,
+                })
+            }
+            WNode::Fix => n.w.map(|w| w & 0xffff),
+            WNode::Unk => None,
+            WNode::Mem { c, a } => Some((c + (self.wt_hash(*a, nk)? << 8)) & 0xffff),
+            WNode::Op { c, a, srt } => {
+                let mut hs = Vec::with_capacity(a.len());
+                for &x in a {
+                    hs.push(self.wt_hash(x, nk)?);
+                }
+                if *srt && hs.len() > 1 {
+                    let mut ws = Vec::with_capacity(a.len());
+                    for (&x, &h) in a.iter().zip(&hs) {
+                        ws.push((self.f.wn[x].w? & !0xffff) | h);
+                    }
+                    let mut ord: Vec<usize> = (0..hs.len()).collect();
+                    ord.sort_by(|&p, &q| ws[q].cmp(&ws[p]));
+                    hs = ord.iter().map(|&k| hs[k]).collect();
+                }
+                let mut h = *c;
+                for (k, x) in hs.iter().enumerate() {
+                    h += x << (k & 7);
+                }
+                Some(h & 0xffff)
+            }
+        }
     }
 
     /// tree_hash: the low 16 bits OptHashNode gives a def tree with the new keys (a leaf its key's hash, an
