@@ -805,7 +805,7 @@ tool (00bc9980), 1 benchmark improvement reproduced without the hand step (0x00a
 - rasim features (JSON answers, `--only`, `var:new` in `need reg:`) were not added: with `eqif` the pipeline
   tries the `ref:this` answers it used to skip, and its text parsing was enough for these runs. The list below is
   unchanged.
-- rasim features that would shorten the loop, described for whoever owns `tools/rasim/src/`:
+- rasim features that would shorten the loop, described for whoever owns `tools/c2rs/crates/rasim/src/`:
   1. `want` / `need reg:` printing, for each `before:` / `after:` answer, the cheapest `ref:` / `unref:` /
      `var:new` realisations inline (today realize.py runs `need 'A>B'` again for the first three);
   2. a machine-readable answer list (`--json`): edit strings, cost, registers moved;

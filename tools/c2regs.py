@@ -2,6 +2,7 @@
 """Register-allocation report for one function, from a traced compile.  Doc: docs/c2/tracer.md, docs/c2/regalloc.md
 
 usage: c2trace.py regs <src> [--func SUBSTR] [--all-classes] [--raw] [--keep DIR] [-- <cl args>]
+       c2trace.py regs --log KEEP/c2trace.log [--func SUBSTR] [--export PATH [--export-only]]   from a kept log
 
 For every function whose decorated name contains SUBSTR (default: all), prints the globregs (register candidates:
 user variables, parameters, multi-def temporaries) in the order c2's Color loop pops them off its priority list,
@@ -325,6 +326,10 @@ def sval(v):
     return v if v.startswith('"') or v in ("?", "IL", "FP", "GV") else int(v, 16)
 
 
+# an event line's values: c2trace's Rust tokenizer when it is built (the same list; tests/trace_rs_diff.py)
+_values = c2trace._RS.split_sval if c2trace._RS is not None else (lambda rest: [sval(x) for x in c2trace._split(rest)])
+
+
 def _bits(base, lo, hi):
     """Register numbers in one SBV chunk (base, lo, hi); an empty set has no chunk, so its words read as '?'."""
     if not isinstance(base, int):
@@ -528,7 +533,7 @@ def parse(log, funcpat):
         head, _, rest = ln.partition("|")
         f = head.split()
         ev, hk = f[0], int(f[3])
-        v = [sval(x) for x in c2trace._split(rest)]
+        v = _values(rest)
         if CAND0 is not None and CAND0 <= hk < CAND0 + 3 and ev == "E":
             k = hk - CAND0
             if k == 2:                               # dop2_PreLowerGlobalOpts: a new function
@@ -720,7 +725,7 @@ def s32(x):
 
 
 def export(fn):
-    """JSON-able snapshot for tools/rasim: every Spillcosts pass (its class, blocks with w and the true P, and each
+    """JSON-able snapshot for rasim (tools/c2rs): every Spillcosts pass (its class, blocks with w and the true P, and each
     uncoloured globreg's per-block terms) plus the actual pops (order, prio, defOrd, register)."""
     passes = []
     nfp = sum(1 for r in fn["rows"] if not r["npass"])           # rows popped before any Spillcosts pass: FPColor
@@ -821,7 +826,7 @@ def export(fn):
 
 
 def _fpexport(fn):
-    """13.10: FPColor's passes, terms and events for rasim (tools/rasim/src/fpcolor.rs).
+    """13.10: FPColor's passes, terms and events for rasim (tools/c2rs/crates/rasim/src/fpcolor.rs).
     passes[k]: n, blocks (b, w, bb) and grs {gr: {name, num, terms: [{b, kind, cost, w, delta, succ}]}}: every
     FPSpillcosts term (kind use / store / def / enter / edge; delta = cost * w, an edge -w(succ)).
     events, in order: pass (an FPSpillcosts call), init (FPInitialRegPressure's split set), ins (FPAddToPriorityList
@@ -1143,6 +1148,16 @@ def report(funcs, all_classes, why=()):
     return "\n".join(out)
 
 
+RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+
+
+def rust_engine():
+    """The c2scope binary, or None (not built, or C2SCOPE_PY=1: the Python code runs)."""
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
+
+
 def main(argv):
     if c2trace.c2build.get("arch") == "x64":     # x86 allocator only (docs/c2/port-1700.md, tool status)
         sys.exit("c2trace.py regs: the x86 allocator (Color); %s allocates with NColor: "
@@ -1157,24 +1172,42 @@ def main(argv):
                     "does (--why and rasim --pass N use the pass a web was costed in; later passes renumber)")
     ap.add_argument("--why", default="", help="comma-separated variable names (or *) to break their prio down by block")
     ap.add_argument("--raw", action="store_true")
-    ap.add_argument("--export", help="write a JSON snapshot of the allocation for tools/rasim (of the first function "
+    ap.add_argument("--export", help="write a JSON snapshot of the allocation for rasim (tools/c2rs) (of the first function "
                     "matched; a path with %%s writes one per function, %%s = its decorated name)")
     ap.add_argument("--keep")
     ap.add_argument("--pieces", action="store_true", help="also export the IL as GLOBREG numbers at every split round "
                     "(snapshot key gdumps: the inputs of rasim's piece model, regalloc.md 3.6.11; large for big functions)")
-    ap.add_argument("src")
+    ap.add_argument("--log", help="read this c2trace.log (of an earlier `regs --keep DIR` with the same build and "
+                    "--pieces) instead of compiling: no SRC, no --raw, no x87 key")
+    ap.add_argument("--export-only", action="store_true", help="with --export: write the snapshots, no report (with "
+                    "--log this runs `c2scope trace regs` when tools/c2rs is built; tracer.md \"Rust\")")
+    ap.add_argument("src", nargs="?")
     cl = []
     if "--" in argv:
         k = argv.index("--")
         argv, cl = argv[:k], argv[k + 1:]
     a = ap.parse_args(argv)
     a.cl = cl
+    if not a.log and not a.src:
+        ap.error("need SRC (or --log LOG)")
+    if a.export_only and not a.export:
+        ap.error("--export-only needs --export")
+    if a.log and a.export_only and rust_engine():
+        import subprocess
+        sys.stdout.flush()
+        return subprocess.call([rust_engine(), "trace", "regs", a.log, "--export", a.export, "--c2", c2trace.c2build.name()]
+                               + (["--func", a.func] if a.func is not None else []) + (["--pieces"] if a.pieces else []))
     global PC0
     hooks_ = HOOKS
     if a.pieces:
         PC0 = len(HOOKS)
         hooks_ = HOOKS + [PIECE_HOOK] + PIECE_COST_HOOKS
-    img, hooks, rc, out, log = c2trace.run_trace(a.src, hooks_, a.cl, keep=a.keep)
+    if a.log:
+        if a.raw:
+            ap.error("--raw needs a compile (SRC)")
+        rc, out, log = 0, "", open(a.log, errors="replace").read()
+    else:
+        img, hooks, rc, out, log = c2trace.run_trace(a.src, hooks_, a.cl, keep=a.keep)
     if a.pieces and c2trace.c2build.name() != c2trace.c2build.DEFAULT and "# gdump 1" not in log[:4096]:
         sys.stderr.write("c2regs: the c2trace.dll that ran this compile has no globreg view ('^'): no gdumps "
                          "(a compile server's copy? C2TRACE_REMOTE=0 compiles here)\n")
@@ -1185,7 +1218,8 @@ def main(argv):
     funcs = parse(log, a.func)
     if not funcs:
         sys.exit("no function matching %r was register-allocated" % a.func)
-    print(report(funcs, a.all_classes, set(filter(None, a.why.split(",")))))
+    if not a.export_only:
+        print(report(funcs, a.all_classes, set(filter(None, a.why.split(",")))))
     if a.export:
         import json
         if "%s" in a.export:            # one snapshot per function: %s = the decorated name, made file-safe
@@ -1193,11 +1227,13 @@ def main(argv):
                 path = a.export % re.sub(r"[^\w@$]+", "_", fn["name"])[:120]
                 json.dump(export(fn), open(path, "w"), indent=0)
                 print("# exported %s (%s)" % (path, fn["name"]))
-            _add_x87(a, funcs)
+            if not a.log:
+                _add_x87(a, funcs)
         else:
             json.dump(export(funcs[0]), open(a.export, "w"), indent=0)
             print("# exported %s (%s)" % (a.export, funcs[0]["name"]))
-        _add_x87(a, funcs)          # 14.00 / 15.00: snapshot key x87 (tools/c2x87.py)
+        if not a.log:
+            _add_x87(a, funcs)          # 14.00 / 15.00: snapshot key x87 (tools/c2x87.py)
     if a.block is not None:
         for fn in funcs:
             print(block_view(fn, a.block, a.npass))

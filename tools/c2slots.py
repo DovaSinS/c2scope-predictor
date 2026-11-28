@@ -1551,8 +1551,64 @@ def side_by_side(s, om, res, out=sys.stdout):
     return agree
 
 
+# ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope slots`)
+# `what` (the command) and search() run in Rust when tools/c2rs/target/release/c2scope is built: the same output
+# (tests/slots_rs_diff.py diffs the two, also from tests/run_tests.py). C2SCOPE_PY=1 keeps the Python code, as does a
+# checkout without the binary (cargo build --release --manifest-path tools/c2rs/Cargo.toml). A change to Model,
+# apply_edits, what or search here must be made in tools/c2rs/crates/slots too. docs/c2/slots.md section 7.
+RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + (
+    ".exe" if os.name == "nt" else "")
+
+
+def rust_engine():
+    """The c2scope binary, or None (not built, C2SCOPE_PY=1, or a composed unit (--unit) whose line labels only the
+    Python code knows: then the Python code runs)."""
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    um = sys.modules.get("unitcompose")
+    if um is not None and getattr(um, "ACTIVE", None):
+        return None
+    return RUST_BIN
+
+
+def run_rust(args, snap=None, stdin=None, capture=False):
+    """`c2scope slots ARGS` with the snapshot `snap` (a dict: written to a temporary file that replaces the
+    {SNAP} argument). -> exit code (capture: (code, stdout))."""
+    import subprocess, tempfile
+    tmp = []
+    try:
+        if snap is not None:
+            fd, path = tempfile.mkstemp(suffix=".json", prefix="c2slots_")
+            with os.fdopen(fd, "w") as fp:
+                json.dump({k: v for k, v in snap.items() if k != "_bad"}, fp)
+            tmp.append(path)
+            args = [path if x == "{SNAP}" else x for x in args]
+        sys.stdout.flush()
+        if capture:
+            r = subprocess.run([RUST_BIN, "slots"] + args, input=stdin, capture_output=True, text=True)
+            if r.stderr:
+                sys.stderr.write(r.stderr)
+            return r.returncode, r.stdout
+        return subprocess.call([RUST_BIN, "slots"] + args)
+    finally:
+        for p in tmp:
+            os.unlink(p)
+
+
 def search(s, om, top=15, limit=800, out=sys.stdout):
     """Single edits ranked by how many elements end at the original's offset."""
+    if rust_engine() and out is sys.stdout:
+        import tempfile
+        fd, tpath = tempfile.mkstemp(suffix=".json", prefix="c2slots_target_")
+        with os.fdopen(fd, "w") as fp:
+            json.dump([[i, o] for i, (o, n, t) in om.items()], fp)
+        try:
+            rc = run_rust(["search", "{SNAP}", "--target", tpath, "--top", str(top), "--limit", str(limit)], snap=s)
+        finally:
+            os.unlink(tpath)
+        if rc:
+            sys.exit(rc)
+        return None
     target = {i: o for i, (o, n, t) in om.items()}
     base = model_of(s).run(base_order(s), record=True)
 
@@ -1719,6 +1775,8 @@ def offline(argv):
         for k in sorted(cnt):
             print("%6d  %4d refs" % (k, cnt[k]))
         return 0
+    if argv[0] == "what" and rust_engine():
+        return run_rust(["what", a.snap] + list(a.edits))
     s = load(a.snap)
     if argv[0] == "what":
         what(s, a.edits)

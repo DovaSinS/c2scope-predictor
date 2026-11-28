@@ -23,7 +23,8 @@ keys     one row per symbol in key order: key, pool class, kind, name (user vari
          The header says `replay: N/N keys reproduced`: the allocator model below reproduces every traced key.
 sites    every two-operand commutative sort (OptLeftWeightTree: x87 / integer operand order, x87.md rule 2) of the
          function, operands in the chosen order (1st = evaluated first, for two memory leaves the one loaded with fld),
-         with weight SU/count/hash and the key that sets the hash.  Pass 2 (the OptFuncExpr in PreLowerGlobalOpts) is
+         with weight SU/count/hash and the key that sets the hash (an intrinsic's OPARG temporary, 17.00 x64: the symbol
+         or nested intrinsic behind it, the temp in braces: `b (key 6) {t77}`, `(m key 9, b key 6) {t132}`).  Pass 2 (the OptFuncExpr in PreLowerGlobalOpts) is
          the one the code follows.
 events   the raw stream: every SymAlloc (class, key, creator), SymFree (keys pushed on which free list), new block of
          32 keys, inline read/splice, pass marker and operand sort.
@@ -220,6 +221,7 @@ def _parse(lines, img):
     inl = []              # open inline expansions: [name, id]
     nread = 0
     sorts, nopt, lastsort = [], 0, None
+    bykeys = {}           # frozenset of a sort's operand keys -> its event index (an intrinsic's args, sorted earlier)
     pend3 = None          # the operand list of the sort just logged, until the sort3 probe adds operands 3 and 4
     live, bykey = {}, {}  # sym ptr / key -> Sym (current function)
     counts = {}
@@ -264,6 +266,7 @@ def _parse(lines, img):
             funcs.append(f)
             live, bykey, stack, uvar, equiv, inl, nread = {}, {}, [], [], [], [], 0
             sorts, nopt, lastsort = [], 0, None
+            bykeys = {}
             pend3 = None
             counts = {}
             continue
@@ -403,8 +406,15 @@ def _parse(lines, img):
                                 ops[-1]["b2"] = pb2
                             del pre[q]
                             break
+                if len(v) >= 14 + 2 * DEF_FIELDS:
+                    for o, j in zip(ops, (14, 14 + DEF_FIELDS)):
+                        t = _def_tree(o, [num(x) for x in v[j:j + DEF_FIELDS]], bykey, bykeys, ev)
+                        if t is not None:
+                            o["tree"] = t
                 opn = _str(v[0]) or OPNAMES.get("%x" % (num(v[0]) or 0)) or "op%s" % v[0]
                 ev.append(("sort", nopt, opn, (num(v[1]) or 0) & 0xffff, ops))
+                if all(o["key"] is not None for o in ops):
+                    bykeys[frozenset(o["key"] for o in ops)] = len(ev) - 1
                 lastsort = ops
                 pend3 = ops if len(ops) == 2 else None
             elif sorts:
@@ -453,6 +463,140 @@ def _parse(lines, img):
     for f in funcs:
         name_syms(f)
     return funcs
+
+
+# 17.00 x64 (docs/c2/symkeys.md 10.1, c2scope issue #2): an operand that is a temporary with a single definition
+# (SYM +0x18) hashes by that definition. The sort hook logs, per operand, DEF_FIELDS words after its 14: the def's
+# opcode, its first source's kind, key and weight, that source's own def opcode (an intrinsic:
+# OPARG(OPINTRINSIC(..))), then per argument of that intrinsic (two) kind, key, def opcode, the def's first source
+# kind, key and weight, and a third argument's kind (more than two: not modelled).
+DEF_FIELDS = 18
+HASH_OP0 = int(c2trace.c2build.get("symkeys_hash_op0", "4f6"), 16)   # OptHashNode: + opcode - this per instruction
+
+
+def _opn(op):
+    return OPNAMES.get("%x" % op) if op is not None else None
+
+
+def _leaf(kind, key, w, bykey):
+    """A leaf of a def tree. The source's SYM pointer read through a temp's def can be stale (a later def pointer
+    of an intrinsic's second argument, seen on the probes); the source's own weight is not: a named leaf whose
+    key is not a live symbol of that hash is found by its hash (h16 is one-to-one on 16-bit keys)."""
+    kind = tkind(kind & 0xff) if kind is not None else None
+    if kind not in (1, 2):
+        return dict(key=None, sym=None)
+    s = bykey.get(key) if key is not None else None
+    lo = w & 0xffff if w is not None else None
+    if lo is not None and (s is None or _g(s, s.key) != lo):
+        hit = [x for x in bykey.values() if x.cls in ("frame", "glob") and h16(x.key) == lo]
+        s = hit[0] if len(hit) == 1 else None
+    return dict(key=s.key if s is not None else key, sym=s)
+
+
+def _node(op, child_args, key, more=False, sev=None):
+    return dict(op=_opn(op), c=(op - HASH_OP0) & 0xffff, t=key, args=child_args, more=more, sev=sev)
+
+
+def _tkey(t):
+    """The key of what a tree node is: a leaf's symbol key, an instruction's result temporary."""
+    return t["t"] if "op" in t else t["key"]
+
+
+def _def_tree(o, d, bykey, bykeys, ev):
+    """The subtree behind a temporary operand (OPARG x, OPARG(OPINTRINSIC(OPARG y, OPARG z))) from the def fields,
+    or None. An argument of a sorted intrinsic takes its tree from that sort's operand (logged when it was sorted)."""
+    if o["kind"] not in (1, 2) or o["sym"] is None or o["sym"].cls not in ("tmp", "hash"):
+        return None
+    dop, sk, skey, sw, iop = d[0:5]
+    if _opn(dop) != "OPARG":
+        return None
+    if _opn(iop) == "OPINTRINSIC" and skey is not None:
+        args = []
+        for j in (5, 11):
+            ak, akey, adop, ask, askey, asw = d[j:j + 6]
+            if _opn(adop) == "OPARG":
+                args.append(_node(adop, [_leaf(ask, askey, asw, bykey)], akey))
+            else:
+                args.append(_leaf(ak, akey, None, bykey))
+        sev = bykeys.get(frozenset(_tkey(a) for a in args))
+        if sev is not None:
+            prev = {p["key"]: p for p in ev[sev][4]}
+            for k, a in enumerate(args):
+                p = prev.get(_tkey(a))
+                if p is not None and p.get("tree") is not None:
+                    args[k] = p["tree"]
+        inner = _node(iop, args, skey, more=d[17] is not None, sev=sev)
+        inner["sops"] = ev[sev][4] if sev is not None else None
+        return _node(dop, [inner], o["key"])
+    return _node(dop, [_leaf(sk, skey, sw, bykey)], o["key"])
+
+
+def tree_hash(t, newkey):
+    """The low 16 bits OptHashNode gives a tree with the keys in `newkey` (id(sym) -> key; others keep theirs):
+    a leaf its key's hash (_g), an instruction Σ hash(src_i) << i + opcode - 0x4f6, the sources of a sorted
+    (commutative) intrinsic in the order the sort gives them with these keys. None when a part is unknown."""
+    if "op" not in t:
+        s = t["sym"]
+        return _g(s, newkey.get(id(s), s.key)) if s is not None else None
+    if t["more"] or t["op"] is None:
+        return None
+    args = list(t["args"])
+    if t.get("sops") is not None and len(args) == 2:
+        sops = t["sops"]
+        if len(sops) != 2 or [_tkey(a) for a in args] != [p["key"] for p in sops]:
+            return None
+        wa, wb = op_weight(sops[0], newkey), op_weight(sops[1], newkey)
+        if wa is None or wb is None:
+            return None
+        if wa < wb:
+            args.reverse()
+    h = t["c"]
+    for i, a in enumerate(args):
+        x = tree_hash(a, newkey)
+        if x is None:
+            return None
+        h += x << (i & 7)
+    return h & 0xffff
+
+
+def tree_leaves(t):
+    if "op" not in t:
+        return [t["sym"]] if t["sym"] is not None else []
+    return [x for a in t["args"] for x in tree_leaves(a)]
+
+
+def tree_text(t, name):
+    """A tree as `sites` names it: a leaf by `name(sym)` (or t<key>), OPARG transparent, an intrinsic as (x, y)."""
+    if "op" not in t:
+        return name(t["sym"]) if t["sym"] is not None else ("t%d" % t["key"] if t["key"] is not None else "?")
+    inner = [tree_text(a, name) for a in t["args"]]
+    if t["op"] == "OPARG" and len(inner) == 1:
+        return inner[0]
+    return "(%s%s)" % (", ".join(inner), ", .." if t["more"] else "")
+
+
+def tree_map(t, fn):
+    """A copy of the tree with each leaf's sym replaced by fn(sym) (None stays None); `sops` is left out (the
+    export keeps `sev`, the event index of that sort, and tree_link restores it)."""
+    if "op" not in t:
+        return dict(t, sym=fn(t["sym"]) if t["sym"] is not None else None)
+    return dict({k: v for k, v in t.items() if k != "sops"}, args=[tree_map(a, fn) for a in t["args"]])
+
+
+def tree_link(t, events):
+    if "op" in t:
+        t["sops"] = events[t["sev"]][4] if t.get("sev") is not None else None
+        for a in t["args"]:
+            tree_link(a, events)
+
+
+def op_syms(o):
+    """The symbols an operand's weight reads: leaf, first / second source, memory bases, the leaves of its tree."""
+    out = [o[k] for k in ("sym", "dsym", "dsym2") if o.get(k) is not None]
+    out += [o[k][2] for k in ("mem", "mem2") if o.get(k) and o[k][2] is not None]
+    if o.get("tree") is not None:
+        out += tree_leaves(o["tree"])
+    return out
 
 
 def _parse_order(f, nopt, v, bykey):
@@ -831,12 +975,7 @@ def sort_syms(f):
         for e in f.events:
             if e[0] == "sort":
                 for o in e[4]:
-                    for k in ("sym", "dsym", "dsym2"):
-                        if o.get(k) is not None:
-                            ids.add(id(o[k]))
-                    for k in ("mem", "mem2"):
-                        if o.get(k) and o[k][2] is not None:
-                            ids.add(id(o[k][2]))
+                    ids.update(id(x) for x in op_syms(o))
         f._sortsyms = ids
     return f._sortsyms
 
@@ -1012,7 +1151,15 @@ def _disp(d):
 def opdesc(o):
     w = o["w"] or 0
     t = "SU%d n%d h%04x" % (w >> 24, (w >> 16) & 0xff, w & 0xffff)
-    if o["kind"] in (1, 2):
+    if o["kind"] in (1, 2) and o.get("tree") is not None:
+        # a temporary that stands for OPARG x / OPARG(OPINTRINSIC(..)): name what it computes, the temp in braces (no letters: --site substrings)
+        tr, x = o["tree"], o["tree"]["args"][0] if o["tree"]["args"] else {}
+        nm = lambda x: "%s key %d" % (label(x), x.key) if x.cls != "tmp" or x.phase == "opt" else "t%d" % x.key
+        if "op" not in x and x.get("sym") is not None and (x["sym"].cls != "tmp" or x["sym"].phase == "opt"):
+            what = "%s (key %d) {t%d}" % (label(x["sym"]), x["sym"].key, o["key"])
+        else:
+            what = "%s {t%d}" % (tree_text(tr, nm), o["key"])
+    elif o["kind"] in (1, 2):
         s, d = o["sym"], o["dsym"]
         if s is not None and (s.cls != "tmp" or s.phase == "opt"):
             what = "%s (key %d)" % (label(s), s.key)
@@ -1055,13 +1202,7 @@ CREATOR_HINT = {"HshInsertEntry": "value-numbering temp: a value the line comput
 
 def opt_syms(o):
     """The optimiser-made (`$o<n>`) symbols an operand reads: leaf, first / second source, memory bases."""
-    out = []
-    for k in ("sym", "dsym", "dsym2"):
-        if o.get(k) is not None:
-            out.append(o[k])
-    for k in ("mem", "mem2"):
-        if o.get(k) and o[k][2] is not None:
-            out.append(o[k][2])
+    out = op_syms(o)
     seen = []
     for x in out:
         if x.phase == "opt" and x not in seen:
@@ -1260,12 +1401,7 @@ def used_syms(f):
             if e[0] != "sort":
                 continue
             for o in e[4]:
-                for k in ("sym", "dsym", "dsym2"):
-                    if o.get(k) is not None:
-                        u.add(id(o[k]))
-                for k in ("mem", "mem2"):
-                    if o.get(k) and o[k][2] is not None:
-                        u.add(id(o[k][2]))
+                u.update(id(x) for x in op_syms(o))
         f._used = u
     return f._used
 
@@ -1402,6 +1538,9 @@ def op_weight(o, newkey):
     if w is None:
         return None
     lo = w & 0xffff
+    if o.get("tree") is not None and tree_hash(o["tree"], {}) == lo:
+        h = tree_hash(o["tree"], newkey)
+        return (w & ~0xffff) | h if h is not None else w
     if o["kind"] in (1, 2):
         s = o["sym"]
         if s is None or _g(s, s.key) is None or (s.cls not in ("frame", "glob") and lo != _g(s, s.key)):
@@ -1859,8 +1998,7 @@ def key_dependent(o):
     unnamed subtree (`?h00c8`: its leaves are not logged), or a temporary that hashes by its definition."""
     if o["w"] is None:
         return True
-    syms = [x for k in ("sym", "dsym", "dsym2") for x in (o.get(k),) if x is not None]
-    syms += [o[k][2] for k in ("mem", "mem2") if o.get(k) and o[k][2] is not None]
+    syms = op_syms(o)
     for d in (1, 5, 33, 64, 2049):
         if op_weight(o, {id(x): x.key + d for x in syms}) != o["w"]:
             return True
@@ -1953,12 +2091,7 @@ def levers_sites(f, a):
     deps = set()
     for _, e, ia, ib in evs:
         for o in (e[4][ia], e[4][ib]):
-            for k in ("sym", "dsym", "dsym2"):
-                if o.get(k) is not None:
-                    deps.add(id(o[k]))
-            for k in ("mem", "mem2"):
-                if o.get(k) and o[k][2] is not None:
-                    deps.add(id(o[k][2]))
+            deps.update(id(x) for x in op_syms(o))
     last = max((s for s in f.syms if id(s) in deps), key=lambda s: s.idx, default=None)
     if last is None:
         raise SystemExit("the sites' operands have no symbol whose key an edit can move")
@@ -2199,6 +2332,8 @@ def sort_sig(f, newkey=None, pass_=2, nocallee=False):
     out, cnt = {}, {}
 
     def nm(o):
+        if o.get("tree") is not None:          # a temp standing for OPARG x / an intrinsic: what it computes
+            return tree_text(o["tree"], lambda x: names.get(id(x), "?"))
         s = o.get("sym") or o.get("dsym") or (o.get("mem") or (0, 0, None))[2]
         n = names.get(id(s), "?") if s is not None else "%s/%s" % (o["kind"], (o["w"] or 0) >> 16)
         if o["kind"] == 13 and (s is None or n == "?"):
@@ -2301,6 +2436,8 @@ def to_json(funcs):
             for k in ("mem", "mem2"):
                 if o.get(k):
                     o[k] = [o[k][0], o[k][1], idx.get(id(o[k][2])) if o[k][2] is not None else None]
+            if o.get("tree") is not None:
+                o["tree"] = tree_map(o["tree"], lambda y: idx.get(id(y)))
             return o
         evs = [["alloc", idx[id(e[1])]] if e[0] == "alloc" else
                ["sort", e[1], e[2], e[3], [sop(o) for o in e[4]]] if e[0] == "sort" else list(e) for e in f.events]
@@ -2331,6 +2468,8 @@ def from_json(data):
             for k in ("mem", "mem2"):
                 if o.get(k):
                     o[k] = (o[k][0], o[k][1], f.syms[o[k][2]] if o[k][2] is not None else None)
+            if o.get("tree") is not None:
+                o["tree"] = tree_map(o["tree"], lambda i: f.syms[i])
             return o
         nopt = 0
         for sy in f.syms:                    # exports made before optimiser symbols were named `$o<n>`
@@ -2341,12 +2480,73 @@ def from_json(data):
         f.events = [("alloc", f.syms[e[1]]) if e[0] == "alloc" else
                     ("sort", e[1], e[2], e[3], [lop(o) for o in e[4]]) if e[0] == "sort" else tuple(e)
                     for e in d["events"]]
+        for e in f.events:
+            if e[0] == "sort":
+                for o in e[4]:
+                    if o.get("tree") is not None:
+                        tree_link(o["tree"], f.events)
         for e in f.orders:
             for o in e["ops"]:
                 o["sym"] = f.syms[o["sym"]] if o["sym"] is not None else None
                 o["srcs"] = [[a, b, f.syms[c] if c is not None else None] for a, b, c in o.get("srcs", [])]
         funcs.append(f)
     return funcs
+
+
+# ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope symkeys`)
+# keys, whatif (--batch), levers and compare run in Rust when it is built: the same output (tests/symkeys_rs_diff.py
+# diffs the two, also from tests/run_tests.py), many times faster on big exports. C2SCOPE_PY=1 keeps the Python code
+# below, as does a checkout without the binary (cargo build --release --manifest-path tools/c2rs/Cargo.toml). A change
+# to those four commands here must be made in tools/c2rs/crates/symkeys too. docs/c2/symkeys.md section 12.
+RUST_CMDS = ("keys", "whatif", "levers", "compare")
+RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+
+
+def rust_engine():
+    """The c2scope binary, or None (not built, or C2SCOPE_PY=1: then the Python code runs)."""
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
+
+
+def run_rust(a, cl):
+    """Run the command in `c2scope symkeys` with the parsed arguments (an export: --from; a source: traced here, then
+    exported to a temporary file). stdin / stdout are inherited, so `whatif --batch -` stays a persistent mode."""
+    import subprocess, tempfile
+    edits = list(a.edits)
+    tmp = None
+    if a.from_:
+        if a.src:
+            edits.insert(0, a.src)
+        path = a.from_
+    else:
+        if not a.src:
+            sys.exit("need <src> or --from")
+        fd, tmp = tempfile.mkstemp(suffix=".json", prefix="symkeys_")
+        with os.fdopen(fd, "w") as fp:
+            json.dump(to_json(trace(a.src, cl)), fp)
+        path = tmp
+    argv = [a.cmd] + edits + ["--from", path, "--func", a.func or ""]
+    for opt, v in (("--phase", a.phase), ("--grep", a.grep), ("--show", a.show), ("--var", a.var), ("--to", a.to),
+                   ("--above", a.above), ("--below", a.below), ("--mod8", a.mod8), ("--hash-above", a.hash_above),
+                   ("--hash-below", a.hash_below), ("--keep", a.keep), ("--max", a.max), ("--top", a.top),
+                   ("--line", a.line), ("--pass", a.pass_), ("--n", a.n), ("--vs", a.vs), ("--match", a.match),
+                   ("--sites-file", a.sites_file), ("--classes", a.classes), ("--depth", a.depth), ("--pool", a.pool),
+                   ("--jobs", a.jobs), ("--batch", a.batch)):
+        if v is not None:
+            argv += [opt, str(v)]
+    for t in a.site or []:
+        argv += ["--site", t]
+    for opt, v in (("--all", a.all), ("--brief", a.brief), ("--no-inline", a.no_inline),
+                   ("--per-expansion", a.per_expansion), ("--compact", a.compact)):
+        if v:
+            argv.append(opt)
+    sys.stdout.flush()
+    try:
+        return subprocess.call([RUST_BIN, "symkeys"] + argv, env=dict(os.environ, C2_BUILD=c2trace.c2build.name()))
+    finally:
+        if tmp:
+            os.unlink(tmp)
 
 
 def main(argv=None):
@@ -2403,6 +2603,8 @@ def main(argv=None):
     ap.add_argument("--batch", help="whatif: edit sets from FILE (or - for stdin), one per line; the export is loaded once")
     ap.add_argument("--compact", action="store_true", help="whatif --batch: one line per edit set")
     a = ap.parse_intermixed_args(argv)
+    if a.cmd in RUST_CMDS and not a.imm and rust_engine():
+        return run_rust(a, cl)
     if a.from_:
         if a.src:
             a.edits.insert(0, a.src)

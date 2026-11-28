@@ -80,7 +80,7 @@ uv run tools/c2trace.py il t.cpp --func MyFunc --at @GrgIdentifyCandidates@4,@Co
 uv run tools/c2trace.py regmap t.cpp --func MyFunc --asm-vs orig.s --asm-func '?MyFunc@@YAXXZ' -- /TP /MT /GS /EHsc /Gy
 # what-if: which single edits make A get a register before B
 uv run tools/c2trace.py regs t.cpp --func MyFunc --export snap.json -- /TP /MT /GS /EHsc /Gy
-tools/rasim/target/release/rasim need snap.json --pass 2 'a>b'
+tools/c2rs/target/release/rasim need snap.json --pass 2 'a>b'
 # rank source variants ({{x<|>y}} alternatives) by trace numbers and by aligned diff against the original
 uv run tools/tsweep.py tmpl.cpp --func MyFunc --metric "regdiff" --show "prio('a',2)" \
     --asm-vs orig.s --asm-func '?MyFunc@@YAXXZ' -- /TP /MT /GS /EHsc /Gy
@@ -101,7 +101,7 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 | `c2trace.py scratch` | scratch-register picks with the rotation cursor, mapped to listing offsets | docs/c2/regalloc.md §6 |
 | `c2trace.py il` | IL dump at any pass | docs/c2/il*.md |
 | `c2trace.py regmap` | which register each variable should have, from the original's code (inverse constraints) | tracer.md |
-| `tools/rasim` | Rust model of c2's priority formula and colouring order: `check`, `order`, `blocks`, `need` | tracer.md |
+| `tools/c2rs/crates/rasim` | Rust model of c2's priority formula and colouring order: `check`, `order`, `blocks`, `need` | tracer.md |
 | `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
 | `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs | docs/c2/ncolor.md |
 | `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |

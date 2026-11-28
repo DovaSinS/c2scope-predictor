@@ -25,7 +25,7 @@ usage: regorder.py solve SNAP.json VAR=REG ...         constraints and the model
 import os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RASIM = os.path.join(HERE, "rasim", "target", "release", "rasim")
+RASIM = os.path.join(HERE, "c2rs", "target", "release", "rasim")
 CSAVED = ["esi", "edi", "ebx", "ebp"]
 POP = re.compile(r"^\s+(\d+)\s+(\S+?)(?:#\w+)?\s+prio\s+(-?\d+)\s+def\s+(\d+)")
 

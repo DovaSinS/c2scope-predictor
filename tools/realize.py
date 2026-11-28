@@ -70,7 +70,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import ROOT
 import c2trace, c2regs, tsweep
 
-RASIM = os.path.join(ROOT, "tools", "rasim", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
+RASIM = os.path.join(ROOT, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
 REG = re.compile(r"\b(e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|[sd]il?|st\(\d\)|xmm\d)\b")
 
 

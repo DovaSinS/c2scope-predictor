@@ -838,7 +838,7 @@ draft: ecx, 79, regdiff 7).
 ## `rasim`: what-if simulator for Color's priorities (Rust)
 
 ```sh
-cargo build --release --manifest-path tools/rasim/Cargo.toml          # once; binary tools/rasim/target/release/rasim
+cargo build --release --manifest-path tools/c2rs/Cargo.toml          # once; binary tools/c2rs/target/release/rasim
 uv run tools/c2trace.py regs tu.cpp --func F --export snap.json -- /TP /MT /GS /EHsc /Gy
 rasim check  snap.json                                    # does the model reproduce this trace?
 rasim check  snap.json --predict [-v]                     # spill / defer / split decisions predicted, per round
@@ -925,7 +925,7 @@ passes (`these variables are in different register classes ...`, with each varia
 name no pass costs. Before this, the default was always the first integer pass, where an x87 or XMM name is
 either missing or, worse, another value of the same name. The snapshot must hold the classes asked about, which
 any `regs --export` does (the export always has every class; `--all-classes` only changes the printed report).
-**[C: `default_pass` in tools/rasim/src/main.rs; the example is Spore's RotateSH]**
+**[C: `default_pass` in tools/c2rs/crates/rasim/src/lib.rs; the example is Spore's RotateSH]**
 
 `check` results (every per-block term and every Spillcosts total matches the formula in all of them):
 
@@ -953,7 +953,7 @@ What made the order exact (each read from c2's code, then checked):
 
 ### Register choice (`rasim check`, `regs`, `need reg:`)
 
-`check` also replays ChoosePhysReg (regalloc.md §4; code `tools/rasim/src/choose.rs`) and prints a second line:
+`check` also replays ChoosePhysReg (regalloc.md §4; code `tools/c2rs/crates/rasim/src/choose.rs`) and prints a second line:
 
 ```text
 registers: 26 of 26 int colourings predicted from the simulated state (26 of 26 with the traced inputs); 0 state divergences
@@ -1110,7 +1110,7 @@ uv run tools/c2trace.py regmap tu.cpp --func F --asm-vs orig.s --asm-func DECORA
 rasim want  snap.json regmap.txt                       # smallest change sets that give every wanted register at once
 ```
 
-Code: `tools/rasim/src/combo.rs`. Blocks are numbered as `regs --why` numbers them (the first int Spillcosts pass).
+Code: `tools/c2rs/crates/rasim/src/combo.rs`. Blocks are numbered as `regs --why` numbers them (the first int Spillcosts pass).
 
 **What an edit does in the model.** **[C]** for the formula parts (regalloc.md §3.2, §4), **[I]** where marked:
 
@@ -1229,7 +1229,7 @@ rasim check snap.json                  # fourth line: "decisions: N of M predict
 ```
 
 `check` replays the order and the registers with the splits, spills and deferrals taken from the trace.
-`--predict` runs Color's loop as a model instead (tools/rasim/src/predict.rs; rules in regalloc.md §3.6): it keeps
+`--predict` runs Color's loop as a model instead (tools/c2rs/crates/rasim/src/predict.rs; rules in regalloc.md §3.6): it keeps
 its own priority list (InsertInList and InsertByBenefit node for node), its own benefit, priority, deferred flag,
 avail set and PREF list per globreg, and at every pop decides what c2's code decides:
 
@@ -1745,6 +1745,30 @@ the trace config and the hashes of the traced c2.dll and c2trace.dll. A hit rest
 (2.7 s → 0.2 s per trace). `CCACHE=0` bypasses it, `CCACHE=refresh` recomputes; `uv run tools/ccache.py
 stats|clear`. System headers are not hashed (the toolchain is fixed). The IL dump's tuple cap is now 2,000,000
 per dump (`C2TRACE_ILMAX` to change it; it was 20,000).
+
+## Rust: the trace reader (`c2scope_py.split`, `c2scope trace regs`)
+
+With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run in Rust (crate `trace`);
+`C2SCOPE_PY=1`, or a checkout without the build, keeps the Python code. The output is the same.
+
+- `c2trace._split`, the tokenizer of an event line's values that every parser calls once per event (c2regs, c2ncol,
+  c2sched, c2sched17, c2slots, c2x87, c2merges, c2scratch, symkeys, schedwant), is `c2scope_py.split` from the
+  extension module; c2regs.parse takes its values from `split_sval` (= `[sval(x) for x in _split(rest)]`). On the
+  188 MB 13.10 helpersweep regs log (589,262 event lines): `_split` 1.19 s -> 0.34 s, split + sval 1.94 s -> 0.48 s,
+  c2regs.parse as a whole 9.0 s -> 5.2 s (its own loop is the rest).
+- `c2trace.py regs --log KEEP/c2trace.log [--func F] [--pieces] --export PATH [--export-only]` reads a kept log (an
+  earlier `regs --keep DIR` with the same build and `--pieces`) instead of compiling: the report and the snapshots as
+  before, without the x87 key (that needs a second compile). With `--export-only` and the build, it runs
+  `c2scope trace regs LOG --export PATH --c2 BUILD [--func F] [--pieces]`: c2regs.parse and c2regs.export in Rust,
+  the same files byte for byte (`json.dump(indent=0)` text, key order and all) and the same `# exported` lines.
+- `tests/trace_rs_diff.py` checks both on every kept log under work/ (a log is a regs log when its c2trace.cfg lists
+  c2regs.HOOKS of a build): 4,936 logs, 82,444,760 event lines with equal tokens and values; 1,732 regs logs (14.00
+  601, 13.10.3077 507, 15.00 521, 13.10.3052 90, 13.00.9044 13) with 40,720 snapshot files identical (no `--pieces`
+  log is on disk: that path is untested). End to end per log: 188 MB, 1,343 snapshots, 19.2 s -> 4.4 s; the 1,654
+  regs logs up to 3 MB 263 s -> 39 s (interpreter start-up dominates there). `--quick` runs the five fixtures in
+  tests/data/trace_rs (one log per build), from tests/run_tests.py (`trace_ncolsim_rs_tests`).
+- A change to c2regs.parse / export (or the hook layout c2regs.py computes at import) has to be made in
+  tools/c2rs/crates/trace/src/regs.rs too: the diff test fails otherwise.
 
 ## Things learned while building it (useful for the specs)
 

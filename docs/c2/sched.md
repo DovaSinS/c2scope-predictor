@@ -310,3 +310,34 @@ v_gg.cpp), plain "highest (prio, -lex) with est <= cycle" 13,658 of 13,729.
 - `SchmdBuildFPTrueDep` (the x87 stack-order chain) and `SchmdShiftOPParenDep` were not read; x87.md rule 15
   covers their effect.
 - Flag 8 in FUNC+0xac (rule 1) was identified only by outcome.
+
+## The Rust engine (tools/c2rs, `c2scope sched`)
+
+tools/c2rs/crates/sched has a second implementation of the x86 tools' models; c2sched.py and schedwant.py use it when
+tools/c2rs/target/release/c2scope is built (tools/c2rs/README.md), `C2SCOPE_PY=1` or no build keeps the Python code.
+
+- `c2sched.py` (the report and `--verify [-v]`) runs `c2scope sched log LOG --params P.json`: parse, rules 5 / 6,
+  the selection replayed with the P6 unit / busy model or the 13.00.9044 Pentium model, the report. P.json carries
+  the build's OpSchedInfo rows (read from the c2 image by c2sched.py), _SchmdHWT and the `sched_*` keys. New:
+  **`c2sched.py --log LOG --func F`** reads a kept `c2trace.log` (a `--keep DIR` run, effectmine's `sched/` dirs)
+  instead of compiling.
+- schedwant.analyse() (the perturbations: unalias, alias, cut, ns±1, pairs at `--depth 2`) writes the region to
+  `c2scope sched want -`: Region.replay (heights, priorities, then the P6 / P5 replay or the priority shortcut) runs
+  once per perturbation in Rust, on threads. The regions, the wanted order and the listing match stay Python; regions
+  under 8 nodes stay Python too (fewer replays than a process start costs).
+
+`tests/sched_rs_diff.py` diffs the two on every kept x86 scheduler trace (work/effectmine/runs/*/sched, 13.10.3077;
+work/port1300/k4, k5, 13.00.9044) and the x64 exports (sched17.md section 8); results and timings there.
+
+Run over everything on disk (2026-11-28): `c2sched.py --log` 80 of 80 runs equal (21 logs, 19 of 13.10.3077 and 2 of
+13.00.9044, each with --verify, --verify -v, the report and --all; not counted: the 4 --verify runs of the 13.00.9044
+logs, where the Python code raises with a KeyError, those old traces lack the node's kind words, and Rust stops with a
+message after the same output); schedwant.analyse 2844 of 2844 x86 cases (up to 24 regions per log, 3-4 wanted orders
+each, depth 1 and 2; not counted: 48 cases where Python raises, the 13.00.9044 logs again). Measured, wall clock, whole commands:
+
+| run | Python | Rust |
+|---|---|---|
+| `schedwant.py --from-keep` ds_resmgr compute_tangents region 10 (81 nodes, 21,530 perturbations, `--depth 2`) | 70.5 s | 1.9 s |
+| the same, region 21 (46 nodes, 6,630 perturbations) | 7.3 s | 0.55 s |
+| `c2sched.py --log` (13 MB, 1,528 functions) `--verify` | 0.78 s | 0.33 s |
+| the diff test's x86 analyse cases, summed (in-process Python against the Rust request) | 435 s | 67 s |

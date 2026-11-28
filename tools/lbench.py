@@ -274,6 +274,7 @@ def run_group(a, corp, rows, outdir):
     srcdir = os.path.join(outdir, "src")
     os.makedirs(srcdir, exist_ok=True)
     tasks, res = [], {}
+    gvar = {}                                     # va -> (goto shapes, [(strategy, text)]): lift2il.md "No goto"
     import signal
 
     class EmitTimeout(Exception):
@@ -289,6 +290,8 @@ def run_group(a, corp, rows, outdir):
             if lift2il:                           # bytes -> full IL at Lower's entry (lift2il) -> C++ (il2c)
                 import il2c_lift
                 text, _lf = il2c_lift.unit(eimg, va, r["size"], corpusmod.unpack(r["mask"]), flags=r["flags"])
+                if getattr(_lf, "goto_shapes", None):
+                    gvar[r["va"]] = (_lf.goto_shapes, _lf.goto_variants)
             else:
                 text, _fn = w8_emit.emit_one(eimg, va, r["size"])
         except EmitTimeout:
@@ -316,6 +319,41 @@ def run_group(a, corp, rows, outdir):
             res[r["va"]] = dict(status="CL-ERROR", err=err[:160])
         else:
             res[r["va"]] = score(obj, r, img)
+    # the lift had a goto: its first structured rewrite was compiled; the others are tried until one matches, and
+    # when none does the row is UNSUPPORTED (no goto-free form matches), its closest rewrite kept as the draft
+    retry = [(r, t_) for r, t_ in tasks if r["va"] in gvar]
+
+    def variants_of(rt):
+        r, (p, fl, _tag) = rt
+        shapes, vs = gvar[r["va"]]
+        best = (res[r["va"]], vs[0][0], vs[0][1])
+        if res[r["va"]].get("status") != "MATCH":
+            for name, text in vs[1:]:
+                tag = "lb_" + hashlib.md5((corp.name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
+                pv = p[:-4] + ".%s.cpp" % name
+                with open(pv, "w") as f:
+                    f.write(text + "\n")
+                obj, _log = w8_score.compile_one((pv, fl, tag))
+                os.remove(pv)
+                if obj is None:
+                    continue
+                sc = score(obj, r, img)
+                if sc["status"] == "MATCH" or best[0].get("status") != "DIFF" or \
+                        sc.get("bdiff", 1 << 30) < best[0].get("bdiff", 1 << 30):
+                    best = (sc, name, text)
+                if sc["status"] == "MATCH":
+                    break
+        return r, shapes, best
+    with ThreadPoolExecutor(a.jobs) as ex:
+        for r, shapes, (sc, name, text) in ex.map(variants_of, retry):
+            with open(os.path.join(srcdir, r["va"] + ".cpp"), "w") as f:
+                f.write(text + "\n")
+            x = dict(sc, goto=shapes, variant=name, nvariants=len(gvar[r["va"]][1]))
+            if sc.get("status") != "MATCH":
+                x["result"] = x.get("status")
+                x["status"] = "UNSUPPORTED"
+                x["err"] = "goto (%s): no goto-free form matches" % ", ".join(sorted(set(shapes)))
+            res[r["va"]] = x
     out = []
     for r in rows:
         x = dict(va=r["va"], size=r["size"], fstatus=r["status"], c2=r["c2"], **res[r["va"]])

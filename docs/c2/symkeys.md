@@ -552,7 +552,7 @@ in the build table (`hooks.symkeys` and the `symkeys_*` keys) and in parser swit
 | gc | 10090610 | `SymGarbageCollection` | |
 | hshwalk / hshasg | 100a4b80 / 100d8d20 | `HshBuildTable` / `HshEnterAssign` | |
 | pool | 10093a80 | `SymAllocPool` exit | first key of the block (`eax>4>0x20`) |
-| sort | 1016ede0 | `MscMergeSort<Tuple>` called from 0x100ac143 (`symkeys_sort_ret` 100ac148) | node edi: opcode (+8), line (+0x20); per operand kind (+0xc), weight (+0x18), leaf key (+0x24>0x20), first source kind / key; the two displacements (+0x38) |
+| sort | 1016ede0 | `MscMergeSort<Tuple>` called from 0x100ac143 (`symkeys_sort_ret` 100ac148) | node edi: opcode (+8), line (+0x20); per operand kind (+0xc), weight (+0x18), leaf key (+0x24>0x20), first source kind / key; the two displacements (+0x38); per operand the def tree of a temp (18 words, below) |
 | sortx | 100abf60 | `OptLeftWeightTree` exit | sources of the first two operands (memory: base +0x30, displacement +0x38) |
 | sort3 | 100ac148 | probe at the sort's return | third and fourth operands, fifth one's kind |
 | (skip) | 100a8bc0 / 100a7370 / 100a7410 : 5, 100a7260 : 7, 100cec10 : 4 | SymMakeTmpReg / SymMakeTmpVar / SymMakeHashVar, Tuple::MakeTmpReg, Tuple::MakeTmpVar | forwarders between SymAlloc and the creator |
@@ -564,6 +564,49 @@ operand sort is the same: OptLeftWeightTree (0x100abf60) sorts the source list o
 `((k & 0x7ff) << 5) ^ (k >> 11)` of the folded key, a temporary of kind 3 without a single definition `k << 6`, a
 memory leaf `fold(d) + (opcode - 0x4f6) + (hash(base) << 8)` (= `d + 8 + ...`, as 14.00), an instruction
 `Σ hash(src_i) << (i & 7) + opcode - 0x4f6`. So `symkeys_*` hash code and `op_weight` apply as they are.
+
+Commutative intrinsics are sorted too, by the same call. A node outside the OPADD range whose kind (+0xc) is 0x12
+(an intrinsic) is looked up by its intrinsic number (+0x48) in `Intrin_attrs` (0x102e7678, 24-byte entries, filled
+at load: all zero in the file); flag `0x800000` set takes the MscMergeSort at 0x100ac143 (OptLeftWeightTree
+0x100ac054 -> 0x100ac264). Their weights follow the instruction formula (OPARG 0x50d: +0x17, OPINTRINSIC 0x553:
++0x5d; a peer's measurement on a retail x64 game). Traced (2026-11-28, `sites`, one function each): `_mm_and_ps`,
+`_mm_or_ps`, `_mm_and_si128`, `_mm_add_ps`, `_mm_mul_ps` give an OPINTRINSIC sort in pass 1 and 2; `_mm_sub_ps`
+and `_mm_andnot_ps` give none. **[C]**
+
+The operands of such a sort are temporaries: each argument is an `OPARG x` whose result temp the intrinsic reads, and
+a temp with a single definition (SYM +0x18) hashes by that definition. So an operand's weight is
+`h(x) + 0x17` (OPARG of a leaf), and an intrinsic nested as an argument gives `OPARG(OPINTRINSIC(OPARG y, OPARG z))`
+= `(h(y) + 0x17) + 2*(h(z) + 0x17) + 0x5d + 0x17`: h(arg0) + 2*h(arg1) + 0x74 over the two OPARG weights, as
+c2scope issue #2 writes it (m key 9, b key 6: 0x137 + 2*0xd7 + 0x74 = h0359). The `sort` hook logs, after its 14 words, 18 more per
+operand (DEF_FIELDS in symkeys.py): the def's opcode (`+0x24>0x18>8`), its first source's kind, key and weight, that
+source's own def opcode (OPINTRINSIC when nested), and per argument of that intrinsic (two) kind, key, def opcode and
+the def's first source kind, key and weight, then a third argument's kind (an intrinsic with more than two: not
+modelled). The parser builds a def tree per operand (`tree` in the export): `sites` prints the symbol behind the temp,
+the temp in braces (`b (key 6) {t77}`; a nested arm `(m key 9, b key 6) {t132}`), `op_weight` hashes the tree with
+the new keys (only when the tree reproduces the recorded hash with the old keys; else the weight stays fixed), and
+`compare` / `--match` name such operands by their leaves. Two things the probes showed:
+
+- The SYM pointer of a nested intrinsic's second argument, read through the temps' def pointers at the outer sort,
+  is sometimes stale (the leaf's +0x24 is no SYM: its "+0x20" reads back the pointer itself); the leaf's own weight
+  (+0x18) is right, and a named leaf has a one-to-one hash (h16 on 16-bit keys), so the parser takes the live frame
+  or glob symbol of that hash. An argument of a sorted inner intrinsic takes its tree from that sort's operand (logged
+  when it was sorted).
+- A sorted inner intrinsic hashes its sources in the sorted order, not the source order: `_mm_and_si128(a, m)` with m
+  above a sorts `m, a`, and the outer `_mm_or_si128` operand for it is `h(m) + 2*h(a) + 0x74` = h0219, not the h0259
+  of the written order (tests/data/symkeys17_intrin/sse_intrin_order.cpp). The model re-sorts such an inner
+  intrinsic with the new keys (its own sort event, `sev` in the export) before hashing the outer one.
+
+Measured on the issue's probe (tests/data/symkeys17_intrin/sse_intrin_sort_probe.cpp, `/TP /O2 /GS- /MD /GR`,
+exports base.json / flip.json; DovaSinS's output reproduced): `whatif swap:b,a swap:y,x` predicts 10 pass-2 flips,
+the 9 `a`/`b` and `x`/`y` sites and the outer nested select, with the inner `and(m, a)` kept (m still outranks a);
+`compare --vs flip.json` 25 of 25 pass-2 orders, 10 really changed, 10 predicted, keys 27 of 27. The order probe
+with m declared first (`/DM_FIRST`, `swap:m,a`): 7 of 7 pass-2 orders (1 changed, predicted) and all 18 OPINTRINSIC
+operand weights of both passes predicted exactly, the nested arms of pass 1 included; `levers --site '11:a>m'` finds
+`swap:m,a` first. On non-intrinsic code nothing changes: no operand of symkeys.cpp, symkeys_nary.cpp or ncol/fp.cpp
+gets a tree (the OPARG temps appear only in intrinsic sorts). run_tests symkeys17_intrin_tests; the Rust engine has
+the same model (tests/symkeys_rs_diff.py covers the fixtures). Not covered: more than two arguments, a nesting whose
+inner intrinsic is the OPARG's source directly (kind 13) rather than through a temp, and naming the intrinsic itself
+(the arm is printed as its leaves, `(m key 9, b key 6)`).
 
 ### 10.2 Where the x64 key allocator differs
 
@@ -951,3 +994,44 @@ pass 2 line   37 OPCMP      first  t218 = OPCALL(&?g_ents..(key 33) h0021, _hp(k
 The argument column is the leaf behind each source of the call (an OPARG's operand) and its hash. To move the order,
 move the key of one argument across the line above (`keys` / `whatif` for frame and tmp keys: a dead local before
 the variable's first reference moves it by 1, an optimiser temporary moves by 32 per tmp block taken before it).
+
+## 12. The Rust engine (tools/c2rs, `c2scope symkeys`)
+
+`keys`, `whatif` (also `--batch FILE|-`, `--compact`), `levers` (`--var`, `--match`, `--site`) and `compare` have a
+second implementation in Rust: tools/c2rs/crates/symkeys (the replay with the build table's `symkeys_init_used` /
+`symkeys_nofree`, FastKeys snapshots, the edits, OptHashNode `op_weight`, flips and n-ary orders, and levers'
+scoring loop on threads). It reads the export (`--from`); a traced source is exported to a temporary file first.
+
+```sh
+cargo build --release --manifest-path tools/c2rs/Cargo.toml       # once; tools/c2rs/README.md
+uv run tools/symkeys.py levers --from a.json --site ...           # runs tools/c2rs/target/release/c2scope symkeys ...
+C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python code
+```
+
+- symkeys.py hands those four commands to the binary when it exists (argparse first, then the parsed arguments; stdin
+  and stdout are inherited, so `whatif --batch -` is still a persistent process ending each answer with `## end`).
+  Without a build, or with `C2SCOPE_PY=1`, everything runs in Python as before. `sites`, `events`, `export`, `tmps`
+  and `keys --imm` are Python only.
+- The output is Python's, byte for byte except the timing figures. `tests/symkeys_rs_diff.py` diffs the two per
+  command (stdout, stderr, exit code): 231 of 231 cases on the symkeys17 and symkeys17_intrin fixtures (17.00;
+  run_tests runs the 162 `--quick` ones); on work/ exports 13.10 g1310 + mem1310 201 of 201, Fallout 3 0x00806ab0 (best1, `--match jp18`)
+  14 of 14, 0x005c6320 15 of 15, Spore RotateSH 13 of 13, M&B Operation::execute 13 of 13. A change to these commands
+  in symkeys.py has to be made in the crate too; the test fails otherwise.
+- The same applies to tools/x64metrics.py: `lev` and the difflib opcodes `metrics()` uses run in the extension module
+  `c2scope_py` (tools/c2rs/crates/pyext) when it is built: 581 of 581 pairs give the same lev, opcodes and metrics
+  (`tests/x64metrics_rs_diff.py`), and metrics() is 12.5x faster on them (10.2 s against 0.81 s).
+
+Measured (M-series laptop with 10 cores, wall clock, one process each, Python with its fork pool of 8, Rust 8 threads):
+
+| run | Python | Rust | |
+|---|---|---|---|
+| `keys` M&B sk_base (199k events, 103k keys) | 2.2 s | 0.61 s | 3.6x (mostly JSON loading) |
+| `whatif` 0x00806ab0 jp18, `add:hash@$o20695:3` (section 5's example) | 0.67 s | 0.19 s | |
+| `whatif --batch`, 438 sets, M&B | 272 s | 8.1 s | 34x |
+| `whatif --batch`, 432 sets, Spore RotateSH | 203 s | 8.1 s | 25x |
+| `whatif --batch`, 446 sets, 0x00806ab0 best1 | 145 s | 4.7 s | 31x |
+| `levers --match jp18 --n 1,2,16 --classes frame,tmp,hash`, 0x00806ab0 best1 | 90.6 s | 3.4 s | 27x |
+| `levers --match best1 --n 17,18 --classes frame`, 0x00806ab0 jp18 | 8.4 s | 0.56 s | 15x |
+| `levers --site` x3 g_visitor_scene `--classes glob --n 1,2,4,8 --depth 2` (section 5's M&B run) | 562 s | 13.1 s | 43x |
+| `levers --site` x3 `--depth 3 --pool 12 --classes frame,tmp,glob,hash --per-expansion`, M&B | 3485 s | 53.3 s | 65x |
+| the 191 fixture cases (small functions: interpreter start-up dominates) | 28.8 s | 2.8 s | 10x |

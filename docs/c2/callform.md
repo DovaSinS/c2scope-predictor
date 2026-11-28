@@ -90,3 +90,19 @@ with the 121-byte residue confirmed as the allocator wall (§9.2), not structure
 Tests: `callform_tests` in `tests/run_tests.py` (synthetic listings: equal census,
 the missing-teardown case, the devirtualisation case, the `+0xN` form, and the
 unresolved-thunk artifact note). Offline, no compile — runs on any build table.
+
+## 4. Declared convention of a callee changes the caller's registers (Spore idiom-701 pass, 2026-11)
+
+Two caller-side effects measured while matching Spore hand-written functions (cl 15.00, /O2). Neither changes
+the callee's bytes, so a callee that already matches says nothing about how its callers declare it. **[M]**
+
+- **A member that ignores `this` is still a thiscall at its call sites.** Retail sets `ecx` before such a call
+  (`mov ecx, esi; call`), and the callee (which never reads ecx) compiles to the same bytes as a `__stdcall`
+  free function. Declaring it stdcall drops the ecx copy-preference at the call, and the caller's colouring
+  moves: callee-saved swaps (`this` in edi instead of esi, 0x00c36e80), `this` losing ebp to a zero-constant web
+  (0x00af09a0, 0x00974050), extra frame pushes (0x00a24530). Fix: declare it as a member of the class whose
+  pointer retail passes in ecx (0x00e948b0/0x00e94900, 0x00b18460, 0x00a245e0, 0x008026e0 in their callers).
+- **A call through a cast vtable entry is not a virtual call.** `((void (__thiscall*)(void*))(*(void***)p)[k])(p)`
+  (inline or through a helper) loads the target into a different scratch register than a typed virtual call
+  `p->f()`, and a `__fastcall` cast with a dummy edx adds `xor edx, edx`. Retail's slot loads matched only with
+  typed virtuals (0x00e53580, 0x005fdaa0, 0x01067c50).

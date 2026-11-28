@@ -4987,9 +4987,31 @@ def cmd_ilfull(fns, show=10, use=None):
     return 0
 
 
+# ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope ncolsim`)
+# prio, replay, sim and ilin run in Rust when it is built (tools/c2rs/crates/ncolsim): the same output
+# (tests/ncolsim_rs_diff.py diffs the two, also from tests/run_tests.py). C2SCOPE_PY=1 keeps the Python code, as does a
+# checkout without the binary. A change to those commands (or to what they call) here must be made in the crate too.
+# docs/c2/ncolor.md section 14.
+RUST_CMDS = ("prio", "replay", "sim", "ilin")
+
+
+def rust_engine():
+    """The c2scope binary, or None (not built, or C2SCOPE_PY=1: then the Python code runs)."""
+    import os
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + \
+        (".exe" if os.name == "nt" else "")
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(exe):
+        return None
+    return exe
+
+
 def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
+    if argv[0] in RUST_CMDS and rust_engine():
+        import subprocess
+        sys.stdout.flush()
+        return subprocess.call([rust_engine(), "ncolsim"] + list(argv))
     show = 10
     if "--show" in argv:
         i = argv.index("--show")

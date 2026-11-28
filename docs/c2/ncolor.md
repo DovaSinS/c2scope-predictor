@@ -1515,3 +1515,23 @@ Tests: `ncolspill_tests` in `tests/run_tests.py` (a synthetic export with one wh
 unallocated candidate and two synthetic listings, then the `c1.json` fixture), so it runs on any build table
 without a compile.
 
+## 14. The Rust engine (`c2scope ncolsim`, tools/c2rs/crates/ncolsim, 2026-11-28)
+
+`ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` with the same arguments (`--show`, `--walk`) when
+tools/c2rs is built; `C2SCOPE_PY=1` or a checkout without the build keeps the Python code. The crate ports what those
+four commands reach with the CLI's records: the priority formula, the order walk with every WALK_FULL rule (extra,
+cut, extend with il_proc_folds' fold test, r15b, strict, used, cover = NColBestCoverage, bound, pwlink, minreg with
+NColSeparateProcessedRegion / NColRangesToMinTupleRegions, swcase, remainder, uniq, loadedmem), the preference-window
+lists (PWLinks, il_prefwin_lists), replay, simulate (traced buckets, the model's priorities) and il_inputs (il_parse,
+il_blocks, the loop / zone depths, _lifetimes). What those commands never reach from an export is not ported:
+`prefs_src` / `prio_of` / `lists` / `_foldsim` records and `constfold` (the il* commands set them), whatif and the
+il* commands, which stay Python. A Python exception is an exit 1 with nothing on stdout on both sides (levers.json:
+prio raises KeyError 'cands'); `ilin` with no IL record exits 1 printing `Counter()`, as Python does.
+
+`tests/ncolsim_rs_diff.py` compares stdout, stderr and the exit code: every export under tests/data/ncol*, and work/f4
+(32 files, 178 records), each command per file, all files at once (also `--show 1000`, `--walk ''`, `--walk` WALK_READ),
+and replay / sim per file with the earlier walk: 210 of 210 cases agree (`--quick`, the 128 per-file cases, runs from
+tests/run_tests.py). Wall clock over the 31 exports with candidates at once (one process each, best of 3): prio
+0.35 s -> 0.14 s, replay 1.18 s -> 0.28 s, sim 1.12 s -> 0.30 s, ilin 0.61 s -> 0.22 s; one export 0.10 s ->
+0.02 s (Python's start-up and JSON loading are most of it; the Rust side is mostly JSON loading). A change to these
+commands, or to anything they call, in ncolsim.py has to be made in the crate too (the diff test fails otherwise).

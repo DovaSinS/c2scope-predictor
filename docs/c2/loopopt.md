@@ -138,6 +138,18 @@ The claim holds, with one correction to what "const" means. **[C]**
   variable can reproduce a tail order that `a[i]` cannot **[I]** (consistent with tricko3D's finding; the Spore row
   was not run here).
 
+- **A pointer loop that passes a member's address becomes a count-down.** In `for (T* p = first; p < last; ++p)
+  release(&p->ref)` (an inlined destructor or helper that takes the member's address, `ref` at offset K) the
+  address `p + K` is an expression of the IV `p`, so it becomes a new IV (`lea esi, [eax+K]` in the preheader,
+  `add esi, sizeof(T)` in the tail), `p` is left only in the exit test, and LFTR rewrites the test as a counter:
+  `sub ecx, eax; dec ecx; shr ecx, log2(sizeof T)` (or a magic multiply for other sizes); `inc ecx` in the
+  preheader, then `sub ebp, 1; jne` at the bottom. The same loop reading the member as a value
+  (`if (p->ref.mpObject) p->ref.mpObject->Release()`) folds the load into `[esi+K]` and keeps `cmp esi, end;
+  jb`. So a retail count-down with a `lea r, [base+K]` cursor means the source passed `&p->member`. Writing the
+  counter out by hand (`int n = ((end - p - 1) >> 4) + 1; do ... while (--n)`) does not give it back (the
+  counter is a source IV then, with its own test). **[M]** (cl 15.00, Spore: vector erase loops 0x00621f50,
+  0x00a2ae90, 0x006dfca0, 0x00c8a890 matched only in the `&p->member` spelling.)
+
 ## 5. Address-taken variables
 
 `jac` being address-taken changed 450 -> 517 of 544 on Spore. What was confirmed here, on two mechanisms **[C]**:

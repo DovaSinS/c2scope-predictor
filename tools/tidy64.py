@@ -396,11 +396,16 @@ class Unit:
                 cur[m.group(2)] = m.group(1)
             if l.startswith("};"):
                 cur = None
-        self.typenames = set(self.structs) | set(self.fptrs)
+        self.cstructs = set()        # lift2il's one-line stand-ins for direct member calls: struct C_x { int FUN_x(...); };
+        for l in self.head:
+            m = re.match(r"^struct (\w+) \{.*\};$", l)
+            if m:
+                self.cstructs.add(m.group(1))
+        self.typenames = set(self.structs) | set(self.fptrs) | self.cstructs
         self.globs = {}              # g_ name -> (tls, declared type)
         self.protos = {}             # FUN_ name -> (ret, [arg types])
         for l in self.head:
-            m = re.match(r"^extern (__declspec\(thread\) )?unsigned char (g_[0-9a-f]+)\[\];$", l)
+            m = re.match(r"^extern (?:\"C\" )?(__declspec\(thread\) )?unsigned char (g_[0-9a-f]+)\[\];$", l)
             if m:
                 self.globs[m.group(2)] = bool(m.group(1))
                 continue
@@ -418,6 +423,7 @@ class Unit:
                 self.params.append((t, n))
         self.vars = {n: t for t, n in self.params}
         self.locals = []             # declared locals in order
+        self.arrays = []             # array locals (lift2il's frame buffers), declared as written
         self.frame = 0               # lift2il64's frame object: struct { __int64 q[N]; } lframe
         self.stmts = []              # (indent, kind, text-parts...)
         for l in body:
@@ -427,6 +433,11 @@ class Unit:
             if m and ind == 4 and not self.stmts:
                 self.vars[m.group(2)] = canon_ty(m.group(1).split(), 0)
                 self.locals.append(m.group(2))
+                continue
+            m = re.match(r"^((?:unsigned |signed )?(?:__int64|int|char|short|long|float|double)) (\w+)\[(\d+)\];$", s)
+            if m and ind == 4 and not self.stmts:
+                self.arrays.append(s)
+                self.vars[m.group(2)] = canon_ty(m.group(1).split(), 1)
                 continue
             m = re.match(r"^struct \{ __int64 q\[(\d+)\]; \} lframe;$", s)
             if m and not self.stmts:
@@ -1156,11 +1167,11 @@ class Unit:
         out = []
         sk = None
         for l in self.head:
-            m = re.match(r"^extern (__declspec\(thread\) )?unsigned char (g_[0-9a-f]+)\[\];$", l)
+            m = re.match(r"^extern (?:\"C\" )?(__declspec\(thread\) )?unsigned char (g_[0-9a-f]+)\[\];$", l)
             if m:
                 g = "DAT_" + m.group(2)[2:]
                 t = getattr(self, "typed", {}).get(g)
-                out.append("extern %s%s %s%s;" % (m.group(1) or "", t or "unsigned char", g, "" if t else "[]"))
+                out.append("extern %s%s%s %s%s;" % ('"C" ' if l.startswith('extern "C"') else "", m.group(1) or "", t or "unsigned char", g, "" if t else "[]"))
                 continue
             m = re.match(r"^struct (\w+) \{$", l)
             if m:
@@ -1190,6 +1201,8 @@ class Unit:
             for t, nm in self.frame_layout:
                 out.append("        %s %s;" % (t, nm))
             out.append("    } locals;")
+        for a in self.arrays:
+            out.append("    " + a)
         for v in self.locals:
             if v in used and v not in initd:
                 out.append("    %s %s;" % (self.vars[v], v))

@@ -259,6 +259,12 @@ def main(argv):
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
     if a.src.endswith(".json"):       # an export: no compile
+        if not a.predict and rust_engine():
+            sys.stdout.flush()
+            import subprocess
+            rc = subprocess.call([RUST_BIN, "sched17", "check", a.src])
+            if rc != 3:               # 3: the export lacks the decoder / Atom classes (computed here from c2.dll)
+                return rc
         fns = load_export(a.src)
         if a.predict:
             predict_report(fns)
@@ -297,6 +303,19 @@ def main(argv):
         return 0
     sys.stdout.write(report(parse(text), a.ready))
     return 0
+
+
+# the Rust engine (tools/c2rs, `c2scope sched17 check`): `c2sched17.py EXPORT.json` (no --predict) runs there when
+# tools/c2rs/target/release/c2scope is built, with the same output (tests/sched_rs_diff.py); C2SCOPE_PY=1 keeps the
+# Python code. A change to simulate() or check() must be made in tools/c2rs/crates/sched/src/sim17.rs too.
+RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + (
+    ".exe" if os.name == "nt" else "")
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
 
 
 def load_export(path):

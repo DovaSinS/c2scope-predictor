@@ -35,9 +35,12 @@ il2c_lift.py lift BINARY VA --size N --c2 BUILD [--partial] [--outline]
 4. One IL tuple per instruction pattern; calls take the pushes and stores since argument setup began. The calling
    convention is inferred (the callee pops: `__stdcall` / `__thiscall`; ecx written for the call: `this`; cl merges
    cdecl cleanups across consecutive calls).
-5. il2c_lift writes C++: control flow structured by il2c (if, if / else, do-while; other jumps stay `goto`), callees
-   declared from their call sites, then clean-ups that matter to cl's register allocator (dead copies dropped,
-   single-use temporaries inlined, address-only locals sized to their frame room).
+5. il2c_lift writes C++: control flow structured by il2c (if, if / else, do-while), callees declared from their call
+   sites, then clean-ups that matter to cl's register allocator (dead copies dropped, single-use temporaries inlined,
+   address-only locals sized to their frame room).
+6. No goto, ever: what the structuring left as a jump is rewritten by `tools/degoto.py` (below, "No goto") into early
+   returns, break / continue, loops, if / else and && / || conditions; a lift with no goto rewrite that matches is
+   UNSUPPORTED, never a goto.
 
 Globals and callees are named by address (`g_<va>`, `FUN_<va>`), with the binary's relocations deciding which
 constants are addresses.
@@ -48,8 +51,8 @@ constants are addresses.
 |---|---|
 | if, if / else, else-if chains | il2c's structuring of forward branches |
 | while, for, do-while | cl rotates them into a guard and a bottom test: `if (c) do { .. } while (c);` |
-| break, continue, early return, && / \|\| | `goto` where the structuring rules do not place them |
-| dense switch (jump table, byte-indexed two-level tables) | `switch (x) { case N: goto L; .. }` |
+| break, continue, early return, && / \|\| | degoto's rewrites of the jumps the structuring rules do not place ("No goto") |
+| dense switch (jump table, byte-indexed two-level tables) | `switch (x) { case N: .. }`, the case labels at their code |
 | sparse switch | cl's compare tree, lifted as if-chains |
 | `c ? x : 0`, boolean results | `setcc`; `sbb` masks folded into selects |
 | calls | cdecl / stdcall / fastcall / thiscall, virtual calls (`il2c_vc` stand-in classes), function pointers, imports, recursion |
@@ -310,6 +313,56 @@ work/claude/lift_structure_breakdown.md) by cause. What each turned out to be, a
   memory operand folded): the examples looked at are /Od frame layouts of inlined callees (0044c450, 0045b660,
   00548860), a redundant `test ecx, ecx` our code drops after a refcount release (0060d210), and a member read twice
   that our compile merges (00968c10); no source rule found for them yet.
+
+## No goto (`tools/degoto.py`, 2026-11-28)
+
+The lifter's output has no `goto`, ever (spore-decomp's CI fails a change that raises a function's goto count,
+tools/ci/goto_check.py). il2c's structuring and il2c_od's passes still leave a jump where their rules do not place
+it; `degoto.variants(text)` rewrites every function body that has one, as the last step of `il2c_lift.unit` (a text
+without goto is returned unchanged, so every goto-free lift compiles exactly as before). It parses the body into a
+statement tree, applies rewrites until no goto is left, and writes it back; each strategy (an order of rewrites) is
+a complete rewrite or fails, and the distinct results are compile-checked in order of preference (lbench, il2c_od's
+selfcheck): the first that matches wins. When none matches (or none can be built) the row is UNSUPPORTED with the
+shapes in its reason, its closest goto-free candidate kept as the draft; `il2c_lift.py lift` prints the first one.
+`L2C_GOTO=1` keeps the old output (for comparisons only).
+
+The rewrites, all on the statement tree (`where a goto goes` is the next statement it reaches, labels skipped, the
+end of an arm continuing after its `if`):
+
+| shape (`degoto.shapes`) | the rewrite |
+|---|---|
+| switch | `switch (x) { case K: goto L; .. }`: the case labels move to their code, the body runs to the default's label (when that is the last, the default is the code after the switch) or to its list's end. A case whose code is the default's gets a block of its own (`case 0: break;`, or a copy of the default's short tail): labelling the default's statement drops it from the jump table (`sub ecx, 1; je ..` chains, Spore 00bebd00) |
+| break, continue | a goto to where an enclosing loop exits / continues |
+| to-return | a goto to a return (or a void function's end) is a copy of that return; a run of up to 4 plain statements ending in one is copied with it (cl merges identical return tails); `structured` strategies leave returns to the rewrites below |
+| forward | `if (c) goto L; S; L:` is `if (!c) { S }`; an arm ending in the goto takes S as its else; `if (A) { X; if (B) goto L; } S; L:` is `if (!A \|\| (X, !B)) { S }` (X up to three expression statements, written inside the condition with the comma operator); a goto to the end of an enclosing list goes to that list's end; an arm that cannot fall through takes the statements up to the label as the other arm; `if (a) goto L; X; if (b) goto L;` is `if (a \|\| (X, b)) goto L;` |
+| forward to code reached only by that goto | the code (it follows a return) moves to the goto, with the return or the loop break it ran into (`for (..) if (*p == k) { ..; return; }`) |
+| backward | `L: S; if (c) goto L;` is `do { S } while (c);`; `L: if (c) { B; goto L; }` is `while (c) { B }`, `L: if (a) { X; if (b) { B; goto L; } }` is `while (a && (X, b)) { B }` (Spore 004549b0, /Od); otherwise `for (;;) { .. }` with the goto its `continue` |
+| forward-into-code | a loop entered in its middle (`goto L; M: A; L: B; if (c) goto M;`) is `for (;;) { B; if (!c) break; A }`; a loop's exit block shared with its entry (`p = 0` of two `?:`, Spore 00992480) is copied to the back edge; a loop's exit to code after it that skips X (`do { .. goto R; .. } while (d); X; M: ..`) is `for (;;) { ..; if (!d) { X; break; } }` |
+| what is left | a wrapper loop that runs once, the goto its break (`do { .. } while (0)`, `for (;;) { ..; break; }`); a flag (`il2c_fN = 1; break;`, the skipped statements under `if (il2c_fN == 0)`) |
+
+A flag costs nothing at /O2: c2 threads a flag that is set and tested at once away, so the flagged form compiles to the
+goto form's jumps. That makes it the form that keeps retail's block order where a structured one does not: a loop
+exit to code that retail placed after the return (`f = 0; do { if (c) { f = 1; break; } .. } while (d); if (f != 0) {
+B } else { X }`, Spore 00bc51c0, 00bcaab0, 00bcac60, 00d652a0, 0088a330, 00bfcc80: the move puts B inside the loop
+and c2 lays the loop out otherwise); an arm whose goto falls out of the if while its own `return` is unconditional
+(Spore 0086aa50: the structured `if (x == 768) return;` is a conditional jump to the shared epilogue, retail's
+`jne L; pop esi; ret` duplicates the epilogue). At /Od a flag is a real local, and `for (;;) { ..; return 0; }`
+costs a jmp to the epilogue and a dead back edge: an /Od `if (c) goto L;` back to a loop head with a return after
+it has no goto-free source (Spore 004fde40 stays UNSUPPORTED).
+
+After a strategy, `tidy` (its own variants, tried first) writes the loops a reader would: `X; if (c) { Y } break;`
+with Y not falling through is `X; if (!c) break; Y`, a continue ending a loop's body goes, `if (c) { A; continue; }
+B` at a body's end is `if (c) { A } else { B }`, `for (;;) { if (!c) break; .. }` is `while (c) { .. }`.
+
+Measured (lbench on spore-decomp's 1,059 lifted slices, 883 goto-free and 176 with goto, corpus flags; ng_base ->
+ng_v4): 975 -> 974 MATCH. The 816 goto-free matches are unchanged (their text is); of the 159 matches whose lift had a
+goto, 158 are goto-free matches (natural 136, structured 14, flagexit 6, wrapped-ret 2), 1 is UNSUPPORTED (004fde40,
+/Od backward). By shape (functions; one can have several): backward 49 of 50, forward 120 of 120, forward-into-code
+14 of 14, switch 10 of 10, to-return 31 of 31 (break: none, il2c's loop exits always skip code). The 16 DIFF rows
+with a goto are UNSUPPORTED. staticbench (`ngb`, L2C_GOTO=1 -> `nga`): Spore /Od 8 -> 10 MATCH (004c5030,
+004e8be0), /O2 22 -> 25 (00c3e2c0, 00d4af80, 01137a30: a structured or flagged form matches where the goto form did
+not), M&B 0 -> 0, no MATCH lost; DIFF rows with a goto become UNSUPPORTED (/Od 206, /O2 671, M&B 158 rows; 4 M&B rows
+have no structured form at all: backward / forward / forward-into-code mixes no rule reaches).
 
 ## Inlined callees at /O2 (`inline_sites`, opt-in: `L2C_INLINE=1`)
 

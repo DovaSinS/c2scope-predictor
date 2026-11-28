@@ -20,6 +20,7 @@ sys.path.insert(0, HERE)
 
 import il2c
 import lift2il
+import degoto
 from il2c import CTYPE, Unsupported, strip_reg
 
 
@@ -2010,6 +2011,16 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                                                              "" if lang_c else "..."))
         if decls:
             text = "\n".join(decls) + "\n" + text
+    lf.goto_shapes, lf.goto_variants = [], []
+    if os.environ.get("L2C_GOTO") != "1" and degoto.HAS_GOTO.search(text):
+        # no goto in the output, ever (lift2il.md "No goto"): the structured rewrites, the first one returned, the
+        # others for a caller that compiles them (lbench) to keep the one that matches
+        lf.goto_shapes = degoto.shapes(text)
+        try:
+            lf.goto_variants = degoto.variants(text)
+        except degoto.Fail as ex:
+            raise Unsupported(str(ex)[:300])
+        text = lf.goto_variants[0][1]
     return text, lf
 
 

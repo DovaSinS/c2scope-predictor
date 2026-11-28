@@ -28,3 +28,9 @@ for _nm, _what in (("?od_sum@@", "for loop with an induction variable and a load
                    ("?od_bloc@@", "a bool function returning a bool local: mov al, [ebp-x]"),
                    ("?od_bnot@@", "`return !f();` of a bool callee in an int function (neg / sbb / add 1)")):
     check("lift /Od: %s" % _what, next((v for k, v in _got.items() if k.startswith(_nm)), _r.stderr[-300:]), "MATCH")
+# no goto (docs/c2/lift2il.md "No goto"): Spore 004549b0's loop, `L: if (a) { x = e; if (b) { ..; goto L; } }` before,
+# is `while (a && (x = e, b))`
+_gs = {l.split()[0][len("#goto:"):]: l.split()[1] for l in _r.stdout.splitlines() if l.startswith("#goto:")}
+check("lift /Od, no goto: a loop test the structuring left as a goto is `while (a && (x = e, b))`",
+      (next((v for k, v in _got.items() if k.startswith("?od_gwhile@@")), _r.stderr[-300:]),
+       "backward" in next((v for k, v in _gs.items() if k.startswith("?od_gwhile@@")), "")), ("MATCH", True))

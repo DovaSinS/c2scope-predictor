@@ -467,6 +467,11 @@ Probes: `ex_order.cpp`, `ex_order2.cpp`, `ex_order3.cpp`, `ex_ops.cpp`, `ex_arit
    operands are in the same order (`gw |= 0x100` is the IL of `gbf.d = 1`; `(gw >> 3) & 31` that of the read,
    except that the shift count is typed int for the bit-field and unsigned for the literal `3`).
    **[C: ex_misc f1..f11; dc_prag f1..f6]** (not re-verified)
+   **In a test, the shift folds away unless the value is narrowed first.** `if (bf.bit14)` and `if ((w >> 14) & 1)`
+   both come out as `test dword ptr [m], 0x4000` (or `test eax, 0x4000` on a loaded word). `if ((uint8_t)(w >> 14) &
+   1)` keeps the shift: `mov ecx, eax; shr ecx, 0xe; test cl, 1` (one shifted copy per tested bit when the word is
+   read once). Retail code with `shr r, n; test r8, 1` per bit was written with the byte narrowing. **[M]** (cl 15.00, Spore 0x00e94ad0, 0x00e94a10, 0x00b60920
+   matched only with `(uint8_t)(w >> n) & 1`.)
 
 ### Floating point (`/fp:precise`, the default)
 

@@ -826,6 +826,76 @@ def summarize(ours_asm, ours_func, orig_asm, orig_func, src_path=None):
     return out, cnt["both"]
 
 
+FCMP = {"fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp", "ftst", "fxam", "ficom", "ficomp"}
+FC2 = {"fsin", "fcos", "fsincos", "fptan", "fprem", "fprem1"}     # set C2 (out of range / incomplete reduction)
+
+
+def status_reads(ins):
+    """Every `fnstsw` that reads a compare's condition codes: the compare before it, the C2-setting ops executed between
+    the two (fsin / fcos / fsincos / fptan: C2 = 1 when |x| >= 2^63, fprem / fprem1: C2 = incomplete; any of them then
+    changes a branch that reads C2), and the bits the branch reads (`test ah, K` / `and ah, K`, or `sahf`: C2 is PF)."""
+    out = []
+    for k, x in enumerate(ins):
+        if x.mn != "fnstsw":
+            continue
+        cmp_ix, between = None, []
+        for j in range(k - 1, max(-1, k - 40), -1):
+            m = ins[j].mn
+            if m in FC2:
+                between.append(m)
+            if m in FCMP:
+                cmp_ix = ins[j]
+                break
+        if cmp_ix is None:
+            continue
+        mask = None
+        for y in ins[k + 1:k + 4]:
+            if y.mn == "sahf":
+                mask = 0x45                                     # ZF = C3, PF = C2, CF = C0
+                break
+            mm = re.match(r"^ah, (0x[0-9a-f]+|\d+)$", y.ops)
+            if y.mn in ("test", "and") and mm:
+                mask = num(mm.group(1))
+                break
+        out.append(dict(at=x, cmp=cmp_ix, between=list(reversed(between)), mask=mask))
+    return out
+
+
+def status_report(ours, orig):
+    """Status-word reads whose compare and a C2-setting op are ordered differently on the two sides: not a rounding
+    difference but a behaviour difference on out-of-range inputs (an fcos between the compare and its fnstsw sets the
+    C2 the branch tests). Paired by order of the fnstsw sites. -> printed lines (empty when there is nothing to say)."""
+    ra, rb = status_reads(ours), status_reads(orig)
+    lines = []
+    for k in range(max(len(ra), len(rb))):
+        a = ra[k] if k < len(ra) else None
+        b = rb[k] if k < len(rb) else None
+        reads_c2 = any(r and (r["mask"] is None or r["mask"] & 0x04) for r in (a, b))
+        ba = a["between"] if a else None
+        bb = b["between"] if b else None
+        if a and b and ba == bb:
+            continue
+        if not reads_c2 or not (ba or bb):
+            continue
+        def loc(ix, side):
+            return ("%x" % ix.addr) if side == "original" else where(ix)
+
+        def desc(r, side):
+            if not r:
+                return "%s: no matching fnstsw" % side
+            at = loc(r["at"], side)
+            return "%s %s %s: %s, then fnstsw%s; %s" % (
+                side, loc(r["cmp"], side), r["cmp"].mn, ", ".join(r["between"]) or "no C2-setting op in between",
+                "" if at == loc(r["cmp"], side) else " (at %s)" % at,
+                "branch reads C2" if r["mask"] is None or r["mask"] & 4 else "branch does not read C2")
+        lines.append("STATUS WORD  fnstsw #%d: a C2-setting op sits between the compare and fnstsw on one side only" % (k + 1))
+        lines.append("  " + desc(a, "ours"))
+        lines.append("  " + desc(b, "original"))
+        lines.append("  -> differs on out-of-range inputs (|x| >= 2^63 sets C2), not only in rounding: move the "
+                     "sin/cos/tan/fmod so it is evaluated where the original's is (e.g. inside each arm of the compare)")
+    return lines
+
+
 def footer(sa, sb, srcinfo, kills, cl):
     """One-line flag hints under the report."""
     rows, _ = compare(sa, sb)
@@ -877,6 +947,10 @@ def main(argv):
     ils = il_by_offset(final) if a.show_il else None
     srcinfo = Source(a.source or a.src, a.func)
     report(sa, sb, srcinfo, ils, kills, a.all)
+    st = status_report(oi_ours, oi)
+    if st:
+        print()
+        print("\n".join(st))
     footer(sa, sb, srcinfo, kills, cl)
     return 0
 

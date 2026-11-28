@@ -2,6 +2,7 @@
 """What c2's list scheduler (sched.obj, Schedule@8) did to one function.  Doc: docs/c2/sched.md
 
 usage: uv run tools/c2sched.py <src> --func SUBSTR [--keep DIR] [--all] [--verify [-v]] [-- <cl args>]
+       uv run tools/c2sched.py --log LOG --func SUBSTR [--all] [--verify [-v]]      (a kept c2trace.log: no compile)
 
 For every scheduling region (a run of at most 81 tuples ending at a branch/label/switch; regions with fewer than 2
 instructions are skipped) it prints the instructions in their pre-schedule order, each with its DAG data, then the
@@ -471,6 +472,50 @@ def report(funcs, show_all=False):
                 print("   cyc %2d %s lex %2d  %s" % (c, "*" if t != u else " ", n["lex"], short(txt.get(t, "?%x" % t))))
 
 
+# ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope sched log`)
+# parse, verify and report run in Rust when tools/c2rs/target/release/c2scope is built: the same output
+# (tests/sched_rs_diff.py diffs the two on every kept trace). C2SCOPE_PY=1 keeps the Python code. The build's
+# parameters go in a file (the OpSchedInfo rows are read from the c2 image here). A change to parse, verify,
+# simulate_p5 / p6 or report must be made in tools/c2rs/crates/sched/src/c2sched.rs too.
+RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
+
+
+def run_rust(a, log=None):
+    """c2sched on `log` (text; None: the file a.log) in `c2scope sched log`. -> exit code"""
+    import json, subprocess, tempfile
+    tmp = []
+    try:
+        path = a.log
+        if path is None:
+            fd, path = tempfile.mkstemp(suffix=".log", prefix="c2sched_")
+            with os.fdopen(fd, "w") as fp:
+                fp.write(log)
+            tmp.append(path)
+        if a.verify:
+            op_cost(0)
+        fd, pp = tempfile.mkstemp(suffix=".json", prefix="c2sched_params_")
+        with os.fdopen(fd, "w") as fp:
+            json.dump(dict(cost=[list(r) for r in (_COST or [])] if a.verify else [], hwt=list(HWT),
+                           delay_cmp=[int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])],
+                           model=c2trace.c2build.get("sched_model") or "", ready=READY, cyc_entry=CYC_ENTRY), fp)
+        tmp.append(pp)
+        argv = ["sched", "log", path, "--params", pp, "--func", a.func]
+        argv += ["--verify"] if a.verify else []
+        argv += ["-v"] if a.v else []
+        argv += ["--all"] if a.all else []
+        sys.stdout.flush()
+        return subprocess.call([RUST_BIN] + argv)
+    finally:
+        for p in tmp:
+            os.unlink(p)
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="c2sched.py", usage=__doc__)
     ap.add_argument("--func", required=True)
@@ -478,15 +523,26 @@ def main(argv):
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--verify", action="store_true", help="check the priority and selection rules; -v to list misses")
     ap.add_argument("-v", action="store_true")
-    ap.add_argument("src")
+    ap.add_argument("--log", help="no compile: read this c2trace.log of a run with these hooks (--keep DIR leaves one)")
+    ap.add_argument("src", nargs="?")
     cl = []
     if "--" in argv:
         k = argv.index("--")
         argv, cl = argv[:k], argv[k + 1:]
     a = ap.parse_args(argv)
-    img, hk, rc, out, log = c2trace.run_trace(a.src, HOOKS, cl, keep=a.keep)
-    if rc:
-        sys.stdout.write(out)
+    if a.log:
+        rc, log = 0, None
+    else:
+        if not a.src:
+            ap.error("need <src> (or --log LOG)")
+        img, hk, rc, out, log = c2trace.run_trace(a.src, HOOKS, cl, keep=a.keep)
+        if rc:
+            sys.stdout.write(out)
+    if rust_engine():
+        r = run_rust(a, log)
+        return r or rc
+    if log is None:
+        log = open(a.log, errors="replace").read()
     funcs = parse(log, a.func)
     if not funcs:
         sys.exit("function %r never reached Schedule (not optimised, SEH, or C++ EH without -EHs?)" % a.func)

@@ -1,0 +1,10 @@
+[package]
+name = "ncolsim"
+version.workspace = true
+edition.workspace = true
+description = "The NColor model of tools/ncolsim.py (cl 17.00 x64): prio, replay, sim, ilin over c2ncol exports"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+indexmap.workspace = true

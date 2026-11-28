@@ -119,3 +119,13 @@ the `frame_b.* * t` products at `[esp+0x2c]`, `[esp+0x1c]`, `[esp+0x1c]`, ours k
   differs between paths can produce `u` values.
 * Calls through `__fastcall`/register conventions that pop nothing are fine; a callee that pops more than was pushed after the
   prologue shifts the esp delta (frame keys after it can fail to match a store with its reload: such a point is missed, not invented).
+
+## Status-word reads: compare / C2-setter order (2026-11-28)
+
+Not a rounding point, but reported by x87round under the points (`STATUS WORD`): a C2-setting op (fsin, fcos, fsincos,
+fptan: C2 = 1 when |x| >= 2^63; fprem, fprem1: C2 = reduction incomplete) that runs between a compare and the
+`fnstsw` reading it on one side only, where the branch reads C2 (`test ah, K` with K & 4, or `sahf`: C2 is PF, the
+`jp`). The two builds then branch differently on out-of-range inputs. M&B 0x43d040 (Agent::update_anims): the original
+is `fcomp (pitch < 0); fcos; fnstsw; test ah, 5; jp`, ours ran the fcos before the fcomp; `cos()` inside each arm of
+the `if` gave the original's order (0 mismatches). Sites are paired by the order of the fnstsw instructions; the
+check reads both listings only (no compile). Probe: tests/probes/x87round.py `x87round_status_tests` (text only).

@@ -69,7 +69,7 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 | A model answer realize has no construct for (`drop:N`, `uses:X=N`, `conf-:A,B`, `pref:V:REG`, `before:A:B`, `sched:A>B`, a key count) | `effectmine.py mine SRC --func F --want EFFECT --asm-vs orig.s` (generic mutations of the function and its unit, each compiled traced, every model's effect recorded in a database) | `effectmine.py table`: per mutation class, how often it produced each effect elsewhere; docs/c2/effectmine.md |
 
 `SNAP` comes from `c2trace.py regs SRC --func F --export snap.json -- FLAGS`; `SSNAP` from `c2trace.py scratch ...
---export s.json`. `rasim` is `tools/rasim/target/release/rasim`.
+--export s.json`. `rasim` is `tools/c2rs/target/release/rasim`.
 
 ## Workflow for one function
 

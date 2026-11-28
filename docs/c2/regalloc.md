@@ -387,7 +387,7 @@ Consequences, each tested with the tracer and the listing **[C]**:
 
 ### 3.6 Spill, defer or split: the decision rules **[C code; traces where stated]**
 
-This section is the rule set behind `rasim check --predict` (tools/rasim/src/predict.rs, tracer.md). 3.5 is the
+This section is the rule set behind `rasim check --predict` (tools/c2rs/crates/rasim/src/predict.rs, tracer.md). 3.5 is the
 overview; here every test is the code's, with its address. "Web" means one GLOBREG record.
 
 #### 3.6.1 One pop (`Color` 10b0d33b..10b0d48b) **[C]**
@@ -862,7 +862,7 @@ SpillObvious and CmdSubstDef outcome of each of VAR's webs.
 
 A split round turns each web of the split set into pieces. Everything below is mechanical once three inputs are
 known: the IL (with the operand flags c2 keeps on each REG leaf), the split points, and the split set. `rasim pieces`
-(tools/rasim/src/pieces.rs, tracer.md) runs it on the IL c2 had at the round (the `--pieces` export) and compares
+(tools/c2rs/crates/rasim/src/pieces.rs, tracer.md) runs it on the IL c2 had at the round (the `--pieces` export) and compares
 every piece with c2's. Addresses are 14.00 / 15.00 / 13.10.3077 / 13.10.3052; 3052's code is 3077's instruction for
 instruction (same offsets, constants and callees; the 3052 addresses were found from 3077's by context).
 

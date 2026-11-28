@@ -218,11 +218,22 @@ def listing(code, base, reloc_names=None):
     return out
 
 
+def cl_argv(cmd):
+    """C2_CL64 as an argument list. A path to an existing file is the compiler itself, spaces and backslashes
+    included (`C:\\Program Files (x86)\\...\\cl.exe`); otherwise a command line (`wine /path/cl.exe`), split as a
+    shell would, and on Windows without treating backslashes as escapes (quote a path with spaces)."""
+    if os.path.isfile(cmd.strip().strip('"')):
+        return [cmd.strip().strip('"')]
+    if os.name == "nt":
+        return [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t for t in shlex.split(cmd, posix=False)]
+    return shlex.split(cmd)
+
+
 def run_cl(args, cwd):
     cmd = os.environ.get("C2_CL64")
     if not cmd:
         raise SystemExit("x64check: set C2_CL64 to the x64 compiler command (see x64check.py's usage)")
-    p = subprocess.run(shlex.split(cmd) + args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    p = subprocess.run(cl_argv(cmd) + args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT)
     return p.returncode, p.stdout.decode("utf-8", "replace")
 

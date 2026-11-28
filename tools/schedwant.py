@@ -506,7 +506,85 @@ MEANING = {
 }
 
 
+# ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope sched want`)
+# analyse()'s perturbation loop (every replay) runs in Rust when tools/c2rs/target/release/c2scope is built: the same
+# output (tests/sched_rs_diff.py diffs the two). C2SCOPE_PY=1 keeps the Python code. Python still finds the regions,
+# the wanted order and, on x64, the statement moves (each a DAG predicted from moved IL). A change to analyse,
+# Region.replay (and its simulations), replay17 or c2sched17.simulate must be made in tools/c2rs/crates/sched too.
+RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+
+
+RUST_MIN_NODES = 8      # smaller regions: a few hundred replays, less than starting the process (measured)
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
+
+
+def rust_request(reg, want, a):
+    """The region as `c2scope sched want` reads it (crates/sched/src/want.rs)."""
+    istore = lambda t: bool(reg.N[t]["fl"] >> 3 & 1) and "[" in reg.txt.get(t, "").partition("<-")[0]
+    req = dict(order=list(reg.order), want=list(want), edges=[list(e) for e in reg.edges], depth=a.depth, top=a.top,
+               show_edges=bool(getattr(a, "edges", False)), cycles=bool(reg.cycles),
+               meaning=getattr(reg, "meaning", MEANING))
+    nodes = []
+    for t, n in reg.N.items():
+        d = dict(t=t, lex=n["lex"], name=reg.name(t), istore=istore(t))
+        if not isinstance(reg, Region17):
+            d.update(ht=n["ht"], ns=n["ns"], prio=n["prio"], fl=n["fl"], est=n.get("est", 0), unit=n.get("unit", 0),
+                     op=n.get("op", 0))
+            if n.get("x") is not None:
+                d["x"] = list(n["x"])
+        nodes.append(d)
+    req["nodes"] = nodes
+    if isinstance(reg, Region17):
+        S = reg.S
+        sel = []
+        for x in reg.sel.values():
+            y = {k: x[k] for k in ("lex", "node", "static", "dyn", "succ", "op", "u", "lat", "opc", "flags") if k in x}
+            y["succ"] = [list(e) for e in x["succ"]]
+            if reg.model == "atom":
+                y["port"] = x["port"] if "port" in x else S.atom_port(S.sel_tuple(x))
+                y["thr"] = x["thr"] if "thr" in x else S.atom_throughput(S.sel_tuple(x))
+            else:
+                y["dec"] = x["dec"] if "dec" in x else S.k8_decoder(x["opc"], x["srck"], x["dstk"])
+            sel.append(y)
+        req.update(arch="x64", sel=sel, nn=reg.nn, model=reg.model)
+    else:
+        ops = sorted({n.get("op", 0) for n in reg.N.values()}) if reg.cycles else []
+        req.update(arch="x86", brk=[list(e) for e in reg.brk], ekind=[[x, y, k] for (x, y), k in reg.ekind.items()],
+                   p5=bool(reg.p5), cost=[[op] + list(c2sched.op_cost(op)) for op in ops], hwt=list(c2sched.HWT),
+                   delay_cmp=list(DELAY_CMP))
+    return req
+
+
+def analyse_rust(reg, want, a):
+    """analyse() in `c2scope sched want`; False when the engine is not there or failed before printing."""
+    import json, subprocess
+    moves = []
+    if hasattr(reg, "moves"):                 # x64: the statement moves (Python: a DAG predicted from moved IL each)
+        base, _ = reg.replay(reg.edges)
+        if base != want and prefix(base, want) < len(base):
+            moves = reg.moves()
+    req = rust_request(reg, want, a)
+    req["moves"] = [[label, list(o)] for label, o in moves]
+    sys.stdout.flush()
+    r = subprocess.run([RUST_BIN, "sched", "want", "-"], input=json.dumps(req), capture_output=True, text=True)
+    if r.returncode and not r.stdout:          # an error before any output: the Python code runs (and raises it)
+        return False
+    sys.stdout.write(r.stdout)
+    sys.stdout.flush()
+    if r.returncode:
+        sys.stderr.write(r.stderr)
+        sys.exit(r.returncode)
+    return True
+
+
 def analyse(reg, want, a):
+    if rust_engine() and len(reg.N) >= RUST_MIN_NODES and analyse_rust(reg, want, a):
+        return
     L = lambda t: reg.N[t]["lex"]
     base, prio = reg.replay(reg.edges)
     print("   traced order : %s" % " ".join(str(L(t)) for t in reg.order))

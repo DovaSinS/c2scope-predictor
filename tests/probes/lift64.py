@@ -87,7 +87,7 @@ check("lift64: tidy64 callloads=0 keeps the argument loads out of the call (the 
       ("*" in _cl_f, "*" in _cl_k), (True, False))
 
 if os.environ.get("C2_CL64"):
-    import shlex as _sh, tempfile as _tf2
+    import tempfile as _tf2, x64check as _x64c
     _d = _tf2.mkdtemp(prefix="lift64eh")
     open(os.path.join(_d, "t.cpp"), "w").write(
         "struct A { int x; __declspec(noinline) A(int v); __declspec(noinline) ~A(); };\n"
@@ -96,7 +96,7 @@ if os.environ.get("C2_CL64"):
         "__declspec(noinline) int f(int v) { A a(v), b(v + 1); pu(a); pu(b); return a.x + b.x; }\n"
         "int main() { return f(3); }\n")
     open(os.path.join(_d, "stub.c"), "w").write("int __CxxFrameHandler3(void) { return 0; }\n")
-    _p = subprocess.run(_sh.split(os.environ["C2_CL64"]) + ["/nologo", "/EHsc", "/O2", "/GS-", "t.cpp", "stub.c",
+    _p = subprocess.run(_x64c.cl_argv(os.environ["C2_CL64"]) + ["/nologo", "/EHsc", "/O2", "/GS-", "t.cpp", "stub.c",
                         "/link", "/nodefaultlib", "/entry:main", "/subsystem:console", "/map", "/out:t.exe"],
                         cwd=_d, capture_output=True, text=True)
     if not os.path.exists(os.path.join(_d, "t.exe")):

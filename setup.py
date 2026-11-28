@@ -18,7 +18,7 @@ Windows runs the compilers directly; macOS and Linux run them under wine.
   7. builds the traced toolchain work/toolchain/vs2005-trace: a copy of VC/Bin whose c2.dll gets a small entry-point
      patch that loads c2trace.dll (built here with the toolchain's own cl); everything else is linked (a symlink;
      on Windows without the symlink right, a directory junction)
-  8. builds rasim (cargo build --release)
+  8. builds rasim and c2scope (cargo build --release in tools/c2rs)
   9. runs the regression tests (tests/run_tests.py)
 """
 import argparse, hashlib, os, shutil, subprocess, sys, urllib.request
@@ -29,7 +29,7 @@ C2_SHA256 = "497d1ffe57f75db8b458167bdea475f3962829e139b355a2672a4ef51c716413"  
 WORK = os.path.join(HERE, "work")
 TC = os.path.join(WORK, "toolchain")
 WINDOWS = os.name == "nt"
-RASIM = os.path.join(HERE, "tools", "rasim", "target", "release", "rasim" + (".exe" if WINDOWS else ""))
+RASIM = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim" + (".exe" if WINDOWS else ""))
 
 
 def is_link(p):
@@ -204,11 +204,14 @@ def build_rasim():
     if not shutil.which("cargo"):
         ok("no cargo; keeping " + os.path.relpath(RASIM, HERE))
         return
-    r = subprocess.run(["cargo", "build", "--release", "--quiet", "--manifest-path",
-                        os.path.join(HERE, "tools", "rasim", "Cargo.toml")], capture_output=True, text=True)
-    if r.returncode:
-        fail("cargo build failed:\n" + r.stderr[-1500:])
-    ok(os.path.relpath(RASIM, HERE))
+    cmd = ["cargo", "build", "--release", "--quiet", "--manifest-path", os.path.join(HERE, "tools", "c2rs", "Cargo.toml")]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:     # the Python extension (crate c2scope-py, pyo3) is optional: x64metrics falls back to Python
+        r = subprocess.run(cmd + ["--workspace", "--exclude", "c2scope-py"], capture_output=True, text=True)
+        if r.returncode:
+            fail("cargo build failed:\n" + r.stderr[-1500:])
+        ok("built without the Python extension (x64metrics uses its Python code)")
+    ok(os.path.relpath(RASIM, HERE) + " and c2scope (symkeys.py uses it for keys / whatif / levers / compare)")
 
 
 def tests():

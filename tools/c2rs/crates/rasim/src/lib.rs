@@ -1306,11 +1306,11 @@ fn default_sigpipe() {
     }));
 }
 
-fn main() {
+/// `rasim ARGS..` (the binaries `rasim` and `c2scope rasim` call this with the arguments after the command name).
+pub fn run(args: Vec<String>) {
     default_sigpipe();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
-        eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
+        eprintln!("{}", include_str!("lib.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         exit(2);
     }
     if args[0] == "scratch" {

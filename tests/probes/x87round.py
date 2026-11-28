@@ -73,3 +73,25 @@ def x87round_tests():
 
 
 x87round_tests()
+
+
+def x87round_status_tests():
+    """A C2-setting op (fcos) between a compare and its fnstsw on one side only: a behaviour difference on out-of-range
+    inputs, not rounding (M&B 0x43d040 Agent::update_anims: fcomp; fcos; fnstsw; test ah, 5; jp). Text only."""
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import x87round as XR
+    I = XR.Ins
+    orig = [I(0, 0x10, "fld", "dword ptr [esp+4]"), I(1, 0x14, "fcomp", "dword ptr [0x500]"), I(2, 0x1a, "fld", "st(0)"),
+            I(3, 0x1c, "fcos", ""), I(4, 0x1e, "fnstsw", "ax"), I(5, 0x20, "test", "ah, 5"), I(6, 0x23, "jp", "0x40")]
+    ours = [I(0, 0x10, "fld", "dword ptr [esp+4]"), I(1, 0x12, "fcos", ""), I(2, 0x14, "fcomp", "dword ptr [0x500]"),
+            I(3, 0x1e, "fnstsw", "ax"), I(4, 0x20, "test", "ah, 5"), I(5, 0x23, "jp", "0x40")]
+    st = XR.status_report(ours, orig)
+    check("x87round status word: fcos before the fcomp (ours) vs between fcomp and fnstsw (original) is flagged",
+          (len(st) > 0 and st[0].startswith("STATUS WORD"), "fcos" in st[2] if len(st) > 2 else None), (True, True))
+    check("x87round status word: the same order on both sides is not flagged", XR.status_report(orig, orig), [])
+    nc2 = [I(x.i, x.addr, x.mn, "ah, 0x41" if x.mn == "test" else x.ops) for x in orig]
+    check("x87round status word: no side reads C2 (test ah, 0x41): not flagged",
+          XR.status_report([I(x.i, x.addr, x.mn, "ah, 0x41" if x.mn == "test" else x.ops) for x in ours], nc2), [])
+
+
+x87round_status_tests()

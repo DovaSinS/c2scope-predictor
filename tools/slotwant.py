@@ -429,7 +429,24 @@ def run_model(s, edits):
         return None
 
 
+def search_rust(s, wants, cands, frame0, ofr, depth, pool, top):
+    """search()'s replay / score loop in `c2scope slots wantsearch` (tools/c2rs/crates/slots/src/want.rs): the same
+    rows (the model result of a row is not returned: None). None when the engine fails."""
+    req = dict(snap=dict({k: v for k, v in s.items() if k != "_bad"}, _order=list(s["elems"])), cands=cands, frame0=frame0, ofr=ofr, depth=depth,
+               pool=pool, top=top, orig_part=[[i, o] for i, o in ORIG_PART.items()],
+               wants=[dict(kind=w.kind, a=w.a, b=w.b, val=w.val, w=w.w) for w in wants])
+    rc, out = CS.run_rust(["wantsearch", "-"], stdin=json.dumps(req), capture=True)
+    if rc:
+        return None
+    r = json.loads(out)
+    return tuple(r["base"]), [(tuple(x["sc"]), x["ed"], None, x["fr"]) for x in r["rows"]]
+
+
 def search(s, res, wants, frame0, ofr, focus, depth=2, pool=40, top=12):
+    if CS.rust_engine():
+        got = search_rust(s, wants, model_edits(s, res, wants, focus), frame0, ofr, depth, pool, top)
+        if got is not None:
+            return got
     sz0 = {i: x["size"] for i, x in s["elems"].items()}
     base_s = score(wants, res["offs"], frame0, res["offs"], ofr, sz0)
     rows = []

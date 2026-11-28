@@ -73,7 +73,7 @@ original).
 `lift2il64.py bench`, `lbench64.py run` and `regfix64.py` take `--laptop`: the lifting stays local, the compiles and
 compares go to a Windows machine through `tools/laptop64.py` (one upload per chunk of 120 functions, its own worker
 pool there; lint off and /W0 as the local bench). The client reads its connection settings from
-`~/.config/mb-worker`; nothing about the machine is in the tools. laptop64.py is optional: without it, `--laptop`
+`a local config file`; nothing about the machine is in the tools. laptop64.py is optional: without it, `--laptop`
 stops with a message and every tool runs on the local x64check. Rows carry the same metrics as the local path
 (edits, shape, mapcost; regfix64 also needs `regpairs`, which laptop64 computes the same way as x64metrics).
 
@@ -141,11 +141,11 @@ constructor, so it comes back through the hidden pointer) and its reads as `x.v`
 a retail x64 game that pass a return slot: no match either way, shape better 2 / worse 28 / same 113, 7 compile
 errors (a later use outside the declaring block; `FUN_X_rv` clashing with the function itself). It is therefore
 opt-in, not a default variant. The frame packer visits the object by its uses exactly like the plain local, so a
-home-slot order like 0x1406e7170's (the local the original places after a callee-saved save) is not explained by the
+home-slot order like Ff55807's (the local the original places after a callee-saved save) is not explained by the
 return slot alone. It is two other things (slots.md 6.3): the lift copies a parameter into a variable at entry
 (`v1009 = a0`) and passes the copy, which leaves the parameter's home free for a local where the original's
 parameter (passed to the calls itself) refuses every local; and a local the original has smaller (4 bytes) is visited
-before an 8-byte one. 0x1406e7170 reproduces the original's whole frame with `a0` in place of `v1009` and `int` for
+before an 8-byte one. Ff55807 reproduces the original's whole frame with `a0` in place of `v1009` and `int` for
 the two out-parameter locals.
 
 ## Parameter copies, out-parameter sizes, `or r, -1`
@@ -157,7 +157,7 @@ the two out-parameter locals.
   are call arguments (slots.md 6.3); the copy frees the home for a local. 300 functions: shape better 14 / worse 16.
 - opts `outsize`: a local whose address is only passed to calls is typed by the callee's first store through that
   pointer (1 / 2 / 4 bytes; following register copies of it). The packer visits frame locals by size first.
-0x1406e7170 with pcopy and its two out locals declared int: frame 4 of 4 at the original's offsets, 4 edits left (a
+Ff55807 with pcopy and its two out locals declared int: frame 4 of 4 at the original's offsets, 4 edits left (a
 callee-saved register for the second `lock xadd`'s -1: ebp in the original, eax here, also 1 byte of `test`).
 
 ## Interlocked decrement / increment
@@ -165,19 +165,72 @@ callee-saved register for the second `lock xadd`'s -1: ebp in the original, eax 
 `mov|or r, -1; lock xadd [m], r; dec r` (or `add r, -1`; r may be a copy of a hoisted -1) lifts as
 `r = _InterlockedDecrement(&m)`, and the `1 / xadd / inc` form as `_InterlockedIncrement` (opts `noxaddfuse` turns it
 off). That's cl's own expansion of the intrinsic. With the xadd's result as a variable of its own, the chain splits
-from the hoisted -1 and takes another register (port-1700.md 13). 0x1406e7170 matched with it, plus the pcopy and
+from the hoisted -1 and takes another register (port-1700.md 13). Ff55807 matched with it, plus the pcopy and
 `ret void` variants and its two out locals as int.
 
 ## Zero pairs, byte webs, submit-clean output
 
 - opts `zeropair` (a variant when the lift has a literal 8-byte zero store): `*(__int64*)(p+N) = 0` as two int zero
   stores. While a register holds a known 0, cl stores 0 through it (`mov [m], rbp`); `mov qword ptr [m], 0` is two
-  adjacent int zero stores combined late (immcand.md 7). 0x140cc1870 matched with it.
+  adjacent int zero stores combined late (immcand.md 7). Ff0ab54 matched with it.
 - opts `bytewebs` (a variant when a web qualifies; Lifter.byte_webs): a web whose every def writes a byte (8-bit
   destination, movzx from a byte) and whose every read is an 8-bit register read is declared unsigned char. Wider,
-  its zero def becomes `mov ecx, edi` instead of `xor cl, cl`. 0x141c40fd0 matched with it.
+  its zero def becomes `mov ecx, edi` instead of `xor cl, cl`. F884e1f matched with it.
 - Intrinsic casts are `(long*)`, not `(long volatile*)` (same code; volatile in a function body is refused at
   submit), and locals that are declared but never referenced are dropped (C4101 at /W3 is refused as Q11).
+
+## Intrinsics, packed doubles, big frames (the x64 game unsupported sweep)
+
+Of 95 functions in a 1,800-function the x64 game bench that did not lift, 71 lift now:
+- frames over a page: `mov eax, N; call __chkstk; sub rsp, rax` is the prologue's `sub rsp, N` (a big local)
+- `[rsp + frame]` read: `_ReturnAddress()`; lea of it: `_AddressOfReturnAddress()`
+- `rep stos{b,w,d,q}` / `rep movs*` (rdi / rcx / rsi dead after): `__stosd((unsigned long*)p, v, n)` and kin
+- one-operand `mul` / `imul`: 64-bit `__umulh` / `__mulh`, or `_umul128(a, b, &hi)` when both halves are read;
+  32-bit: a 64-bit product. (`mul` + `cmovo` + `cmovb` is cl's `new T[n]` size: not lifted.)
+- `/fp:precise` equality: `jp T; jne T` is `a != b`, `jp past; je Y` is `a == b`
+- scalar idioms: `movd x, r32` feeding only `cvtdq2pd` is `(double)int`; `cvtps2pd` / `cvtpd2ps` on scalars;
+  `pxor x, x` (the break before cvtsi2sd); `andps/andpd x, mask-in-a-register` is fabsf / fabs (xconst);
+  `sqrtsd` is sqrt; `movss/movsd x, y` into a scalar web is a copy
+- packed doubles: a third vector kind d = `__m128d` (`_mm_*_pd`, `_mm_shuffle_pd`, `_mm_cmp*_pd`, `_mm_move_sd`,
+  `_mm_*_sd` on a vector, `_mm_movemask_pd`, `_mm_loadu_pd`); also `pshufb` (`_mm_shuffle_epi8`), `popcnt`
+  (`__popcnt`), `stmxcsr` (`_mm_getcsr`)
+- an incoming xmm value (an entry register, a call's xmm0) ties a web to a scalar only when a non-call
+  instruction reads it (a call's argument registers are maybe-reads); a vector whose result is read only as its
+  low lane is written through `_mm_cvtss_f32` / `_mm_cvtsd_f64`; a stack slot used as two vector kinds is two
+  variables
+Bench (all 1,800 rerun): no match lost, shape better in 134 and worse in 60; none of the 71 match yet (nearest 5).
+Left: `new T[n]` (4), unaligned argument slots (4), computed TLS offsets (3), cpuid / bsf / ldmxcsr, one
+variable typed vector and float (F7920fc).
+
+## Local widths, float mode (shape-gap survey)
+
+A survey of 399 the x64 game near-misses (shape > 6; norm rows aligned register-blind) found, besides allocation knock-on
+(register copies, spills, frame size), two lifter causes:
+- an address-taken local was declared by its widest token, and `&local` (the `s0=&` lea) is a 1008 token: a slot
+  only ever stored as int became `__int64`, and cl sign-extends into it (`movsxd` / `cdqe` where the original has
+  `mov r32`). The address-of token no longer counts toward a local's width. Bench: shape better 230 / worse 19,
+  F5cb2a9 matches.
+- float compares with no equality branch say nothing about /fp: fp_mode now returns "compare" and flag_sets tries
+  /fp:fast as well (`comiss a, b; jb` is a < b under /fp:fast, but !(a >= b) under /fp:precise, so it is not
+  evidence). Bench: shape better 147 / worse 0.
+Also seen: 0x1429... lazy resolvers (`if (!g_fn && g_get) g_fn = g_get(hash)`) reload globals and locals right
+after storing them: volatile in the source, refused at submit.
+
+## new T[n]
+
+cl computes `new T[n]`'s size as `mov eax, sizeof(T); mul n; mov d, rax; cmovo d, -1` (count * size, -1 on
+overflow), and adds `add d, 8; cmovb d, -1` when T has a destructor (the array cookie). Lifter.new_size lifts the
+first as `d = newsizeS(n)`: a new-expression of an S-byte class whose operator new[] returns its argument, so cl
+emits the same sequence and the allocation after it (the x64 game's inlined MemoryManager: `if (g_state != 2) init(&mm,
+&g_state); Allocate(&mm, size, 0, 0)`) lifts as itself. Fd60db7 is then 2 edits off (a load scheduled above a
+store). The matcher takes the forms seen in the x64 game: the cmovo on rax itself or on a copy, the -1 loaded in between
+(`mov rax, -1` after the copy), unrelated instructions interleaved. Of the x64 game's 19,855 open functions 40 have the plain
+form (34 lift now; the rest fail elsewhere) and 17 the cookie form. Where T has an inline constructor cl inlines
+its element loop with a biased pointer (`lea rcx, [rax + 2]` for F6266ce), which a lifted loop does not
+reproduce: both that and the cookie form need T rebuilt (ctor from the loop body). The cookie form is not lifted: a probe (T with a ctor, a dtor and that operator new[], /O2 without /EH)
+gives the original's code exactly: size, inlined allocator, `test rax, rax` null check, the count stored as a
+dword at the block, the ctor loop inlined. Lifting it means rebuilding T (ctor from the loop body) and the class
+operator new[] from the allocation.
 
 ## Not yet handled
 - Re-rolling loops. cl rotated and duplicated the loop tests, so the goto-shaped lift gets re-optimised

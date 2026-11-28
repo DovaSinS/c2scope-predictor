@@ -459,6 +459,15 @@ on all four builds.
    to 0: only facts against constants are used. **[C]** (k1 `k15`, `k16`, `k17`, `k23`. Code:
    `GdfInsertAssertions` 10b35240 inserts the facts, `GoptCopyPropagation`/`GoptConstantFold` 10b53290 use them. (re-verified, C++ game flags:
    `kf4`, `ke5`, `keb`.)
+   **The fact also works backwards for a zero: the arm reuses the variable's register for the literal.** On
+   the true arm of `x == 0`, a `0` the arm produces is taken from `x`'s register (no `xor r, r`): `if (n == 0)
+   return 0;` with n in eax is `test eax, eax; jne ..; ret` (the 0 is n), and `p = (obj == 0) ? 0 : obj + K` keeps
+   obj's register as p on the zero arm. Written so that the zero arm is *not* the true arm of an equality, the
+   literal stays: `if (n <= 0) return 0;` (unsigned, same meaning) gives `test eax, eax; ja ..; xor eax, eax; ret`,
+   and `(obj != 0) ? obj + K : 0` gives `je ..; add esi, K; jmp ..; xor esi, esi`. **[M]** (cl 15.00, Spore:
+   0x00e4cfc0 `CellFactory_GetSupportedTypes` and 0x00ec08d0 matched only in the second spelling; which pass makes
+   the substitution, GdfInsertAssertions' fact through copy propagation or LateGlobalOptimize's known-zero
+   register (isel.md 11.2), is not traced.)
 2. **No value-range reasoning in these probes**: `if (a > 10) { if (a > 5) ...` keeps the inner compare.
    **[C]** (k1 `k18`; (re-verified, C++ game flags: `krg`.) **[M]** on all four builds, identical listings
    (tests/data/rules/RO_range.cpp: `if (a > 10) { if (a > 5) ..` and `if (a > 10) return a > 5;` keep both compares;

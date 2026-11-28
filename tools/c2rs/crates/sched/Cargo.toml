@@ -1,0 +1,10 @@
+[package]
+name = "sched"
+version.workspace = true
+edition.workspace = true
+description = "The list-scheduler replays of tools/c2sched17.py (simulate, check) and tools/schedwant.py (Region replay, analyse)"
+
+[dependencies]
+c2core.workspace = true
+serde_json.workspace = true
+rayon.workspace = true

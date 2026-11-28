@@ -30,7 +30,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import c2trace, helpersweep, rwsweep, realize, tsweep  # noqa: E402
 
-RASIM = os.path.join(ROOT, "tools", "rasim", "target", "release", "rasim")
+RASIM = os.path.join(ROOT, "tools", "c2rs", "target", "release", "rasim")
 ROW = re.compile(r"^(\S+)\s+(\S+)\s+(\w+):\d+[^\n]*?\s{2,}((?:\w+:\d+\s*)+)\s{2,}(ok|WANTS \w+|mixed)")
 
 

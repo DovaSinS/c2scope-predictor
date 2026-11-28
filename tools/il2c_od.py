@@ -1041,13 +1041,20 @@ def selfcheck(src, flags="/Od /Ob1 /MD /Gy /TP /EHsc", only=()):
             out[nm] = "LIFT-ERR %s %s" % (type(ex).__name__, ex)
             continue
         p = os.path.join(scratch, "gen_%s.cpp" % hashlib.md5(nm.encode()).hexdigest()[:8])
-        open(p, "w").write(text)
-        o2, log2 = w8_score.compile_one((p, flags, "odg_" + hashlib.md5(text.encode()).hexdigest()[:10]))
-        if not o2:
-            out[nm] = "CL-ERR " + (log2 or "")[-120:]
-            continue
-        mine = bytes(w8_diff.ours_bytes(o2, 0x401000)[0]).rstrip(b"\xcc")
-        out[nm] = "MATCH" if mine == d else "DIFF %d/%d" % (len(mine), len(d))
+        # a lift that had a goto: its structured rewrites in order until one matches (lift2il.md "No goto")
+        cands = [t_ for _n, t_ in getattr(_lf, "goto_variants", [])] or [text]
+        for text in cands:
+            open(p, "w").write(text)
+            o2, log2 = w8_score.compile_one((p, flags, "odg_" + hashlib.md5(text.encode()).hexdigest()[:10]))
+            if not o2:
+                out[nm] = "CL-ERR " + (log2 or "")[-120:]
+                continue
+            mine = bytes(w8_diff.ours_bytes(o2, 0x401000)[0]).rstrip(b"\xcc")
+            out[nm] = "MATCH" if mine == d else "DIFF %d/%d" % (len(mine), len(d))
+            if out[nm] == "MATCH":
+                break
+        if getattr(_lf, "goto_shapes", None):           # the lift's goto shapes, and the rewrite compiled last
+            out["#goto:" + nm] = ",".join(sorted(set(_lf.goto_shapes))) + " " + _lf.goto_variants[cands.index(text)][0]
     return out
 
 

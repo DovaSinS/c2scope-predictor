@@ -139,6 +139,11 @@ has two uses). Color's FoldTooCheapDefs (regalloc.md) folds it back into the ope
 at /O1 only when IsFoldWorthIt (test at 10b0ddf6), else `lea eax, [ecx+eax*4]; add [eax], ecx` (ad_1.c e14).
 AdrFoldLea 10c0b640 does the same for a base defined by an add or lea during Lower **[R]**.
 
+**A9. A member's address kept in a named local is not folded back.** `T** slot = &f()->m164; T* c = *slot;` (one
+use of `slot`) gives `add eax, 0x164; mov eax, [eax]` after the call, where `T* c = f()->m164;` gives
+`mov eax, [eax+0x164]`. **[M]** (cl 15.00, Spore 0x00d705b0 matched only with the pointer local; which pass keeps
+the add, and whether a second use changes it, is not traced.)
+
 ## 3. Multiply, divide and shift by constants
 
 Probes: `mul.c`, `div.c`, and `ms_tab.c` (340 constants), `ms_mul.c`, `ms_div.c`, `ms_sh.c`, `ms_cache.c`;

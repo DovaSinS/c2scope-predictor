@@ -98,7 +98,7 @@ check("scratch: eB picks (the binding is pick-neutral)", seq, "ecx edx ecx edx e
 
 snap = os.path.join(tempfile.mkdtemp(), "eA.json")
 tool("regs", DATA, "--func", "?eA@@", "--export", snap, *FLAGS)
-rasim = os.path.join(HERE, "tools", "rasim", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
+rasim = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
 r = subprocess.run([rasim, "check", snap], capture_output=True, text=True).stdout
 m = re.search(r"(\d+) mismatches; colouring order: (\d+) of (\d+)", r)
 check("rasim check: 0 mismatches", int(m.group(1)) if m else None, 0)
@@ -2341,7 +2341,7 @@ relocmask_tests()
 def fold_tests():
     """A reload folds into the named variable only when its stretch holds one reference (regalloc.md 3.6.10)."""
     src = os.path.join(HERE, "tests", "data", "fold.cpp")
-    rasim_ = os.path.join(HERE, "tools", "rasim", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
+    rasim_ = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
     d = tempfile.mkdtemp()
     got = {}
     for fn_ in ("fa", "fb"):
@@ -3832,6 +3832,131 @@ def symkeys17_levers_tests():
 symkeys17_levers_tests()
 
 
+def symkeys17_intrin_tests():
+    """Commutative SSE intrinsics on cl 17.00 x64 (docs/c2/symkeys.md 10.1, c2scope issue #2): their operands are
+    OPARG temporaries; `sites` names the symbol behind each (the def tree the sort hook logs), op_weight hashes the
+    tree (OPARG h(x) + 0x17, an intrinsic Σ h(arg_i) << i + 0x5d, a sorted inner intrinsic in its sorted order).
+    Exports of tests/data/symkeys17_intrin/*.cpp (base / FLIP_KEYS, order / M_FIRST), no compile."""
+    env = dict(os.environ, C2_BUILD="17.00")
+    I = os.path.join(HERE, "tests", "data", "symkeys17_intrin")
+
+    def sk(*args):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py")] + list(args), capture_output=True,
+                           text=True, cwd=HERE, env=env)
+        return r.stdout + r.stderr
+    out = sk("sites", "--from", os.path.join(I, "base.json"), "--func", "sse_sort_probe", "--pass", "2")
+    rows = re.findall(r"^pass 2 line +(\d+) OPINTRINSIC 1st (.*?) {t\d+} +SU.*\n +2nd (.*?) {t\d+} ", out, re.M)
+    check("symkeys17 intrin: sites names the leaf behind each OPARG temp (9 a/b, x/y sites, the nested select)",
+          [(int(l), a.strip(), b.strip()) for l, a, b in rows],
+          [(16, "b (key 6)", "a (key 5)"), (17, "b (key 6)", "a (key 5)"), (18, "b (key 6)", "a (key 5)"),
+           (19, "b (key 6)", "a (key 5)"), (22, "m (key 9)", "a (key 5)"), (22, "(m key 9, b key 6)", "(m key 9, a key 5)")]
+          + [(l, "y (key 8)", "x (key 7)") for l in range(25, 30)])
+    out = sk("whatif", "--from", os.path.join(I, "base.json"), "--func", "sse_sort_probe", "swap:b,a", "swap:y,x")
+    fl = re.findall(r"^    flip pass 2 line (\d+) OPINTRINSIC: was 1st (\S+)", out, re.M)
+    check("symkeys17 intrin: whatif swap:b,a swap:y,x flips the 9 sites and the outer select, not and(m, a)",
+          fl, [(str(l), "b") for l in range(16, 20)] + [("22", "(m")] + [(str(l), "y") for l in range(25, 30)])
+    for ex, ref, edits, want in (("base", "flip", ["swap:b,a", "swap:y,x"], (25, 25, 10, 10)),
+                                 ("order", "order_mfirst", ["swap:m,a"], (7, 7, 1, 1))):
+        out = sk("compare", "--from", os.path.join(I, ex + ".json"), "--func", "sse_", *edits, "--vs",
+                 os.path.join(I, ref + ".json"))
+        m = re.search(r"sorts .*?: (\d+); predicted order = traced for (\d+) .*?; (\d+) really changed order, (\d+) of them", out)
+        check("symkeys17 intrin: compare %s %s --vs %s.json: every pass-2 order and every real flip predicted" % (
+              ex, " ".join(edits), ref), tuple(int(x) for x in m.groups()) if m else None, want)
+    # the nested hash takes the inner intrinsic's sorted order: every OPINTRINSIC operand weight of both passes of the
+    # M_FIRST compile predicted from the base (pass 1 has the nested arms, pass 2 a value-numbered and(a, m))
+    code = ("import sys, json; sys.argv = ['x', '--c2', '17.00']; sys.path.insert(0, 'tools'); import symkeys as S\n"
+            "L = lambda n: S.from_json(json.load(open('tests/data/symkeys17_intrin/%s.json' % n)))[0]\n"
+            "fa, fb = L('order'), L('order_mfirst'); nk = S.keys_after(fa, S.apply_edits(fa, ['swap:m,a']))\n"
+            "A = [e for e in fa.events if e[0] == 'sort' and e[2] == 'OPINTRINSIC']\n"
+            "B = [e for e in fb.events if e[0] == 'sort' and e[2] == 'OPINTRINSIC']\n"
+            "ok = sum(sorted((S.op_weight(o, nk) for o in a[4]), reverse=True) == [o['w'] for o in b[4]] for a, b in zip(A, B))\n"
+            "print(ok, len(A), len(B))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE, env=dict(env, C2SCOPE_PY="1"))
+    check("symkeys17 intrin: swap:m,a predicts every intrinsic operand weight of the M_FIRST compile (nested sorted)",
+          r.stdout.split(), ["9", "9", "9"])
+
+
+symkeys17_intrin_tests()
+
+
+def symkeys17_rs_tests():
+    """The Rust engines (tools/c2rs, docs/c2/symkeys.md 12) against the Python code they replace, no compile:
+    tests/symkeys_rs_diff.py --quick (keys, whatif --batch, levers --var / --match / --site, compare on the symkeys17
+    fixtures: every output equal) and tests/x64metrics_rs_diff.py (lev, difflib opcodes, metrics())."""
+    rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
+    if not os.path.exists(rs):
+        skip("symkeys / x64metrics: Rust engine = Python (2 checks)", "tools/c2rs not built")
+        return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_rs_diff.py"), "--quick"], capture_output=True,
+                       text=True, cwd=HERE)
+    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
+    check("symkeys: c2scope symkeys prints what symkeys.py prints (fixture cases)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "x64metrics_rs_diff.py"), "--pairs", "20"],
+                       capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^(\d+) pairs .*: lev (\d+)/\d+, opcodes (\d+)/\d+, metrics\(\) (\d+)/\d+ equal", r.stdout, re.M)
+    check("x64metrics: the Rust lev / opcodes give the Python numbers", (len(set(m.groups())) == 1) if m else None, True)
+    r = subprocess.run([os.path.join(os.path.dirname(rs), "rasim" + (".exe" if os.name == "nt" else ""))],
+                       capture_output=True, text=True)
+    r2 = subprocess.run([rs, "rasim"], capture_output=True, text=True)
+    check("rasim: the alias and `c2scope rasim` are one program (same usage text)",
+          (r.stderr == r2.stderr and "rasim: what-if simulator" in r.stderr), True)
+
+
+symkeys17_rs_tests()
+
+
+def slots_sched_rs_tests():
+    """The slots and scheduler engines (tools/c2rs/crates/slots, crates/sched) against the Python code they replace,
+    no compile: tests/slots_rs_diff.py --smoke (c2slots what / search, slotwant.search on snapshots and kept slots
+    traces) and tests/sched_rs_diff.py --smoke (c2sched17.py EXPORT.json, c2sched.py --log, schedwant.analyse on an
+    x86 log and on x64 exports): every output equal."""
+    rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
+    if not os.path.exists(rs):
+        skip("slots / sched: Rust engine = Python (2 checks)", "tools/c2rs not built")
+        return
+    for t, what in (("slots_rs_diff.py", "slots: c2scope slots prints what c2slots.py / slotwant.py print"),
+                    ("sched_rs_diff.py", "sched: c2scope sched / sched17 print what c2sched*.py / schedwant.py print")):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tests", t), "--smoke"], capture_output=True, text=True,
+                           cwd=HERE)
+        m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
+        if VERBOSE or not m or m.group(1) != m.group(2):
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        check(what, (m.group(1) == m.group(2) and int(m.group(2)) > 20) if m else None, True)
+
+
+slots_sched_rs_tests()
+
+
+def trace_ncolsim_rs_tests():
+    """The Rust trace reader and NColor model (tools/c2rs crates trace / ncolsim; tracer.md "Rust: the trace reader",
+    ncolor.md 14) against the Python code, no compile: tests/trace_rs_diff.py --quick (c2trace._split and c2regs' values
+    on every event line, `c2trace.py regs --log --export` snapshots of tests/data/trace_rs, one log per build) and
+    tests/ncolsim_rs_diff.py --quick (prio / replay / sim / ilin on every ncol export: the same output)."""
+    rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
+    if not os.path.exists(rs):
+        skip("trace / ncolsim: Rust engine = Python (2 checks)", "tools/c2rs not built")
+        return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "trace_rs_diff.py"), "--quick"], capture_output=True,
+                       text=True, cwd=HERE)
+    m = re.search(r"^(\d+)/(\d+) logs agree", r.stdout, re.M)
+    sp = re.search(r"^split: (\d+)/(\d+) ", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("trace: the Rust tokenizer and `c2scope trace regs` give the Python values and snapshots (tests/data/trace_rs)",
+          (m.group(1) == m.group(2) and int(m.group(2)) >= 5 and sp.group(1) == sp.group(2)) if m and sp else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "ncolsim_rs_diff.py"), "--quick"], capture_output=True,
+                       text=True, cwd=HERE)
+    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("ncolsim: c2scope ncolsim prints what ncolsim.py prints (prio / replay / sim / ilin, every ncol export)",
+          (m.group(1) == m.group(2) and int(m.group(2)) >= 100) if m else None, True)
+
+
+trace_ncolsim_rs_tests()
+
+
 def x64_compile_tests():
     """cl 17.00 x64 tools that need a traced compile (local wine or the compile server): c2ltcg regs routed to
     c2ncol inside link.exe (docs/c2/ltcg.md), icount's pass attribution (docs/c2/icount.md 17.00)."""
@@ -3892,7 +4017,7 @@ def x360_tests():
     got = dict(re.findall(r"^\s+\d+\s+(\S+)\s+\S+\s+-?\d+\s+-?\d+\s+\d+\s+\d+\s+(r\d+)\s", out, re.M))
     check("x360 regs: o_loop's registers are the listing's (p r3, n r4, s r5, i r6, the pointer t213 r11)",
           {k: got.get(k) for k in ("p", "n", "s", "i", "t213")}, dict(p="r3", n="r4", s="r5", i="r6", t213="r11"))
-    rasim = os.path.join(HERE, "tools", "rasim", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
+    rasim = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
     r = subprocess.run([rasim, "check", snap], capture_output=True, text=True).stdout if os.path.exists(snap) else ""
     m = re.search(r"(\d+) pop totals checked; (\d+) mismatches; colouring order: (\d+) of (\d+)", r)
     check("x360 rasim check: x86's priority formula, 0 mismatches, every pop predicted",

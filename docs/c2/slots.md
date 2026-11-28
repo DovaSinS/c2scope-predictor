@@ -426,7 +426,7 @@ original).
 
 ### 6.3 Which locals take a parameter's home (cl 17.00 x64; probe `tests/probes/slots17home.py`, source `tests/data/slots17home/`)
 
-Question (Fallout 4 0x1406e7170): why does the original put `v_lh3` in p3 (a3's home, 0x98) while ours puts it in p0?
+Question (a retail x64 game Ff55807): why does the original put `v_lh3` in p3 (a3's home, 0x98) while ours puts it in p0?
 The packer's steps, as traced (`c2trace.py slots --c2 17.00`; the model is exact on every probe) **[C]**:
 
 1. **Param colours are made in the element order, not the parameter order.** The four colours (the real parameters and
@@ -457,16 +457,16 @@ The packer's steps, as traced (`c2trace.py slots --c2 17.00`; the model is exact
    rule 4). A /GS function without a buffer is unchanged (`gs_nobuf`).
 5. **Callee-saved saves are not elements.** A save the prologue shrink-wraps (`mov [rsp+N], rbx` after an early exit)
    goes, after the packing, into the **lowest free home**, one register per home in register-number order (rbx, rbp,
-   rsi, rdi, r12..r15); the rest go into the frame above the packed locals (Fallout 4 0x1406e7170: `rbx` in p0 = 0x80, `rsi`
+   rsi, rdi, r12..r15); the rest go into the frame above the packed locals (a retail x64 game Ff55807: `rbx` in p0 = 0x80, `rsi`
    and `rbp` at 0x50 / 0x58). A function that saves `rbp, rsi, rdi` with nothing in the homes puts them in p0, p1, p2
    (`sw1`: [rsp+48], 56, 64); with a local in p0, in p1, p2, p3 (`sw2`). So **where the save lands tells which homes
    the original left empty**: rbx at p0 means no local took p0.
 
-**0x1406e7170.** Ours: `v_lh3` (8 bytes, 4 uses) is visited first, `a0`'s home is free (the lift copies `a0` into
+**Ff55807.** Ours: `v_lh3` (8 bytes, 4 uses) is visited first, `a0`'s home is free (the lift copies `a0` into
 `v1009` at entry and passes the copy to the calls, so `a0` has no use as an argument), so it takes p0; `v_lh1` p1,
 `v_lh2` p2; the save of rbx lands in the only free home, p3 (0x98). The original has rbx in p0, so p0 was empty after
 the packing, and `v_lh3` in p3 after `v_lh1` (p1) and `v_lh2` (p2). Two source properties give exactly that **[C]**:
-- `a0` is passed to the calls itself (`FUN_1406e7360(a0, ...)`, `FUN_1406c09e0(a0 + 8, ...)`: the original has `mov r15, rcx`
+- `a0` is passed to the calls itself (`FUN_xbcd354(a0, ...)`, `FUN_xd2e564(a0 + 8, ...)`: the original has `mov r15, rcx`
   and `mov rcx, r15` in the loop), not through a copy variable: its set is full, p0 is refused to every local and left
   empty for rbx. Alone this gives `v_lh3` p1, `v_lh1` p2, `v_lh2` p3 (1 of 4 elements right).
 - `v_lh1` and `v_lh2` are smaller than `v_lh3`: 4 bytes (an `int`, a key whose address is passed), so they are visited
@@ -479,3 +479,31 @@ The edit (lifted source: `a0` where `v1009` was, `int v_lh1; int v_lh2;`) gives 
 Probe: `tests/probes/slots17home.py` (two traced compiles, skipped without the 17.00 x64 toolchain): the homes of a local
 against a parameter that is only an argument, unused, in arithmetic, stored, dereferenced; the hidden return slot;
 8-byte against 4-byte order; the shrink-wrap saves; /GS with and without a cookie.
+
+## 7. The Rust engine (tools/c2rs, `c2scope slots`)
+
+The packer replay (Model.run, apply_edits / run_edits, the what-if report) has a second implementation in
+tools/c2rs/crates/slots. c2slots.py and slotwant.py use it when tools/c2rs/target/release/c2scope is built
+(tools/c2rs/README.md); `C2SCOPE_PY=1`, or no build, keeps the Python code.
+
+- `c2slots.py what SNAP EDIT..` runs `c2scope slots what SNAP EDIT..` (the whole command, sys.exit messages included).
+- c2slots.search() (`c2slots.py search`, `c2trace.py slots --search`) runs `c2scope slots search SNAP --target T.json`
+  with the snapshot and orig_map's offsets in temporary files; orig_map, side_by_side and the original's walk stay
+  Python.
+- slotwant.search() (step 3) sends its candidates (slotwant.model_edits, Python), wants, ORIG_PART and frame to
+  `c2scope slots wantsearch -` and gets the rows back as JSON; the replay / score loop over singles, pairs and
+  `--depth 3` triples runs in Rust. The levers and the verifying compiles are unchanged.
+- The element order of the snapshot's `elems` object is read as written (c2slots.resolve walks it: the order of a
+  `what-if: 'x' names N elements` message).
+
+`tests/slots_rs_diff.py` diffs the two. Run over everything on disk (2026-11-28): 231 snapshots (71 snapshot files
+under tests/data and work/, 160 made from the slots traces of work/slotwant and work/effectmine), 10879 of 10879
+what-if edit sets (uses / size with and without ^, pos, conf+ / conf-, add with conflicts and a position, listing and
+L<line> names, unknown names and edits), 38 of 38 searches (the 34 slotwant bases with orig.s, the 4
+tests/data/slots17orig cases), 102 of 102 slotwant searches (depth 1, 2, 3) and the whole-command cases equal.
+`--smoke` runs in run_tests (`slots_sched_rs_tests`).
+
+Measured, wall clock (Rust: process start and JSON included): slotwant.search on the work/slotwant bases
+agent_logic-e921324d92 (154 elements) 1.7 s against 0.2-0.5 s, the six largest bases at depth 2 4.6 s against 0.9 s,
+depth 3 5.3 s against 0.7 s; c2slots.search on them 1.4 s against 0.4 s. `c2slots.py what` gains nothing: one model
+run is milliseconds even on M&B's 1,144-element snapshot (0.24 s either way, interpreter start-up).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""c2x87: the x87 stack decisions cl 14.00 / 15.00 make after Color, traced, for tools/rasim (x87stack.rs).
+"""c2x87: the x87 stack decisions cl 14.00 / 15.00 make after Color, traced, for rasim (tools/c2rs) (x87stack.rs).
 
 Doc: docs/c2/x87.md section 12.
 

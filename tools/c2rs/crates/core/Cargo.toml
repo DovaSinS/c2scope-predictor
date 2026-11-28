@@ -1,0 +1,12 @@
+[package]
+name = "c2core"
+version.workspace = true
+edition.workspace = true
+description = "Shared by the c2scope crates: the repository root, the c2 build tables (tools/c2builds), --func matching, JSON input"
+
+[lib]
+name = "c2core"
+
+[dependencies]
+serde_json.workspace = true
+regex.workspace = true

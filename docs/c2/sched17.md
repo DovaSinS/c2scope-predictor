@@ -1035,3 +1035,21 @@ rules), predicted DAG 1836 of 1840 edges, 877 of 877 nodes, order 132 of 132), a
 
 Not read on the Atom path: the +8 forms other than 0x4fe..0x501 (the callbacks' 0x502 / 0x503 **[I]**: other
 address forms), and the earlier-phase Atom tests listed at the top.
+
+## 8. The Rust engine (tools/c2rs, `c2scope sched17`, 2026-11-28)
+
+`simulate` (K8 and Atom, breakable edges, `traced_bonus`) and `check` have a second implementation in
+tools/c2rs/crates/sched/src/sim17.rs; `c2sched17.py EXPORT.json` (without `--predict`) runs `c2scope sched17 check
+EXPORT.json` when tools/c2rs/target/release/c2scope is built (`C2SCOPE_PY=1` keeps the Python code). An export without
+the decoder / Atom classes (`dec`, `port`, `thr`: they come from the 17.00 c2.dll) makes the binary exit 3 silently
+and c2sched17.py runs its own code. schedwant on x64 (6.3) hands its perturbation loop to `c2scope sched want` with
+replay17 + simulate in Rust; the statement moves (`move:X<Y`, one predict_dag each) are still computed in Python and
+passed in, so on x64 the gain is the replays only. `--predict` (predict_dag, ILAlias, the latency / unit callbacks)
+is Python only.
+
+Checked (tests/sched_rs_diff.py, 2026-11-28): `c2sched17.py EXPORT.json` 21 of 21 exports equal (tests/data/sched17,
+K8 and Atom, 2.6 s against 0.26 s: interpreter start-up); schedwant.analyse on every export region with 3+ nodes,
+3-4 wanted orders, depth 1 and 2: 2196 of 2196 equal (one transient difference in the full run, fp.json callmix
+region 3, did not reproduce: 400 of 400 on that export when rerun; the binary was being rebuilt by another session
+then). Timing: about equal in total (103 s against 109 s), the moves dominate; adler32's regions 11.0 s against
+3.8 s (moves 2.8 s), small regions are slower through the process start, so regions under 8 nodes stay Python.

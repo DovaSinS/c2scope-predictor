@@ -1257,7 +1257,41 @@ def decode(log, hooks, raw):
     return "\n".join(out) + "\n"
 
 
+def _load_rs():
+    """The Rust fast path (tools/c2rs, crate pyext: module c2scope_py), or None: not built, or C2SCOPE_PY=1. Its
+    split / split_sval are _split / [c2regs.sval(x) for x in _split(s)] (tests/trace_rs_diff.py; tracer.md "Rust")."""
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0"):
+        return None
+    if "c2scope_py" in sys.modules:
+        m = sys.modules["c2scope_py"]
+        return m if hasattr(m, "split_sval") else None
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release")
+    for n in ("libc2scope_py.dylib", "libc2scope_py.so", "c2scope_py.dll"):
+        p = os.path.join(d, n)
+        if os.path.isfile(p):
+            try:
+                import importlib.machinery, importlib.util
+                ld = importlib.machinery.ExtensionFileLoader("c2scope_py", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("c2scope_py", p, loader=ld))
+                ld.exec_module(m)
+                sys.modules["c2scope_py"] = m
+                return m if hasattr(m, "split_sval") else None    # an older build without the tokenizer
+            except (ImportError, OSError):
+                return None
+    return None
+
+
+_RS = _load_rs()
+
+
 def _split(s):
+    """The values of an event line after its `|`: blank-separated, a `[..]` (nested) or `".."` token kept whole."""
+    if _RS is not None:
+        return _RS.split(s)
+    return _split_py(s)
+
+
+def _split_py(s):
     out, cur, lvl, q = [], "", 0, False
     for ch in s.strip() + " ":
         if ch == '"':

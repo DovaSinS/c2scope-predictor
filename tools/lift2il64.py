@@ -70,7 +70,10 @@ DEFAULT_FLAGS = [["/O2", "/GS-"]]
 
 # packed SSE: mnemonic -> (intrinsic, form, kind read, kind written); kinds: f = __m128, i = __m128i.
 # forms: bin d = f(d, s); bini d = f(d, s, imm); un d = f(s); uni d = f(s, imm); shi d = f(d, imm)
-VT = {"f": "a016", "i": "b016"}
+VT = {"f": "a016", "i": "b016", "d": "c016"}
+CASTN = {("i", "f"): "_mm_castsi128_ps", ("f", "i"): "_mm_castps_si128", ("f", "d"): "_mm_castps_pd",
+         ("d", "f"): "_mm_castpd_ps", ("i", "d"): "_mm_castsi128_pd", ("d", "i"): "_mm_castpd_si128"}  # (from, to)
+SETZERO = {"f": "_mm_setzero_ps", "i": "_mm_setzero_si128", "d": "_mm_setzero_pd"}
 PACKED = {}
 for _m, _f in (("mulps", "mul"), ("addps", "add"), ("subps", "sub"), ("divps", "div"), ("minps", "min"),
                ("maxps", "max"), ("andps", "and"), ("andnps", "andnot"), ("orps", "or"), ("xorps", "xor"),
@@ -96,6 +99,18 @@ for _m, _f in (("pand", "and_si128"), ("por", "or_si128"), ("pxor", "xor_si128")
                ("packssdw", "packs_epi32"), ("packsswb", "packs_epi16"), ("packuswb", "packus_epi16"),
                ("pmullw", "mullo_epi16"), ("psadbw", "sad_epu8")):
     PACKED[_m] = ("_mm_" + _f, "bin", "i", "i")
+for _m, _f in (("mulpd", "mul"), ("addpd", "add"), ("subpd", "sub"), ("divpd", "div"), ("minpd", "min"),
+               ("maxpd", "max"), ("andpd", "and"), ("andnpd", "andnot"), ("orpd", "or"), ("xorpd", "xor"),
+               ("unpcklpd", "unpacklo"), ("unpckhpd", "unpackhi")):
+    PACKED[_m] = ("_mm_%s_pd" % _f, "bin", "d", "d")
+for _m, _f in (("cmpeqpd", "cmpeq"), ("cmpltpd", "cmplt"), ("cmplepd", "cmple"), ("cmpneqpd", "cmpneq"),
+               ("cmpnltpd", "cmpnlt"), ("cmpnlepd", "cmpnle"), ("cmpordpd", "cmpord"), ("cmpunordpd", "cmpunord")):
+    PACKED[_m] = ("_mm_%s_pd" % _f, "bin", "d", "d")
+SD_ON_VEC = {"addsd": "_mm_add_sd", "subsd": "_mm_sub_sd", "mulsd": "_mm_mul_sd", "divsd": "_mm_div_sd",
+             "minsd": "_mm_min_sd", "maxsd": "_mm_max_sd"}
+PACKED["shufpd"] = ("_mm_shuffle_pd", "bini", "d", "d")
+PACKED["pshufb"] = ("_mm_shuffle_epi8", "bin", "i", "i")
+PD_LOGIC = ("andpd", "andnpd", "orpd", "xorpd")      # also cl's scalar double fabs / negate: kind from other uses
 PACKED["pshufd"] = ("_mm_shuffle_epi32", "uni", "i", "i")
 PACKED["pshuflw"] = ("_mm_shufflelo_epi16", "uni", "i", "i")
 PACKED["pshufhw"] = ("_mm_shufflehi_epi16", "uni", "i", "i")
@@ -531,9 +546,16 @@ class Lifter:
                     out.add(k)
                     rsp += 8
                 elif m in ("sub", "add") and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg) == "rsp":
-                    if ops[1].type != X.X86_OP_IMM:
-                        raise Unsupported("rsp adjusted by a register (alloca / __chkstk)")
-                    rsp += -ops[1].imm if m == "sub" else ops[1].imm
+                    n = ops[1].imm if ops[1].type == X.X86_OP_IMM else None
+                    if n is None and m == "sub" and k >= 2 and i.op_str == "rsp, rax" and \
+                            self.ins[k - 1].mnemonic == "call" and self.ins[k - 2].mnemonic == "mov" and \
+                            self.ins[k - 2].op_str.startswith("eax, ") and \
+                            self.ins[k - 2].operands[1].type == X.X86_OP_IMM:
+                        n = self.ins[k - 2].operands[1].imm   # a frame over a page: mov eax, N; call __chkstk;
+                        out |= {k - 2, k - 1}                 # sub rsp, rax (a big local array in the source)
+                    if n is None:
+                        raise Unsupported("rsp adjusted by a register (alloca)")
+                    rsp += -n if m == "sub" else n
                     out.add(k)
                 elif m == "lea" and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg) == "rbp" and \
                         ops[1].mem.base and self.md.reg_name(ops[1].mem.base) == "rsp" and not ops[1].mem.index:
@@ -621,7 +643,8 @@ class Lifter:
         if fr and fr[0] <= off < fr[1]:
             return "[_frame:1008+%d]:%s" % (off - fr[0], ty)
         if ty in ("a016", "b016", "c016"):
-            return "_l%dv:%s" % (-off, ty)          # cl reuses a slot for a vector and a scalar: two variables
+            # cl reuses a slot for a vector and a scalar (or two vector kinds): a variable each
+            return "_l%dv%s:%s" % (-off, {"a016": "", "b016": "i", "c016": "d"}[ty], ty)
         return "_l%d:%s" % (-off, ty)
 
     def find_frame_region(self):
@@ -678,7 +701,7 @@ class Lifter:
         m = i.mnemonic
         return m in SSE_OPS or m in SSE_MOVES or m in SSE_CMP or m in (
             "xorps", "xorpd", "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "movd", "movq",
-            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss")
+            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "cvtdq2pd", "sqrtsd")
 
     def src_ty(self, i):
         """The type an SSE instruction reads its source as (a conversion reads the other type)."""
@@ -746,6 +769,11 @@ class Lifter:
         if base == "rip":
             return "?g_%x@@3HA:%s" % (self.gaddr(i, m), ty)
         fo = self.frame_off(k, op, rsp, rbp)
+        if fo == 0 and i.mnemonic == "mov" and i.operands[0].type == X.X86_OP_REG and op is i.operands[1] and \
+                ty == "1008":
+            t = self.temp("1008")                      # _ReturnAddress(): a read of the return slot
+            self.intrin(k, "_ReturnAddress", t, [])
+            return t
         if fo is not None:
             return self.frame_name(fo, ty)
         if idx and (base == "rsp" or base == "rbp" and rbp is not None):
@@ -1217,15 +1245,28 @@ class Lifter:
         caller's argument or a call's result stays scalar: it converts where a packed instruction reads it)."""
         self.vk = {}
         self.vtemps = 0
-        copy16 = lambda k, i: i.mnemonic in ("movdqa", "movdqu", "movaps", "movups") and k not in self.pro and \
+        copy16 = lambda k, i: i.mnemonic in ("movdqa", "movdqu", "movaps", "movups", "movapd", "movupd") and \
+            k not in self.pro and \
             any(op.type == X.X86_OP_MEM and op.size == 16 for op in i.operands)
         self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) for k, i in enumerate(self.ins))
         if not self.vec_used:
             return
         origin = set()
+        # incoming xmm values some instruction other than a call really reads (a call's argument registers are only
+        # maybe-reads: an int-only callee would tie an unused xmm0 to the caller's entry value)
+        real_in = set()
+        for (k, r), ds in self.reach_defs.items():
+            if r.startswith("xmm") and r in self.acc[k][0] and self.ins[k].mnemonic != "call":
+                real_in |= {d for d in ds if d[0] == "entry" or d[0] != "undef" and self.ins[d[0]].mnemonic == "call"}
         for (k, r), ds in self.reach_defs.items():
             for d in ds:
-                if d[0] in ("entry", "undef") or self.ins[d[0]].mnemonic == "call":
+                if d[1].startswith("xmm") and d[0] != "undef" and d not in real_in:
+                    continue
+                # an incoming value: a float argument (xmm0-3 at entry) or a call's float result (xmm0); the other
+                # xmm registers hold nothing there (a join where one path leaves the register unset)
+                if d[0] == "entry" and d[1] in ARGX or d[0] not in ("entry", "undef") and \
+                        self.ins[d[0]].mnemonic == "call" and d[1] == "xmm0" or \
+                        d[0] in ("entry", "undef") and not d[1].startswith("xmm"):
                     origin.add(self.find(d))
 
         def mark(root, kind):
@@ -1239,7 +1280,7 @@ class Lifter:
             m = i.mnemonic
             if m not in PACKED or k in self.pro:
                 continue
-            if m in NEUTRAL and i.operands[1].type == X.X86_OP_MEM or m == "sqrtps" or \
+            if m in NEUTRAL and i.operands[1].type == X.X86_OP_MEM or m == "sqrtps" or m in PD_LOGIC or \
                     m in ("xorps", "pxor") and i.operands[1].type == X.X86_OP_REG and \
                     i.operands[0].reg == i.operands[1].reg:
                 continue                              # decided by the other uses of its register (cl's
@@ -1249,9 +1290,8 @@ class Lifter:
                     i.operands[2].imm == 0:
                 r = self.md.reg_name(i.operands[0].reg)
                 ds = self.reach_defs.get((k, r), set())
-                if ds and all(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic in SCALAR_DEF and
-                              not (self.ins[d[0]].mnemonic == "movss" and self.ins[d[0]].operands[1].type ==
-                                   X.X86_OP_REG) for d in ds):
+                if ds and all(d[0] not in ("entry", "undef") and (self.ins[d[0]].mnemonic in SCALAR_DEF or
+                              self.ins[d[0]].mnemonic == "movss") for d in ds):
                     mark(self.find((k, r)), "f")             # _mm_set1_ps(x): x stays a float
                     continue
             for n in self.xmm_ops(i):
@@ -1266,7 +1306,7 @@ class Lifter:
                     mark(self.root_r(k, r), kin)
         for k, i in enumerate(self.ins):               # a 16-byte load / store: a vector (a struct copy)
             if copy16(k, i):
-                kind = "i" if i.mnemonic.startswith("movdq") else "f"
+                kind = "i" if i.mnemonic.startswith("movdq") else "d" if i.mnemonic.endswith("pd") else "f"
                 r = self.md.reg_name(i.operands[0].reg if i.operands[0].type == X.X86_OP_REG else i.operands[1].reg)
                 if i.operands[0].type == X.X86_OP_REG:
                     mark(self.find((k, r)), kind)
@@ -1278,7 +1318,7 @@ class Lifter:
             for k, i in enumerate(self.ins):
                 m = i.mnemonic
                 xs = self.xmm_ops(i)
-                if k in self.pro or len(xs) != 2 or not (m in ("movaps", "movups", "movdqa", "movdqu", "movss") or
+                if k in self.pro or len(xs) != 2 or not (m in ("movaps", "movups", "movdqa", "movdqu", "movss", "movapd", "movupd") or
                                                          m in NEUTRAL):
                     continue
                 rd = self.md.reg_name(i.operands[0].reg)
@@ -1323,11 +1363,12 @@ class Lifter:
         """dst = name(args); args: (token, cast) where cast is "" or a pointer type for an address token."""
         temps, pc = [], []
         for n, (tok, cast) in enumerate(args):
-            t = self.temp(tok.rsplit(":", 1)[1] if not cast else "1008")
-            self.emit(k, "OPARG", [t], [tok], "s0=&" if cast else "")
+            amp = bool(cast) and not cast.startswith("=")     # "=X": the value cast to pointer X, not &tok
+            t = self.temp(tok.rsplit(":", 1)[1] if not amp else "1008")
+            self.emit(k, "OPARG", [t], [tok], "s0=&" if amp else "")
             temps.append(t)
             if cast:
-                pc.append("%d%s" % (n, cast))
+                pc.append("%d%s" % (n, cast.lstrip("=")))
         fn = "?__lift_fn_%s@@YAXXZ" % name
         self.emit(k, "OPCALL", [dst] if dst else [], [fn + ":1008"] + temps,
                   "s0=%s%s" % (fn, (" pc=" + ",".join(pc)) if pc else ""))
@@ -1347,7 +1388,12 @@ class Lifter:
             return "%d:1004" % op.imm
         r = self.md.reg_name(op.reg)
         have = self.vkind_r(k, r)
-        if have is None:                              # a scalar float (an argument, a call's result)
+        if have is None and kind == "d":              # a scalar double
+            f = "%s:e008" % self.var_read(k, r)
+            t = self.vtemp(VT["d"])
+            self.intrin(k, "_mm_set1_pd" if bcast else "_mm_set_sd", t, [(f, "")])
+            have, tok = "d", t
+        elif have is None:                            # a scalar float (an argument, a call's result)
             f = "%s:e004" % self.var_read(k, r)
             t = self.vtemp(VT["f"])
             self.intrin(k, "_mm_set1_ps" if bcast else "_mm_set_ss", t, [(f, "")])
@@ -1356,7 +1402,7 @@ class Lifter:
             tok = "%s:%s" % (self.var_read(k, r), VT[have])
         if have != kind:
             t = self.vtemp(VT[kind])
-            self.intrin(k, "_mm_castsi128_ps" if kind == "f" else "_mm_castps_si128", t, [(tok, "")])
+            self.intrin(k, CASTN[(have, kind)], t, [(tok, "")])
             tok = t
         return tok
 
@@ -1365,6 +1411,13 @@ class Lifter:
         a cast."""
         r = self.md.reg_name(op.reg)
         have = self.vkind_w(k, r)
+        if have is None and kind in ("f", "d"):       # only the low lane is read later: a scalar
+            t = self.vtemp(VT[kind])
+            emit_value(t)
+            ty = "e004" if kind == "f" else "e008"
+            self.intrin(k, "_mm_cvtss_f32" if kind == "f" else "_mm_cvtsd_f64", "%s:%s" % (self.var_written(k, r), ty),
+                        [(t, "")])
+            return
         if have is None:
             raise Unsupported("vector written to a scalar web")
         d = "%s:%s" % (self.var_written(k, r), VT[have])
@@ -1373,15 +1426,20 @@ class Lifter:
             return
         t = self.vtemp(VT[kind])
         emit_value(t)
-        self.intrin(k, "_mm_castsi128_ps" if have == "f" else "_mm_castps_si128", d, [(t, "")])
+        self.intrin(k, CASTN[(kind, have)], d, [(t, "")])
 
     def xread(self, k, r, ty):
         """xmm register r read as a scalar of type ty: a vector web gives its low lane."""
         kind = self.vkind_r(k, r) if self.vk else None
         if not kind:
             return "%s:%s" % (self.var_read(k, r), ty)
+        if ty == "e008":
+            v = self.vread(k, self.fake_reg(r), "d")
+            t = self.vtemp("e008")
+            self.intrin(k, "_mm_cvtsd_f64", t, [(v, "")])
+            return t
         if ty != "e004":
-            raise Unsupported("double from a vector")
+            raise Unsupported("%s from a vector" % ty)
         v = self.vread(k, self.fake_reg(r), "f")
         t = self.vtemp("e004")
         self.intrin(k, "_mm_cvtss_f32", t, [(v, "")])
@@ -1404,12 +1462,12 @@ class Lifter:
                     ((k, self.md.reg_name(ops[n].reg)) in self.reach_defs and
                      self.vkind_r(k, self.md.reg_name(ops[n].reg))) for n in xs)
         zero = m in ("xorps", "pxor") and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg
-        if m in PACKED and not ((m in NEUTRAL and ops[1].type == X.X86_OP_MEM or m == "sqrtps" or zero) and
-                                not touch):
+        zero = zero or m == "xorpd" and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg
+        if m in PACKED and not ((m in NEUTRAL and ops[1].type == X.X86_OP_MEM or m == "sqrtps" or zero or
+                                 m in PD_LOGIC) and not touch):
             name, form, kin, kout = PACKED[m]
-            if m in ("xorps", "pxor") and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg:
-                self.vwrite(k, ops[0], kout, lambda d: self.intrin(
-                    k, "_mm_setzero_ps" if kout == "f" else "_mm_setzero_si128", d, []))
+            if m in ("xorps", "pxor", "xorpd") and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg:
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, SETZERO[kout], d, []))
                 return True
             if form == "bin":
                 a, b = self.vread(k, ops[0], kin), self.vread(k, ops[1], kin)
@@ -1439,9 +1497,9 @@ class Lifter:
             return True
         if not touch:
             return False
-        if m in ("movaps", "movups", "movdqa", "movdqu"):
-            kind = "i" if m.startswith("movdq") else "f"
-            una = m in ("movups", "movdqu")
+        if m in ("movaps", "movups", "movdqa", "movdqu", "movapd", "movupd"):
+            kind = "i" if m.startswith("movdq") else "d" if m.endswith("pd") else "f"
+            una = m in ("movups", "movdqu", "movupd")
             if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
                 have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or kind
                 a = self.vread(k, ops[1], have)
@@ -1449,10 +1507,10 @@ class Lifter:
             elif ops[0].type == X.X86_OP_REG:
                 have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or kind
                 if una:
-                    mt = self.opnd(k, ops[1], "e004" if kind == "f" else VT["i"])
+                    mt = self.opnd(k, ops[1], {"f": "e004", "d": "e008"}.get(kind, VT["i"]))
                     self.vwrite(k, ops[0], kind, lambda d: self.intrin(
-                        k, "_mm_loadu_ps" if kind == "f" else "_mm_loadu_si128", d,
-                        [(mt, "f" if kind == "f" else "i")]))
+                        k, {"f": "_mm_loadu_ps", "d": "_mm_loadu_pd"}.get(kind, "_mm_loadu_si128"), d,
+                        [(mt, kind)]))
                 else:
                     mt = self.opnd(k, ops[1], VT[have])
                     self.vwrite(k, ops[0], have, lambda d: self.emit(k, "OPASSIGN", [d], [mt]))
@@ -1460,13 +1518,17 @@ class Lifter:
                 have = self.vkind_r(k, self.md.reg_name(ops[1].reg)) or kind
                 if una:
                     v = self.vread(k, ops[1], kind)
-                    mt = self.opnd(k, ops[0], "e004" if kind == "f" else VT["i"])
-                    self.intrin(k, "_mm_storeu_ps" if kind == "f" else "_mm_storeu_si128", None,
-                                [(mt, "f" if kind == "f" else "i"), (v, "")])
+                    mt = self.opnd(k, ops[0], {"f": "e004", "d": "e008"}.get(kind, VT["i"]))
+                    self.intrin(k, {"f": "_mm_storeu_ps", "d": "_mm_storeu_pd"}.get(kind, "_mm_storeu_si128"), None,
+                                [(mt, kind), (v, "")])
                 else:
                     v = self.vread(k, ops[1], have)
                     self.emit(k, "OPASSIGN", [self.opnd(k, ops[0], VT[have])], [v])
             return True
+        if m == "movss" and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and \
+                self.vkind_w(k, self.md.reg_name(ops[0].reg)) is None:
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "e004")], [self.xread(k, self.md.reg_name(ops[1].reg), "e004")])
+            return True                               # a scalar copy of the low lane
         if m == "movss":
             if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
                 a, b = self.vread(k, ops[0], "f"), self.vread(k, ops[1], "f")
@@ -1480,16 +1542,28 @@ class Lifter:
             return True
         if m == "movsd" and (ops[0].type == X.X86_OP_MEM) != (ops[1].type == X.X86_OP_MEM):
             if ops[0].type == X.X86_OP_MEM:                 # the low two lanes stored
-                v = self.vread(k, ops[1], "f")
-                t = self.vtemp("c016")
-                self.intrin(k, "_mm_castps_pd", t, [(v, "")])
+                t = self.vread(k, ops[1], "d")
                 self.intrin(k, "_mm_store_sd", None, [(self.opnd(k, ops[0], "e008"), "d"), (t, "")])
             else:
-                have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or "f"
-                t = self.vtemp("c016")
-                self.intrin(k, "_mm_load_sd", t, [(self.opnd(k, ops[1], "e008"), "d")])
-                self.vwrite(k, ops[0], have, lambda d: self.intrin(
-                    k, "_mm_castpd_ps" if have == "f" else "_mm_castpd_si128", d, [(t, "")]))
+                mt = self.opnd(k, ops[1], "e008")
+                self.vwrite(k, ops[0], "d", lambda d: self.intrin(k, "_mm_load_sd", d, [(mt, "d")]))
+            return True
+        if m == "movsd" and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
+            if self.vkind_w(k, self.md.reg_name(ops[0].reg)) is None:
+                self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "e008")],
+                          [self.xread(k, self.md.reg_name(ops[1].reg), "e008")])
+                return True
+            a, b = self.vread(k, ops[0], "d"), self.vread(k, ops[1], "d")
+            self.vwrite(k, ops[0], "d", lambda d: self.intrin(k, "_mm_move_sd", d, [(a, ""), (b, "")]))
+            return True
+        if m in SD_ON_VEC:
+            a = self.vread(k, ops[0], "d")
+            if ops[1].type == X.X86_OP_MEM:
+                b = self.vtemp(VT["d"])
+                self.intrin(k, "_mm_load_sd", b, [(self.opnd(k, ops[1], "e008"), "d")])
+            else:
+                b = self.vread(k, ops[1], "d")
+            self.vwrite(k, ops[0], "d", lambda d: self.intrin(k, SD_ON_VEC[m], d, [(a, ""), (b, "")]))
             return True
         if m in SS_ON_VEC:
             a = self.vread(k, ops[0], "f")
@@ -1516,6 +1590,10 @@ class Lifter:
             t = self.vtemp(VT["f"])
             self.intrin(k, "_mm_%s_ss" % m[:-2], t, [(b, "")])
             self.vwrite(k, ops[0], "f", lambda d: self.intrin(k, "_mm_move_ss", d, [(a, ""), (t, "")]))
+            return True
+        if m == "movmskpd":
+            v = self.vread(k, ops[1], "d")
+            self.intrin(k, "_mm_movemask_pd", self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(v, "")])
             return True
         if m == "movmskps":
             v = self.vread(k, ops[1], "f")
@@ -1556,7 +1634,8 @@ class Lifter:
             self.intrin(k, "_mm_extract_epi16", self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004",
                         [(v, ""), ("%d:1004" % ops[2].imm, "")])
             return True
-        if m in ("comiss", "ucomiss", "cvtss2sd", "cvttss2si", "cvtss2si") or m in SSE_CMP:
+        if m in ("comiss", "ucomiss", "cvtss2sd", "cvttss2si", "cvtss2si", "cvtps2pd", "cvtpd2ps", "cvtdq2pd",
+                 "cvtsd2ss", "cvttsd2si", "cvtsd2si") or m in SSE_CMP:
             return False                              # scalar: the operand reads convert (xread)
         raise Unsupported("%s on a vector" % m)
 
@@ -1872,6 +1951,12 @@ class Lifter:
                         continue
                     raise Unsupported("indirect jmp")
                 if m in CCOF or m in ("jp", "jnp"):
+                    if m == "jp" and k + 1 < len(self.ins) and flags and flags[2] == "f":
+                        # /fp:precise: `jp T; jne T` is a != b (NaN unequal); `jp past; je Y` is a == b
+                        nx = self.ins[k + 1]
+                        if nx.mnemonic == "jne" and nx.operands[0].imm == ops[0].imm or \
+                                nx.mnemonic == "je" and ops[0].imm == nx.address + nx.size:
+                            continue
                     if m in ("jp", "jnp"):
                         raise Unsupported("parity branch (a float compare)")
                     t = self.temp("9000")
@@ -1946,7 +2031,8 @@ class Lifter:
                     elif len(ops) == 2:
                         srcs = [self.opnd(k, ops[0]), self.opnd(k, ops[1])]
                     else:
-                        raise Unsupported("one-operand imul")
+                        self.mul1(k, i)
+                        continue
                     self.emit(k, "OPMUL", [d], srcs)
                     continue
                 if m in ("inc", "dec"):
@@ -2102,6 +2188,40 @@ class Lifter:
                     else:
                         self.emit(k, "or" if m == "bts" else "xor", [d],
                                   [self.opnd(k, ops[0]), "%d:%s" % (bit, ty if ty != "2004" else "1004")])
+                    flags = None
+                    continue
+                if m == "mul" and len(ops) == 1 and self.new_size(k, i):
+                    flags = None
+                    continue
+                if m == "mul" and len(ops) == 1:
+                    self.mul1(k, i)
+                    flags = None
+                    continue
+                if m == "stmxcsr" and ops[0].type == X.X86_OP_MEM:
+                    self.intrin(k, "_mm_getcsr", self.opnd(k, ops[0], "2004"), [])
+                    continue
+                if m == "popcnt":
+                    w = ops[0].size
+                    src = self.opnd(k, ops[1], "2008" if w == 8 else "2004")
+                    self.intrin(k, "__popcnt64" if w == 8 else "__popcnt", self.dst(k, ops[0]), [(src, "")])
+                    flags = None
+                    continue
+                if m.startswith("rep ") and m[4:-1] in ("stos", "movs") and m[-1] in "bwdq":
+                    ch = m[-1]
+                    pty = {"b": "2001", "w": "2002", "d": "2004", "q": "2008"}[ch]
+                    for r in ("rdi", "rcx", "rsi"):
+                        if self.def_used(k, r):
+                            raise Unsupported("%s with rdi / rcx / rsi read after" % m)
+                    cnt = "%s:2008" % self.var_read(k, "rcx")
+                    dp = "%s:1008" % self.var_read(k, "rdi")
+                    pc = {"b": "=b", "w": "=w", "d": "=l", "q": "=q"}[ch]
+                    nm = {"b": "b", "w": "w", "d": "d", "q": "q"}[ch]
+                    if m[4:-1] == "stos":
+                        self.intrin(k, "__stos" + nm, None, [(dp, pc), ("%s:%s" % (self.var_read(k, "rax"), pty), ""),
+                                                            (cnt, "")])
+                    else:
+                        self.intrin(k, "__movs" + nm, None, [(dp, pc), ("%s:1008" % self.var_read(k, "rsi"), pc),
+                                                            (cnt, "")])
                     flags = None
                     continue
                 raise Unsupported("instruction %s" % m)
@@ -2281,6 +2401,9 @@ class Lifter:
             else:
                 self.emit(k, "add", [d], ["_frame:1008", "%d:1008" % (fo - fr[0])])
             return
+        if fo == 0:                                    # lea r, [return slot]
+            self.intrin(k, "_AddressOfReturnAddress", d, [])
+            return
         if fo is not None:
             self.emit(k, "OPASSIGN", [d], [self.frame_name(fo, "1008")], "s0=&")
             return
@@ -2308,6 +2431,135 @@ class Lifter:
             self.emit(k, "add", [out], [acc, t])
             acc = out
 
+    def def_used(self, k, r):
+        """Is the value instruction k writes to register r read anywhere?"""
+        return any(rr == r and r in self.acc[kk][0] and any(d[0] == k for d in ds)
+                   for (kk, rr), ds in self.reach_defs.items())
+
+    def new_size(self, k, i):
+        """cl's `new T[n]` size: `mov eax, S; mul n; [mov d, rax]; cmovo d, <-1>` (count * sizeof(T), -1 on
+        overflow; the -1 may be loaded in between, other instructions may interleave). Lifted as d = newsizeS(n),
+        a new-expression of an S-byte class whose operator new[] returns its argument (the allocation that follows
+        lifts as itself). With `add d, 8; cmovb d, <-1>` (the array cookie of a T with a destructor): not lifted."""
+        op = i.operands[0]
+        if op.size != 8 or op.type != X.X86_OP_REG:
+            return False
+        S = self.const_of(k, "rax")
+        if not S or S <= 1:
+            return False
+        held, skip, kc = {"rax"}, [], None
+        for j in range(k + 1, min(k + 7, len(self.ins))):
+            x = self.ins[j]
+            o = x.operands
+            regs = {canon(self.md.reg_name(r)) for r in list(self.acc_regs(j))}
+            if x.mnemonic == "mov" and len(o) == 2 and o[0].type == X.X86_OP_REG and o[1].type == X.X86_OP_REG and \
+                    canon(self.md.reg_name(o[1].reg)) == "rax" and o[0].size == 8:
+                held.add(canon(self.md.reg_name(o[0].reg)))
+                skip.append(j)
+                continue
+            if x.mnemonic == "cmovo" and canon(self.md.reg_name(o[0].reg)) in held and \
+                    self.const_of(j, canon(self.md.reg_name(o[1].reg))) == -1:
+                kc = j
+                break
+            if x.mnemonic in ("mov", "movabs") and len(o) == 2 and o[0].type == X.X86_OP_REG and \
+                    o[1].type == X.X86_OP_IMM and o[1].imm & 0xFFFFFFFFFFFFFFFF == 0xFFFFFFFFFFFFFFFF:
+                r = canon(self.md.reg_name(o[0].reg))
+                if r in held:
+                    held.discard(r)                   # the product was copied out first (mov d, rax; mov rax, -1)
+                    if not held:
+                        return False
+                skip.append(j) if self.def_used_only(j, r, None) else None
+                continue                              # the -1
+            if regs & held or x.mnemonic in ("call", "jmp") or x.mnemonic.startswith("j"):
+                return False
+        if kc is None:
+            return False
+        d = canon(self.md.reg_name(self.ins[kc].operands[0].reg))
+        nx = self.ins[kc + 1] if kc + 1 < len(self.ins) else None
+        if nx is not None and nx.mnemonic == "add" and nx.op_str == "%s, 8" % self.md.reg_name(self.ins[kc].operands[0].reg):
+            raise Unsupported("new T[n] with an array cookie")
+        if self.def_used(k, "rdx"):
+            return False
+        # the raw product is read only by the copies and the cmovo
+        for (kk, rr), ds in self.reach_defs.items():
+            if rr == "rax" and "rax" in self.acc[kk][0] and any(dd[0] == k for dd in ds) and kk not in skip + [kc]:
+                return False
+        for j in skip:
+            r = canon(self.md.reg_name(self.ins[j].operands[0].reg))
+            if r != d and not self.def_used_only(j, r, None):
+                return False                          # a copy or the -1 is read again later
+        n = "%s:2008" % self.var_read(k, canon(self.md.reg_name(op.reg)))
+        self.intrin(k, "newsize%d" % S, "%s:1008" % self.var_written(kc, d), [(n, "")])
+        self.div_skip |= set(skip + [kc])
+        return True
+
+    def def_used_only(self, j, r, by):
+        """Is the value j writes to r read only by cmovo instructions (by None) or not at all?"""
+        for (kk, rr), ds in self.reach_defs.items():
+            if rr == r and r in self.acc[kk][0] and any(dd[0] == j for dd in ds) and self.ins[kk].mnemonic != "cmovo":
+                return False
+        return True
+
+    def acc_regs(self, j):
+        x = self.ins[j]
+        try:
+            rd, wr = x.regs_access()
+            return list(rd) + list(wr)
+        except Exception:
+            return [o.reg for o in x.operands if o.type == X.X86_OP_REG]
+
+    def mul1(self, k, i):
+        """One-operand mul / imul: rdx:rax = rax * src. 64-bit: __umulh / __mulh when only the high half is read
+        (a 128-bit product's low half read too: _umul128 / _mul128, not lifted); 32-bit: a 64-bit product."""
+        m, op = i.mnemonic, i.operands[0]
+        w, un = op.size, m == "mul"
+        if w == 8:
+            ty = "2008" if un else "1008"
+            a = "%s:%s" % (self.var_read(k, "rax"), ty)
+            b = self.opnd(k, op, ty)
+            if self.def_used(k, "rax"):               # lo = _umul128(a, b, &hi)
+                hi = "%s:%s" % (self.var_written(k, "rdx"), ty)
+                self.intrin(k, "_umul128" if un else "_mul128", "%s:%s" % (self.var_written(k, "rax"), ty),
+                            [(a, ""), (b, ""), (hi, "q" if un else "Q")])
+                return
+            self.intrin(k, "__umulh" if un else "__mulh", "%s:%s" % (self.var_written(k, "rdx"), ty), [(a, ""), (b, "")])
+            return
+        if w != 4:
+            raise Unsupported("%d-byte one-operand %s" % (w, m))
+        t32, t64 = ("2004", "2008") if un else ("1004", "1008")
+        a, b = self.temp(t64), self.temp(t64)
+        self.emit(k, "OPASSIGN", [a], ["%s:%s" % (self.var_read(k, "rax"), t32)])
+        self.emit(k, "OPASSIGN", [b], [self.opnd(k, op, t32)])
+        p = self.temp(t64)
+        self.emit(k, "OPMUL", [p], [a, b])
+        if self.def_used(k, "rax"):
+            self.emit(k, "OPASSIGN", ["%s:%s" % (self.var_written(k, "rax"), t32)], [p])
+        if self.def_used(k, "rdx"):
+            h = self.temp(t64)
+            self.emit(k, "shr" if un else "sar", [h], [p, "32:1004"])
+            self.emit(k, "OPASSIGN", ["%s:%s" % (self.var_written(k, "rdx"), t32)], [h])
+
+    def xconst(self, k, r):
+        """The 8-byte constant xmm register r holds at k: its one reaching def loads it from a rip address."""
+        ds = self.reach_defs.get((k, r), set())
+        if len(ds) != 1:
+            return None
+        d = next(iter(ds))[0]
+        if not isinstance(d, int):
+            return None
+        z = self.ins[d]
+        if z.mnemonic not in ("movsd", "movss", "movaps", "movapd", "movdqa", "movq") or len(z.operands) != 2 or \
+                z.operands[1].type != X.X86_OP_MEM or not z.operands[1].mem.base or \
+                self.md.reg_name(z.operands[1].mem.base) != "rip":
+            return None
+        b = self.img.read(self.gaddr(z, z.operands[1].mem), 8)
+        return int.from_bytes(b if z.mnemonic != "movss" else b[:4], "little")
+
+    def feeds_cvtdq2pd(self, k, r):
+        uses = [kk for (kk, rr), ds in self.reach_defs.items() if rr == r and any(d[0] == k for d in ds)]
+        return bool(uses) and all(self.ins[kk].mnemonic == "cvtdq2pd" and self.ins[kk].operands[1].type ==
+                                  X.X86_OP_REG and self.md.reg_name(self.ins[kk].operands[1].reg) == r for kk in uses)
+
     def mask_idiom(self, k, i, flags):
         """xorps x, [sign mask] is -x; andps x, [abs mask] is fabsf(x) (both on a scalar float)."""
         m, ops = i.mnemonic, i.operands
@@ -2334,12 +2586,36 @@ class Lifter:
         if m in SSE_MOVES:
             ty = SSE_MOVES[m] if m in ("movss", "movsd") else None
             if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and m in ("movss", "movsd"):
-                raise Unsupported("movss between registers (a lane merge)")
+                pass                                  # on a scalar web: a plain copy (only the low lane is read)
             self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty)])
             return flags
         if m in SSE_OPS:
             op, ty = SSE_OPS[m]
             self.emit(k, op, [self.dst(k, ops[0], ty)], [self.opnd(k, ops[0], ty), self.opnd(k, ops[1], ty)])
+            return flags
+        if m == "pxor" and ops[1].type == X.X86_OP_REG and ops[1].reg == ops[0].reg:
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "e008")], ["0:e008"])   # cl's break before a cvtsi2sd
+            return flags
+        if m in ("andps", "andpd") and ops[1].type == X.X86_OP_REG:
+            c = self.xconst(k, self.md.reg_name(ops[1].reg))      # a mask loaded into a register: fabs
+            if c is not None and c == (1 << (63 if m == "andpd" else 31)) - 1:
+                ty = "e008" if m == "andpd" else "e004"
+                self.intrin(k, "fabs" if ty == "e008" else "fabsf", self.dst(k, ops[0], ty),
+                            [(self.opnd(k, ops[0], ty), "")])
+                self.math_used = True
+                return flags
+            raise Unsupported("sse %s with a register" % m)
+        if m == "cvtdq2pd":                           # (double)int: cl 17 converts through movd + cvtdq2pd
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "e008")], [self.opnd(k, ops[1], "1004")])
+            return flags
+        if m == "movd" and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg).startswith("xmm") and \
+                self.feeds_cvtdq2pd(k, self.md.reg_name(ops[0].reg)):
+            src = self.opnd(k, ops[1], "1004")
+            src = src.rsplit(":", 1)[0] + ":1004"
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "1004")], [src])
+            return flags
+        if m == "movd" and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_MEM:   # a float's 4 bytes
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "e004")], [self.opnd(k, ops[1], "e004")])
             return flags
         if m in ("xorps", "xorpd"):
             if ops[1].type == X.X86_OP_REG and ops[1].reg == ops[0].reg:
@@ -2359,6 +2635,10 @@ class Lifter:
             d = self.dst(k, ops[0])
             d = d.rsplit(":", 1)[0] + (":1008" if ops[0].size == 8 else ":1004")
             self.emit(k, "OPASSIGN", [d], [self.opnd(k, ops[1], sty)])
+            return flags
+        if m == "sqrtsd":                             # sqrt(double): inline sqrtsd
+            self.intrin(k, "sqrt", self.dst(k, ops[0], "e008"), [(self.opnd(k, ops[1], "e008"), "")])
+            self.math_used = True
             return flags
         if m in ("sqrtss", "maxss", "minss"):       # scalar: through the _ss intrinsics (or sqrtf, /fp:fast)
             a = self.opnd(k, ops[1], "e004") if m == "sqrtss" else self.opnd(k, ops[0], "e004")
@@ -2433,11 +2713,18 @@ def make_emitter(il, params, ret):
             # one declaration per variable, of its widest type: a narrower write converts (a 32-bit write
             # zero-extends), never `*(T*)&v`, which would take the variable's address and give it a stack home
             rank = ["2001", "1001", "2002", "1002", "1004", "2004", "e004", "e008", "1008", "a016", "b016", "c016"]
-            wide = {}
+            wide, addr_only = {}, {}
             for l in il:
-                for n, t in re.findall(r"(?<![\w?@$])(t\d+|_l\d+v?|_lh\d+(?:_\d+)?):([0-9a-f]{4})\b", l):
+                amp = " s0=&" in l or "; s0=&" in l
+                src = l.split("<-", 1)[1] if amp and "<-" in l else ""
+                for n, t in re.findall(r"(?<![\w?@$])(t\d+|_l\d+v?\w?|_lh\d+(?:_\d+)?):([0-9a-f]{4})\b", l):
+                    if amp and n.startswith("_l") and re.search(r"(?<![\w?@$])%s:" % re.escape(n), src):
+                        addr_only.setdefault(n, t)    # &local: not an access of the local's own width
+                        continue
                     if t in rank and (n not in wide or rank.index(t) > rank.index(wide[n])):
                         wide[n] = t
+            for n, t in addr_only.items():
+                wide.setdefault(n, t)
             for n, t in wide.items():
                 if re.match(r"^t\d+$", n) and int(n[1:]) < 1000:
                     continue                  # OPARG / compare temporaries: not variables
@@ -2626,8 +2913,17 @@ def make_emitter(il, params, ret):
                 pc = dict((x[:-1], x[-1]) for x in L["notes"].get("pc", "").split(",") if x)
                 av = []
                 for n, a in enumerate(argv):
-                    c = {"f": "float*", "i": "__m128i*", "m": "__m128*", "d": "double*"}.get(pc.get(str(n)))
+                    c = {"f": "float*", "i": "__m128i*", "m": "__m128*", "d": "double*", "b": "unsigned char*",
+                         "w": "unsigned short*", "l": "unsigned long*", "q": "unsigned __int64*", "Q": "__int64*"}.get(pc.get(str(n)))
                     av.append("(%s)(%s)" % (c, a) if c else a)
+                mns = re.match(r"^newsize(\d+)$", nm)
+                if mns:
+                    S = int(mns.group(1))
+                    if not any("NewArr%d " % S in p for p in self.prelude):
+                        self.prelude.append(
+                            "struct NewArr%d { char b[%d]; static void* operator new[](size_t sz) { return (void*)sz; } };\n"
+                            "inline __int64 newsize%d(unsigned __int64 n) { return (__int64)new NewArr%d[n]; }\n"
+                            % (S, S, S, S))
                 mnc = re.match(r"^nullcast_(down|up)(\d+)$", nm)
                 if mnc:
                     K = int(mnc.group(2))
@@ -2639,6 +2935,8 @@ def make_emitter(il, params, ret):
                             "inline __int64 nullcast_up%d(__int64 p) { return (__int64)static_cast<BaseAt%d*>((DerivedWithBaseAt%d*)p); }\n"
                             % ((K,) * 12))
                 e = "%s(%s)" % (nm, ", ".join(av))
+                if d and nm in ("_ReturnAddress", "_AddressOfReturnAddress"):     # void*
+                    return "%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)
                 if d:
                     return "%s = %s;" % (self.lvalue(d[0]), e)
                 return e + ";"
@@ -2870,7 +3168,7 @@ def retslots(text, img, va):
     a free function FUN_X_rv(...), the slot in rdx a member function of its rcx.
     Opt-in (opts retslot=1), not a default variant: on 150 open functions of a retail cl 17.00 x64 game that pass a
     return slot it gave no match, shape better 2 / worse 28 / same 113 (2026-11-27), and the frame packer still
-    visits the object by its uses like the plain local (0x1406e7170's home-slot order unchanged)."""
+    visits the object by its uses like the plain local (Ff55807's home-slot order unchanged)."""
     import frameinfo64
     lines = text.split("\n")
     decl = {}
@@ -3165,7 +3463,7 @@ def flag_sets(va, entry=None, flags=None):
     fp = fp_mode(va, (entry or {}).get("size"))
     if fp == "fast":                             # the bytes say /fp:fast: try it first
         return fast + sets + extra
-    if fp == "precise" or not FP_FALLBACK:
+    if fp == "precise" or not FP_FALLBACK and fp != "compare":
         return sets + extra
     return sets + fast + extra
 
@@ -3175,7 +3473,8 @@ _FP = {}
 
 def fp_mode(va, size=None):
     """"fast" when a float compare's equality branch has no parity check (je/jne right after ucomiss/comiss),
-    "precise" when it has one (jp/jnp), else None. Reads `size` bytes (default 0x400)."""
+    "precise" when it has one (jp/jnp), "compare" for float compares with neither, else None. Reads `size` bytes
+    (default 0x400)."""
     if va in _FP:
         return _FP[va]
     try:
@@ -3186,6 +3485,8 @@ def fp_mode(va, size=None):
     for k, i in enumerate(ins):
         if i.mnemonic not in ("ucomiss", "comiss", "ucomisd", "comisd"):
             continue
+        mode = mode or "compare"                   # float compares, no equality evidence (yet): try both modes
+        # (`comiss a, b; jb` is a < b under /fp:fast, but also !(a >= b) under /fp:precise: not evidence)
         nxt = [x.mnemonic for x in ins[k + 1:k + 3]]
         if nxt and nxt[0] in ("jp", "jnp"):
             mode = "precise"
