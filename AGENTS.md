@@ -1,6 +1,6 @@
 # AGENTS.md: using c2scope to match decompiled functions
 
-For coding agents working on a byte-matching decompilation compiled with MSVC 13.10, 14.00 or 15.00. Read this
+For coding agents working on a byte-matching decompilation compiled with MSVC 13.00, 13.10, 14.00, 15.00 or 17.00 (x64). Read this
 first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its full usage with `--help`.
 
 ## Ground rules
@@ -63,6 +63,7 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 | x64: which register did each value get, and why | `c2ncol.py SRC --func F [--why] --c2 17.00` (candidates in priority order, the register per region; `--why`: the priority formula per block) | docs/c2/ncolor.md: NColor is not x86's Color; priority = appearances weighted by free registers per block |
 | x64: what source change would give variable V register R | `c2ncol.py SRC --export run.json` once, then `ncolsim.py whatif run.json --func F +app:V:B:N / -app:V:B:N / prio:V=P` | docs/c2/ncolor.md 9: about 95-97% of choices as traced; ties go to the lower lifetime index |
 | x64: why are instructions in this order | `c2sched17.py SRC --func F [--ready] --c2 17.00` (issue cycle, static priority fields, pairing bonus, unit); `--check` replays the K8 model | docs/c2/sched17.md: 98% of regions exact; macro-fusible compares are held until just before their jcc |
+| The instructions are right but registers, eax/ecx/edx picks, stack slots or issue order still differ, and the source-edit searches above found nothing | `c2force.py SRC --func F --asm-vs orig.s --write-directives F.c2force --minimize -- FLAGS` (x64: `--c2 17.00 --image EXE --va VA --size N`): retail's choices derived and forced in a patched c2; `bytes: MATCH` / `bdiff 0` means those choices are the only difference | the section "c2force" below: record the function as *equivalent* (source + directive file), never as a match; each directive is a target for rasim / schedwant / realize |
 | Is a non-matching draft equivalent to the original, or does it differ (and where)? Rank candidates by whether they are right before how close their bytes are | `judge.py SRC --func F --asm-vs orig.s -- FLAGS` (both codes executed symbolically, block by block: registers, frame slots, instruction selection, independent order and branch sense factored out; stores, calls, branch conditions and the returned value compared). Batches: `judge.py export` here, `judge.py run` anywhere (standard library only) | docs/c2/judge.md: EQUIVALENT is sound up to the instruction model and the symbol pairings it reports as assumed; MISMATCH names the first differing effect, confirm with an emulator; frames whose locals' addresses escape give false MISMATCHes |
 | You have the IL you want (a function's IL at Lower's entry) and need C++ that compiles to it | `il2c.py emit SRC --func F -- FLAGS` (the IL written back as C++: one statement per tuple, structured control flow, calls by undecorated name; needs llvm-undname) | docs/c2/il2c.md: what round-trips (70% of the compiled sample byte for byte) and what the tuples do not carry (alias classes, 15.00 unrolling) |
 | A model answer (`ref:V:B`, `extend:V:B`, `P:B:+1`, `add:frame@V:n`) you cannot spell in C++ | `realize.py edit SRC --func F EDIT` (each catalogued construct applied at the block's source lines, compiled, checked) | `realize.py --from-rasim auto SRC --func F --asm-vs orig.s` runs regmap, `rasim want` and the rewrites until one matches; catalogue: docs/c2/realize.md |
@@ -70,6 +71,59 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 
 `SNAP` comes from `c2trace.py regs SRC --func F --export snap.json -- FLAGS`; `SSNAP` from `c2trace.py scratch ...
 --export s.json`. `rasim` is `tools/c2rs/target/release/rasim`.
+
+## c2force: when the choices are the only difference
+
+`tools/c2force.py` (docs/c2/c2force.md) compiles with a patched c2 that takes c2's register, slot, scratch-pick and
+issue-order choices from a directive file and applies each one only where c2's own legality test allows it (a
+refused directive keeps c2's pick). If the forced code is the original's, the source is right and only those choices
+differ. **A forced build is never a byte-exact match.** Projects that accept it record the function as
+*c2force-equivalent*: the source, the directive file, and a check that re-runs the forced compile against the
+original. Results so far: Spore (15.00) 15 functions, the x64 game (17.00) 57, Mount & Blade (13.10.3052) 5.
+
+Directives (`C2FORCE` file; `--force KIND:...` on the command line):
+
+    reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name; #k: k-th piece)
+    scratch FUNC tN[#k] REG [keep]  # x86 RegAssign's eax/ecx/edx pick for temp tN (keep: leave the rotation cursor)
+    slot    FUNC VAR OFF            # x86: frame element VAR at OFF, inside the frame c2 already built
+    order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
+
+Workflow:
+
+1. Use it last, on a draft whose instruction count and shape already match (icount, aligned diff with registers
+   masked). It cannot fix a missing instruction, a different block, a frame size or an instruction choice.
+2. Derive, minimize and write the file in one run, with the original's listing and the row's own flags:
+   `uv run tools/c2force.py --c2 BUILD SRC --func DECORATED --asm-vs orig.s --write-directives F.c2force --minimize
+   --keep K -- FLAGS`. x64: `--c2 17.00 --image GAME.exe --va 0xVA --size N` instead of `--asm-vs` (no `--minimize`
+   on x64; its files are 1 to 6 lines). Pass the full decorated name for long C++ names.
+3. Read the report: every directive `applied` or `same`; `bytes: MATCH` (x64) or `forced bdiff 0` (x86); on x64
+   no `NOT SAVED`, no `UNDONE later ... NColPostspill`, no `HIGH-BYTE CONFLICT`. Directives that were refused or not
+   reached are left out of the file (kept as `# dropped` comments).
+4. Not a match yet? The derive is one pass and a forced register can move other values:
+   - derive again on top of what worked: `--directives F.c2force --derive scratch,order` (a second round);
+   - drop the registers: `--derive scratch,order` (Spore 00957710 went from 30 to 103 differing bytes with them);
+   - write directives by hand from `c2sched.py --log K/sched/c2trace.log --all` (region, lex, temps) and
+     `c2trace.py scratch`; the derive misses pairs that no chain names (Spore 00bff010 needed `order 0 12 < 13` added).
+5. Try to remove each directive with a real source edit before recording: `schedwant` levers for `order` (a store
+   pinned through a pointer, `{ int* q = (int*)(p + off); *q = v; }`, gave 4 Spore stock matches), `rasim want` /
+   `realize --from-rasim auto` for `reg`, `realize --c2 17.00 --from-ncol --want-regs VAR=REG` on x64 (plain
+   variable names: `ptr`, not `ptr$1`; found 1 real match in 58). Readable source often removes directives too:
+   returning a struct by value instead of filling an out pointer, a named result struct, a literal instead of a
+   global load (Spore: 2 of 15 became stock matches when rewritten readably).
+6. Replay with `--directives F.c2force` (what a project check runs). The directive names (temps, region and lex
+   numbers) belong to this exact source: any edit to the function can make them stale, so derive again after
+   editing and keep the file next to the source.
+
+What it cannot force (move on, or fix the source): x87 operand / stack order (`order` refuses x87 nodes), an
+`order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have:
+schedwant's `unalias:X`), SIB base/index order, which operand a two-address op overwrites, copy-propagated base
+registers, 13.10's Riscify registers, a slot that needs a new colour or another frame size (`noslot`), and on x64
+stack slots and partial register covers.
+
+Pitfalls: run c2force from the c2scope directory with absolute paths; write directive files from Python or a quoted
+heredoc (`$S5`, `?$vector@` lose their `$` in a shell); take flags from the function's row (one x64 row needed
+`/fp:fast`); judge a match with the project's own comparator as well (c2force's listing diff stops at 40 lines and
+counts padding).
 
 ## Workflow for one function
 
@@ -80,6 +134,8 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
    allocation (`docs/c2/callee.md`), and so do declarations such as `__declspec(noalias)`.
 3. Then registers: `regmap` -> `rasim want` -> apply the cheapest edit -> one compile to confirm.
 4. Then scratch picks, operand order and instruction order, with the tools above.
+   If only those choices are left and no source edit is found, `c2force.py` tells you whether they are the whole
+   difference (section above).
 5. If the model names an edit nobody can write in C++, run `rwsweep` with all families before concluding the
    original used something unusual. Record what was ruled out; it is the most useful thing for the next agent.
 

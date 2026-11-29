@@ -837,9 +837,6 @@ draft: ecx, 79, regdiff 7).
 
 ## `c2force.py`: force a value's register (an oracle, never a match)
 
-*Not in the c2scope release yet: the tool, its doc (c2force.md) and probes are local for now. The tracer's
-forcing code below ships but does nothing without a `C2FORCE` directive file.*
-
 `tools/c2force.py SRC --func F --force reg:VAR=REG [--asm-vs ORIG.s] [--run DRIVER.c]` compiles with ChoosePhysReg's
 pick overridden for VAR when that is legal (class, reserved, byte, avail set), reports each directive as applied /
 refused (why) / not reached, and with `--asm-vs` says whether the forced listing is the original's: "is register

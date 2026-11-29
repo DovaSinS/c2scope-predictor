@@ -1,0 +1,492 @@
+# c2force: force c2's register, slot, scratch-pick and schedule choices, as an oracle (ticket T32, milestones 1 to 4)
+
+`tools/c2force.py` compiles a function with the traced c2 twice: as it is, and with directives that make
+ChoosePhysReg give named values the registers you ask for. The question it answers is **"with these registers
+forced, does the rest of the function match?"** Rules carry **[C]** (read in the code, or seen in a traced compile)
+or **[I]** (inferred).
+
+**Forced output is never a match.** A match is stock cl compiling the source to the original's bytes. A forced
+listing comes from a patched c2 and is an oracle only: it says the forced choices are enough to reach the original's
+code, not that a source exists that makes stock c2 choose them. Every c2force run ends with a note saying so. Do not
+submit or land a forced build as a match.
+
+## Quick start
+
+```sh
+# force i into esi (and see what else moves); check the forced program still computes the same
+uv run tools/c2force.py --c2 15.00 tests/data/c2force/force.c --func sum --force reg:i=esi \
+    --run tests/data/c2force/driver.c
+# the oracle on a near-miss: derive the directives from the original's listing (regmap) and score the result
+uv run tools/c2force.py --c2 15.00 near.cpp --func FUN_00924bd0 --asm-vs 00924bd0.s -- /O2 /MD /Gy /TP /GS-
+uv run tools/c2force.py --hookchk          # offline: every build's decision point in its pristine c2.dll
+# every kind (registers, slots, scratch picks, issue order) derived from retail, the set written to a file to keep
+uv run tools/c2force.py --c2 15.00 near.cpp --func FUN_00fe49e0 --asm-vs 00fe49e0.s --write-directives f.c2force -- ..
+uv run tools/c2force.py --c2 15.00 near.cpp --func FUN_00fe49e0 --asm-vs 00fe49e0.s --directives f.c2force -- ..
+uv run tools/c2force.py --c2 15.00 tests/data/c2force/slots.c --func swap --force slot:a=-4 --force slot:b=-8
+uv run tools/c2force.py --c2 15.00 tests/data/c2force/sched.c --func args --force 'order:0:4<2' --force scratch:t134=edx
+```
+
+Options: `--force reg:VAR=REG` / `slot:VAR=OFF` / `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` (repeatable),
+`--derive KINDS` (with `--asm-vs`, default `reg,slot,scratch,order`; given with `--directives` / `--force` it
+derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
+(the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
+DRIVER.c`, `--keep DIR`, `--c2 BUILD`, and cl arguments after `--`. Compiles run locally (a compile server's
+c2trace.dll may predate the force code).
+
+`--write-directives FILE` is rewritten after the forced compile without the directives that did nothing there
+(refused, or not reached: each keeps c2's own choice, so the forced object is the same without them), which stay in
+the file as `# dropped` comments; a check that requires every directive applied then passes on the file as written.
+`--minimize` (x86, with `--asm-vs` and `--write-directives`, when the forced code is the original's) then leaves out
+every directive the match does not need, one forced compile per trial, and shortens each order chain node by node
+(Spore 00fe49e0: 5 derived lines -> 4, the two chains 4 and 16 nodes -> 2 and 8; replayed, bdiff 0).
+
+## Where the hook sits, per build, and why **[C]**
+
+ChoosePhysReg (regalloc.md section 4) is the only place a Color web gets its register: it computes weights, walks
+`_RegOrders[class]`, keeps the lowest-weight register of the web's avail set (`best`), then writes
+`gr.color = &_RegSym[best]` (+0x10), frees the avail set, records `best` in the blocks' bit vectors (+0x54, +0x40,
++0x44) and gives `best` as a preference to the uncoloured copy partners (`_UpdatePrefsBv`). Color then calls
+UpdateAffectedGlobregs, which removes `gr.color` from every neighbour's avail set. So the one point to change the
+choice is **after the pick loop and before the color write**: everything downstream (block records, partner
+preferences, neighbours' avail sets, RewriteAsReal) then sees the forced register, exactly as if c2 had picked it.
+
+| build | `at` (the hook) | web `gr` | where `best` is (all written) | `_regAvail` | displaced instructions |
+|---|---|---|---|---|---|
+| 14.00.50727.762 | 10b14e1a | `[esp+0x20]` (s8) | ebx, `[esp+0x10]` (s4) | 10d0f9f0 | `mov eax,[esp+0x20]; lea edx,[ebx+ebx*2]` |
+| 15.00.30729.1 | 510671d1 | `[ebp+8]` | `[ebp-4]` | 51255a3c | `mov eax,[ebp-4]; lea ecx,[eax+eax*2]` |
+| 13.10.3077 | 107834a8 | `[esp+0x20]` (s8) | ebx, `[esp+0x10]` (s4) | 108a7b18 | `mov eax,[esp+0x20]; mov edx,[eax+0x20]` |
+| 13.10.3052 | 10785e1a | `[esp+0x20]` (s8) | ebx, `[esp+0x10]` (s4) | 108a7b14 | the same bytes as 3077 |
+
+Each `at` is the join after the loop (the target of the "no register order" branch and the loop's fall-through);
+the displaced instructions run after the DLL wrote the new `best`, so the `lea` that indexes `_RegSym` already reads
+it. 15.00 builds an ebp frame in ChoosePhysReg and keeps `best` only in memory; 14.00 and 13.10 keep it in ebx and
+spill it to `[esp+0x10]` for the code after the block loop. `_regAvail` was read from `CmdAdjustIntRegAvail` (14.00
+10c23320, 15.00 511f8aa0) and from `CmdGetNumIntRegs` on 13.10 (3077 10780718, 3052 10784904: `mov eax,[regAvail+4]`).
+3052's `at` was found by the masked bytes of 3077's (one match). The table is `FORCE14` in c2trace.py and the key
+`force.reg` of `tools/c2builds/<build>.json`.
+
+`c2force.py --hookchk` checks each build offline: at least 5 bytes of whole instructions at `at`, the
+`mov [gr+0x10], reg` (the color write) within the next 12 instructions, and **no byte pattern anywhere in .text**
+that is a rel8 / rel32 jmp, jcc or call into the displaced bytes (a conservative scan: it over-reports). All four
+builds: ok.
+
+## The directive file (C2FORCE)
+
+c2trace.dll reads the file named by the environment variable `C2FORCE` when the trace config has an `fpoint` line
+(c2trace.py writes it, with `set regavail`, whenever C2FORCE is set; c2force.py writes the file for you):
+
+```text
+reg  <FUNC>  <VAR>[#k]  <REG>     # comment
+reg  _sum         i     esi       # FUNC as c2 names it: `_f` (C; `f` matches too), `@f@8`, `?f@@YAHH@Z`
+reg  ?f@@YAHH@Z   k#2   ebx       # #k: only VAR's k-th colouring (a split value's pieces, in pop order)
+```
+
+VAR is the `regs` row name: the symbol's name without one leading `_`, else `t<key>` (temp), `local<key>`,
+`param<key>`, `imm<key>` (c2regs.parse; the DLL computes the same name from the GLOBREG's symbol). REG is
+eax..edi or xmm0..xmm7. The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
+file's text.
+
+Each sighting is a comment line in the trace log (the event parsers skip `#` lines):
+
+```text
+# c2force 0 applied _sum i web 8 gr 1a2b3c #1 eax -> esi avail eax,ecx,edx,ebx,ebp,esi,edi
+# c2force 1 refused _sum a web 5 gr 1a2b80 #1 ebx want eax avail ebx,ebp fl5 c: interferes (...)
+# c2force 3 same ...                           (the compiler's choice already)
+```
+
+A directive with no line was **not reached**: c2force says why from the unforced compile's `regs` report (no web of
+that name; a parameter or local `regs` lists under "not in the table" with its reason; webs that were all spilled or
+deferred; `#k` beyond the number of colourings).
+
+## Legality: what is refused, and how each rule is checked **[C]**
+
+Checked in this order at the hook, against the web being coloured; a refusal keeps c2's own pick.
+
+| reason | check | why it is the right test |
+|---|---|---|
+| `class` | REG's class (int 1..8, XMM 0x54..0x5b) differs from c2's pick's | the pick is always in the web's class |
+| `reserved` | REG is esp, or `_regAvail[REG] == 0` | `_regAvail` is what CmdAdjustIntRegAvail leaves for this function: ebx off when MdmWillUseEbxConservative (aligned frame, some EH), ebp off with a frame pointer (regalloc.md 2.1) |
+| `byte` | GLOBREG fl5 & 0x80 and REG is esi, edi or ebp | the byte flag: the web is used as a byte operand; those registers have no 8-bit form. (c2's avail set already lacks them for such a web, `bytes` below, so this only names the reason) |
+| `interferes` | REG is not in the web's avail SBV (+0x20; 64-bit chunks, 13.10 32-bit) | avail is the initial class set minus each call's kill set, the fixed registers defined in the range and the register of every coloured neighbour (regalloc.md 3.3): exactly the set ChoosePhysReg itself picks from |
+
+Before any of these, the DLL checks that c2's own pick reads as a member of the avail set; if not (wrong offsets
+for a build) it refuses with `layout` and forces nothing. For an `interferes` refusal c2force names the holder from
+the forced compile's `regs` events: the earlier colouring that listed this web as a neighbour and got REG
+(`t132 holds it (pop 2 ...)`), else "no coloured neighbour has it: a call, a shift count, a division or an argument
+register in the web's range" (for eax/ecx/edx) or "a fixed use of REG".
+
+The checks cover correctness, not reachability (ticket risk): a forced choice changes later choices the way a
+real pick would (neighbours lose REG, partners prefer it), but no stock compile may ever make it.
+
+## Validation
+
+**Probes** (`tests/data/c2force/force.c`, `driver.c`; `tests/probes/c2force.py`, 9 checks, run by run_tests on the
+current C2_BUILD). Identical results on **15.00.30729.1, 14.00, 13.10.3077 and 13.10.3052**:
+
+- `sum` (the tracer demo; all weights 0, so the first free register in eax ecx edx esi edi ebx wins): `rasim need
+  reg:i=esi` finds **no source edit** (76 single edits and 2,850 pairs tried; only the abstract `after:i:t` and
+  `pref:i:esi`). Forced `i=esi`: **applied**. The listing is the unforced one instruction for instruction (28 -> 28)
+  with exactly this renaming: i eax -> esi, t132 (a[i]) ecx -> eax, s edx -> ecx, t esi -> edx; n edi, a ebx and
+  the `a[i]*k` temp in ebp unchanged; `push esi`/`pop esi` stay (esi still used). That is the cascade rasim predicted
+  for `pref:i:esi` ("also moves: s edx->ecx, t esi->edx, t132 ecx->eax"): a downstream test of the model (ticket
+  use 3). Same directives in one run: `a=eax` refused **interferes** (t132 holds eax, pop 2), `n=xmm0` refused
+  **class**, `t=esp` refused **reserved**, `k=ebx` **not reached** (k's record was retired after pop 5), `zz=ebx`
+  **not reached** (no such web).
+- `bytes`: `c` (a byte stored with `mov byte ptr`) `=esi` refused **byte** (fl5 0x8c; its avail is eax, edx, ebx).
+  `c=ebx` **applied**: bl holds c, the loop gains `mov al, bl` before and `mov bl, al` after `imul dl` (al is
+  imul's fixed operand) and `push ebx`/`pop ebx` (19 -> 23 instructions). Correct code, only longer.
+- `across`: `x` lives across two calls: `x=eax` refused **interferes**, no coloured neighbour (the call's clobber).
+  With `/Oy-`, `y=ebp` refused **reserved** (the frame pointer).
+- **Run-time equality**: for `sum i=esi` and `bytes c=ebx` the unforced and the forced objects are each linked with
+  `driver.c` (stock cl and link of the same build) and run under wine: the 28 output lines (sum over 18 inputs with
+  the global it writes, bytes over 5 lengths, across over 5 inputs) are equal, on all four builds.
+
+**Real cases: is register choice the only difference?** The Spore rows of the lifter's static benchmark that
+diffclass calls `regalloc` (same instructions, only registers differ; `work/lbench/spore/sb_nga_spore_o2_v2`, cl
+15.00, 10 rows), each against retail's code (capstone of SporeApp's bytes), directives derived by regmap:
+
+| VA | bytes | unforced bdiff | forced | oracle |
+|---|---|---|---|---|
+| 00924bd0 | 129 | 16 | `t1009=ebx` applied, `t219=edi` (already) | **bdiff 0: register choice is the only difference** |
+| 00bf70b0 | 148 | 10 | `self=ebp` applied, `t1014=ebx` (already) | **bdiff 0** |
+| 00fa5490 | 227 | 58 | `t1047=edi`, `t1017=edi` applied, 3 already | **bdiff 0** |
+| 00bc17a0 | 130 | 16 | `t1006=edi` applied, `t1003=esi` (already) | 10: `a8` has mixed votes (not derived) and two RewriteAsReal temps differ |
+| 00700ff0 | 81 | 6 | `a4=eax` applied | 34: the forced choice moved t1000 / t1018 the wrong way (t1000's votes are mixed): a second cause |
+| 006a2c50, 007c55d0, 007d1140, 00a4a220, 0101b0f0 | | 2..12 | nothing derived | every differing value is a scratch pick (RegAssign rotation) or mixed: outside Color, so outside M1 |
+
+So three of ten are now known to need only a register-choice change in Color (the inverse search, rasim
+`need`/`want` on their snapshots, is the next step for each: for 00bf70b0 `rasim need reg:self=ebp reg:t1014=ebx`
+lists source edits, e.g. `ref:a4:5` or `drop:self:1`, no other register moving; for 00924bd0 `need reg:t1009=ebx
+reg:t219=edi` finds no single or paired source edit, only `before:t219:t1009` (a priority gap of 9) and
+`pref:` / `noreg:` changes), two have a further cause, and five are scratch-pick
+differences (`c2trace.py scratch --phase`, `rasim scratch`). Spore 0x00d473e0 (the ticket's first use, matched by
+hand since with a named local) is also a scratch-pick case: the variant without the named local differs only in
+scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spore/` (batch.sh, batch.out).
+
+## Limits
+
+- `reg`: integer and XMM webs coloured by ChoosePhysReg only (scratch picks: `scratch` below). Riscify (13.10) and x87
+  (FPColor on 13.10, the stack mapping elsewhere) are not forced; a regmap WANTS row for such a value is
+  listed as skipped with its phase.
+- `--asm-vs` without directives takes regmap's single-register WANTS rows and does not iterate: a forced choice can
+  move other values (00700ff0), and a second round (regmap on the forced compile) is not run.
+- Directives are keyed by name; a name shared by several webs applies to each (use `#k`).
+- Forcing changes only the choice: priorities, splits and spills were decided before, so a forced compile can be a
+  state no stock compile reaches (correct code, as the run checks show, but not proof of a source).
+
+## Slots (milestone 2): `slot FUNC VAR OFF`
+
+`--force slot:VAR=OFF` or a file line `slot FUNC VAR OFF` moves frame element VAR to offset OFF after the stack packer
+has placed every element. VAR is the listing's name (`_x$802`, `$T815`, `tv12`), a stem (`x`, `_x`, `_x$`: the scope
+number left out; ambiguous stems are refused) or `@IDX` (the element number, SYM+0x3c). OFF is in the listing's
+`name$ = N` coordinates, the `offset` column of `c2trace.py slots`. The frame size and every other slot stay as
+the packer made them: a move only re-uses bytes the frame already has.
+
+**Where, per build, and why [C].** ColorStackElements' exit, after the offset loop and (14.00, 15.00)
+`FixOffsetsForEbpAdj`, so the offsets read and written are the final ones (13.10 applies the EBP adjustment inside
+the loop). Nothing reads an element's offset before this point; every later reader (the encoder, `StkGetOverlayedSyms`,
+`ItfSymsPartialInterf`'s offset compare after `_PostStackPack`) sees the forced one. Table key `force.slot`
+(14.00: `FORCE14["slot"]` in c2trace.py):
+
+| build | `at` | displaced | globals (elements, num2sym, LiveOnDef, colours, count, FUNC, overlays) |
+|---|---|---|---|
+| 14.00 | 10beb703 | `pop edi; pop esi; pop ebp; pop ebx; add esp,0x2c` | 10d0faac 10d0faa4 10d0faa0 10d0fa9c 10d0fa98 10d0d700 10d0dd38 |
+| 15.00 | 5113a0dc | `pop edi; pop esi; pop ebx; mov esp,ebp; pop ebp` | 51255af8 51255af0 51255aec 51255ae8 51255ae4 51253cf4 51254334 |
+| 13.10.3077 | 10790f31 | `pop edi; pop esi; pop ebp; pop ebx; add esp,0x28` | 108a78a0 108a7898 108a7894 108a7890 108a788c 108a9128 108ac144 |
+| 13.10.3052 | 1079d5c5 | the same bytes | 3077's minus 4; overlays 108ac140 |
+
+An element's offset is SYM+0x28 for a temp (kind 3), SSR+0x18 for an auto or a parameter (frame.md 4.8). FUNC
+fields: alignment cap +0x48 (13.10 +0x3c), flags +0xac / 15.00 +0xb0 / 13.10 +0x8c (alloca 0x100, 13.10 0x80; GS
+copies 1), no-home byte +0x52 (13.10 +0x46), cookie SSR +0x5c (13.10 +0x50), read off the packer's own tests
+(14.00 10beb14b..10beb16a, 15.00 51139ad4..51139b71, 3077 10790d16). `c2force.py --hookchk` checks each `at` (whole
+instructions, `ret 8` within 8 instructions, no branch into the displaced bytes; a byte pattern inside another
+instruction of the same function is not counted).
+
+**Legality, checked in this order [C].** The directives of one function are a target layout and are checked as a
+whole: each move passes its own tests, then every candidate is checked against every other element at its *final*
+offset (the other candidates moved), failures are dropped and the rest re-checked until none fails. So two live
+elements can swap slots.
+
+| reason | check | why |
+|---|---|---|
+| `missing` / `ambiguous` / `duplicate` | no element of that name (the refusal lists them) / several / a second directive for it | |
+| `param` | VAR is a parameter (kind 5) | its home is the calling convention's |
+| `gs` | any colour has a GS level (+0x18) | /GS buffers must stay next to the cookie; not checked, so refused |
+| `layout` | VAR's own range is in no overlay as read | wrong offsets for a build: nothing is forced |
+| `align` | OFF % min(1 << (SYM+0x2c − 1), FUNC cap or 4) | the packer's own alignment for the element (frame.md 4.6) |
+| `noslot` | no colour slot (overlay range) holds [OFF, OFF+size) | the frame would have to grow, or the range straddles two slots |
+| `param-home` | the range meets a parameter's home and FUNC has a cookie, GS copies, alloca or the no-home bit | the cases where the packer offers no homes (frame.md 4.5) |
+| `shared` | another auto with the same SSR overlaps | the two are one storage record |
+| `overlap` | an element X whose final range meets OFF's: X ∈ LiveOnDef[VAR] or VAR ∈ LiveOnDef[X], or either never shares (SYM.fl6 & 4) | c2's own conflict test (frame.md 4.3), read from the full LiveOnDef sets (not the trace's 12 nodes) |
+
+**Keeping the rest of c2 right.** Two passes after packing ask "which symbols share a slot": the scheduler's DAG and
+the alias test go through `StkGetOverlayedSyms` (the overlay list, one per colour: offset, size, member list) for
+address-taken symbols, and `ItfSymsPartialInterf` compares frame offsets for direct stack symbols [C 14.00
+10b1c0c5, 10b72534]. So an applied move also takes VAR out of its old overlay's list and appends it to the list of
+the slot it moves into (at the tail: `StkUpdateOverlayOffsets` re-reads an overlay's offset from its first member);
+an overlay none of whose members still sits in it gets size 0, so it can never be returned for another symbol. On
+13.10 the lists hold only address-taken members (3077 10790ec7), and the same rule is followed.
+
+Log lines: `# c2force N applied FUNC NAME elem E size S OLD -> NEW slot BASE SIZE`, `... same ...`, `... refused
+FUNC NAME elem E size S OLD want NEW: why`.
+
+## Scratch picks: `scratch FUNC tN[#k] REG [keep]`
+
+M1 left registers outside Color unforced; five of the ten Spore `regalloc` rows differ only in scratch picks
+(RegAssign, regalloc.md section 6), so this knob forces them. `--force scratch:tN=REG` (`tN#k`: the temp's k-th pick;
+`:keep` for `keep`). tN is the temp as RegAssign sees it (SYM+0x1c: `c2trace.py scratch --export`'s `tmp`; the IL
+text of the pick can name another temp, "[temp t69 in the final code]").
+
+**Where and how [C].** RegAssign's preference test, after the preference is derived and before the cursor is read
+(14.00 10bda895 `mov eax,[ebp+0x30]`, 15.00 51128987 `[edi+0x30]`, 3077 10775b1a and 3052 10794e8a `[edx+0x30]`).
+The DLL makes REG the temp's preferred register (SYM+0x30 = &_RegSym[REG]) only when RegAssign's own preference test
+will take it, so RegAssign itself makes the pick: REG is not esp and in regAvail (`reserved`), `_RegMap[REG]` is
+free (`busy`, naming the holder), not esi / edi / ebp for a byte temp (`byte`), the temp is not in
+`_BvConflicts[REG]` (`conflict`: REG is defined bare, clobbered by a call, or holds a value whose last use comes
+while the temp lives, regalloc.md 6.2), and the temp is an integer one (`class`). A preference pick does not move
+the cursor; unless `keep`, a forced eax / ecx / edx also sets `_NextIntPos` to the entry after REG, which is what a
+rotation pick of REG leaves, so the later rotation picks run in the phase the original has. Table key
+`force.scratch` (tmp / leaf locations, _RegMap, regAvail, _BvConflicts, _RegSym, _NextIntPos, _IntPhysRegs).
+
+## Schedule (milestone 4): `order FUNC R L1 < L2 [< ...]`
+
+`--force order:R:L1<L2<L3` or a file line `order FUNC R L1 < L2 < L3`: in scheduling region R of FUNC the DAG nodes of
+lexical index L1, L2, L3 issue in that order wherever the dependence graph allows. Names: R is c2sched.py's region
+number (the R-th `SchSchedGraph` call of the function, 0-based; the DLL counts the same calls), L the node's `lex`
+(DAGNODE +0x3a, 13.10 +0x36): both deterministic for one source and compiler, both printed by `c2sched.py` and
+`schedwant.py`. They are not stable across source edits; `--asm-vs` derives them afresh from the original's listing
+on every run (below), which is the stable form: what is checked in is the source plus the original.
+
+**Where, per build, and why [C].** In `SchSelectInstrs`, the point where the walk of the ready list has chosen node
+B (edi) — its unit, busy and earliest-cycle tests passed — just before B is unlinked from the ready list and
+issued (14.00 10c72378, 15.00 511da323, 3077 107b520c, 3052 107886ce). A second point in `SchSchedGraph`, after the
+region's entry / exit nodes are stored (14.00 10c720f6, 15.00 511da06c, 3077 107b5357, 3052 1078893e), counts regions.
+If a chain through B has an earlier node X that is not issued (DAGNODE flags & 0x10) and is in the ready list
+(every predecessor issued, or only breakable ones left: c2's own notion of ready), the DLL replaces edi with X (the
+earliest such X): the unlink, the issue bookkeeping, `SchmdBreakDep` for its breakable predecessors and the
+successors' readiness then run for X exactly as for any pick. B stays ready. Table key `force.sched` (pick, region,
+ready head, entry, exit, lex / unit / flags offsets).
+
+**Legality [C].** Correctness is the DAG's: a node is only ever issued when ready, so every true, anti, output,
+memory, volatile and control edge holds; a pair the DAG orders the other way can never be forced and is reported
+`not-ready` with the unissued predecessors it waits on. Refused also: `x87` (either node is an x87 instruction,
+unit 2: the FP stack order and `SchmdBadForFPSch` are not re-checked), `missing` (no node of that lex in the
+region), `passed` (X was ready but another chain's forced pick or an x87 refusal issued first). Every issue in a
+region with directives is logged (`# c2force pick FUNC R lex`), and c2force reports per chain how many pairs hold
+in the order that came out: applied, PARTLY (with each refused pair and why) or REFUSED.
+
+## Deriving from the original (`--asm-vs`), in one run
+
+With `--asm-vs ORIG.s` and no directives, c2force derives every kind (`--derive reg,slot,scratch,order`), each on a
+compile that already has the earlier kinds forced: registers from regmap (as M1), slots from c2slots' alignment with
+the original (`orig_map`: the original's offset per element, in our coordinates; split votes not used), scratch
+picks from c2scratch (`orig_regs`: the original's register at each pick's aligned instruction), and issue orders from
+schedwant (the original's order per region, placed through our listing; the chain is the wanted order without the
+unchanged ends). It prints every derived directive (the file to keep beside the source) and scores the forced
+listing against the original.
+
+## Validation (M2, M4, scratch)
+
+**Probes** (`tests/data/c2force/slots.c` + `slotdrv.c`, `sched.c` + `scheddrv.c`; `tests/probes/c2force.py`, 21
+checks with M1's): identical on 15.00, 14.00, 13.10.3077 and 13.10.3052.
+
+- slots: `apart` x (dead before `a` is live) into `a`'s slot applied, the parameter refused `param`, `zz`
+  `missing`; `live` x (read after the call that fills it, so in every later call's points-at set) refused
+  `overlap`, at a misaligned offset `align`, outside every slot `noslot`; `unsafe` x into a cdecl parameter's home
+  (the parameter only a call argument: never shares) refused `overlap`; `gsbuf /GS` refused `gs`; `swap` two live
+  locals swap slots (both applied as one layout), one alone refused `overlap`.
+- schedule: `args` the `[p+4]` load before the `[p+8]` one applied; `mov eax,[eax]` before them refused not-ready
+  (it overwrites the eax lex 2 reads); `stores` gx's store before gy's applied; the `*p` load before gx's store
+  refused (memory edge: p may point at gx); region 3 not reached; `fp` an integer load before an x87 `fld` refused
+  `x87`; a chain 4<6<2 PARTLY.
+- scratch: `shl` the temp alive while ecx holds the shift count: `=ecx` refused `conflict`, `=ebx` applied; `args`
+  the first load's temp into edx applied (cursor moved), the second into eax refused `busy`; a missing temp not
+  reached.
+- **Run-time equality**: every applied case above (`apart`, `swap`, `args`, `stores`, `shl` with ebx, `args` with
+  edx) linked with its driver and run under wine prints what the unforced build prints, on all four builds.
+
+**Real cases: which choices are the only difference?** Every Spore row of the lifter's static benchmark
+(`work/lbench/spore/sb_nga_spore_o2_v2`, cl 15.00) that diffclass calls `schedule` (67), `frame` (4) or `regalloc`
+(7), plus M1's 00700ff0: 79 rows, each with every kind derived from retail's code (`--asm-vs`, capstone of
+SporeApp's bytes) and the forced object scored against retail's bytes by `lbench.score` (spore-decomp's CI rule: the
+corpus mask, relocations masked). Batch: `work/scratch/c2force/spore2/batch.py` (all.jsonl, out/*.txt).
+
+| class | rows | bytes MATCH when forced | the choices that were forced in the matches |
+|---|---|---|---|
+| schedule | 67 | **21** | order only 9; registers only 3; scratch only 2; order + registers 3; order + scratch 3; registers + scratch 1 |
+| frame | 4 | **2** (00672b50 order, 00b51e80 scratch) | the other two differ in frame size and an extra store: not a slot choice |
+| regalloc | 7 | **6** | registers 2 (00924bd0, 00fa5490, as M1); scratch 4 (006a2c50, 007c55d0, 007d1140, 0101b0f0: M1's "outside Color" rows) |
+| 00700ff0 (M1) | 1 | 0 | the derived registers move other values (as M1 found); worse, 3 -> 55 |
+
+So **29 of 79** reach a byte match with the forced choices (M1 alone: 3 of 10 regalloc rows). The matches:
+0060c6d0 00672b50 006a2c50 007c55d0 007d1140 00924bd0 009577b0 009695d0 00a70df0 00b51e80 00bc54f0 00bfe450 00bff010
+00c7cde0 00dd0180 00de6f20 00df9be0 00e00970 00e186d0 00e19590 00ec4980 00ec9250 00f962b0 00fa5490 00fe49e0 0101b0f0
+01053240 0109b3e0 01204c60. No match needed a slot move: slot directives were derived for one row only (008389f0),
+and of the frame rows the two left need a larger frame (a different object size or a store more), which a slot
+move cannot give. Rows a register directive made worse (00957710 30 -> 103 bytes, 00700ff0, 00bc4630): a forced
+register moves other values, and the derived registers do not iterate. `--write-directives FILE` writes the set it
+used; `--directives FILE` reproduces the same forced object (00fe49e0: 3 scratch + 2 order lines, bdiff 0 both
+ways): that file, the source and retail are all a CI check needs.
+
+**Limits (M2, M4, scratch).** Slots: only moves into bytes the frame already has (no new colour, no frame-size
+change: the colour form `slot VAR new` / `with OTHER` at colorElemental is not built); not in /GS-buffer functions.
+Schedule: integer nodes only (x87 refused); names are region / lex numbers of the current compile, derived afresh
+from the original by `--asm-vs` (no address-in-the-original form in the file yet). Scratch: integer temps; the
+funclet runs share the function's `#k` count. Derivation is one pass per kind (no second round on the forced
+compile).
+
+## x64: cl 17.00 NColor (milestone 3)
+
+`c2force.py --c2 17.00` forces the register **NColor** (ncolor.md; ncolsim is the model) gives a candidate's region.
+Same directive file and report as on x86; the differences are the decision point, the names, the legality tests and
+the callee-saved bookkeeping, all below.
+
+```sh
+# force s into rbx (callee-saved, so the prologue and the unwind data change) and check the program
+uv run tools/c2force.py --c2 17.00 tests/data/c2force/force64.cpp --func sum64 --force reg:s=rbx \
+    --run tests/data/c2force/driver64.cpp -- /EHsc
+# the oracle on a near-miss: directives derived from the original's bytes, written to a file to check in
+uv run tools/c2force.py --c2 17.00 lifted.cpp --func FUN_<va> --image GAME.exe --va 0x<va> --size N \
+    --write-directives FUN_<va>.c2force -- /Gy /W0 /GS-
+uv run tools/c2force.py --c2 17.00 lifted.cpp --func FUN_<va> --directives FUN_<va>.c2force --image GAME.exe ...
+uv run tools/c2force.py --hookchk 17.00
+```
+
+Options as on x86, plus `--image EXE --va VA [--size N]` (the original's bytes: x64check's compare, relocations
+resolved, and x64metrics' edits / shape / mapcost), `--asm-vs FILE` (an original listing, rows `+0x0000  mnem ops`),
+`--max-compiles N` (the derive search, 30), `--write-directives FILE`. `--run` links with stock cl 17.00 x64 and an
+x64 `kernel32.lib` made once from wine's x86_64 kernel32.dll exports (`work/c2force64/lib`; the staged SDK has none)
+and runs under wine.
+
+### The decision point and why it is the one **[C]**
+
+Every NColor region gets its register from one call: NColProcessCandidateRegion's `call NColDeterminePhysregAvail`
+(0x1006874c; the only call site; the recalc path joins it at 0x1006872d). DPA returns the physreg SYM (preferences,
+then the order walk with its fallbacks A / B / C, then NColBestCoverage) and writes fullCover. Everything that makes
+the choice *count* comes after it in PCR and later passes: the recalc / fold cost checks, the region's window
+(R+0x2c / +0x30), its loads, `R+0x1c = P` (0x1006887b), NColUpdateRegisterUsage cutting P and every alias out of
+the availability lists (so later candidates see the register taken; the callee-saved benefit goes to f6d0 for
+Postspill), NColRewriteCandidate marking P used (P+9 |= 0x10), and after NColor the prologue, the saves and the unwind
+codes. So the hook is **right after DPA returns, before PCR reads the result**: 17.00 `1006875b`, displacing
+`mov [esp+0x18], ecx; mov [esi+0x34], 0x7fffffff` (11 bytes; 0x10068751 is c2ncol's FIRST probe, which displaces
+0x10068751..0x10068756). There: ecx = P (0 = none), eax = fullCover, edi = L, esi = R, ebx = the region's useable
+BV, [esp+0x38] / [esp+0x3c] = the region's first / last tuple, [esp+0x4c] = fullCover. A forced directive sets ecx to
+the forced physreg SYM and eax and [esp+0x4c] to 1: PCR then takes the full-cover path exactly as if DPA had found
+that register first. (The final store 0x10068877 would be too late: the loads and the fold decision were made for
+c2's pick, and a partial pick has already been cut by NColSeparateProcessedRegion.)
+
+Table: `force.reg` of `tools/c2builds/17.00.61030-x64.json` (kind `ncol`: at, the locations above, DPA, PCR's
+range, NColFindFirstOverlappingAvailRegion 100c9120, NColDetermineCovered 1018f620, RegAttrib 10001a40, the TLS
+offsets of the physreg table 0x113f4 and of the qword int initial set 0x11970). The cfg line is `fpoint64`.
+`--hookchk 17.00`: a `call DPA` just before `at`, >= 5 bytes of whole instructions, no rel8 / rel32 branch into the
+displaced bytes (inside PCR only instruction starts of the linear decode count: the byte scan alone flags the
+`74 24` of `push [esp+0x38]`), and both called functions begin `push ebp; mov ebp, esp`. ok.
+
+### Directives
+
+`reg FUNC VAR[#k] REG`. FUNC is c2's name (`sum64` for extern "C", `?f@@YAHH@Z`). VAR is the c2ncol row name:
+`i$1` (a variable's lifetime), `t327` (a temporary), `s9` (a symbol without a name); `i` matches every `i$N`.
+`#k`: the candidate's k-th region in processing order (the k-th DPA call for it; a region folded afterwards still
+counts). REG is rax..r15 or xmm0..xmm15 and stands for its whole family: the DLL takes the register of the pick's
+width or view (rbx for a dword candidate is ebx, xmm3 for a double is fxmm3l). The first matching directive applies
+to a region. Logged as on x86 plus the region: `# c2force <n> applied|same|refused <func> <var> web <lifetime>
+gr <L> #<k> <had> -> <reg> avail <useable> tup <first> <last>[: why]`.
+
+### Legality: what is refused **[C]**
+
+In this order; a refusal keeps DPA's result.
+
+| reason | check | why it is the right test |
+|---|---|---|
+| `noreg` | DPA returned 0 | no register covers any appearance (the region is folded / replaced by memory next); nothing to replace |
+| `class` | REG's class differs from the pick's family (int 1..64, xmm-family 112..351) | the pick is in the candidate's class |
+| `reserved` | rsp, RegAttrib bit 1, or REG not in the function's qword int set (TLS+0x11970) | NColMdPerFuncInit takes rbp out of the initial sets when it is the frame pointer (_alloca, a large frame) |
+| `trimmed` | REG not in the region's useable BV (ebx at the hook) | NColDeterminePhysregUseable's set: the initial set minus NColMdTrimUseableRegisters (r13 in funclets / with a dynamically aligned frame) |
+| `interferes` | `NColFindFirstOverlappingAvailRegion(P, first, last)` and `NColDetermineCovered(R.ranges, r, L, P)`, called from the hook | c2's own full-cover test (the one DPA's preference pass makes): every range of the region inside one available range of P, with the boundary tests at a range's ends (a tuple naming P as source / destination there). Unavailable = a call's clobber, a fixed register (argument, return, shift count, division), a REGSET, or a candidate allocated before |
+
+`layout` guards the build offsets, as M1's check does: before anything else c2's pick must be the physreg table entry of its own number and a member of the useable set as read, and the forced physreg's number must read back; else nothing is forced. For `interferes` c2force names the
+earlier candidate whose region holds the register over the range, else "a call's clobber, an argument / return
+register or a fixed operand" (volatile registers) or "a fixed use".
+
+Not refused because they are only preferences: anti-preferences (r12 / rbp / r13 as a base need a SIB byte or a
+disp8), the preference windows of other lifetimes (fallback B), a scratch register freed too recently (fallback C),
+callee-saved before scratch (the order). A register that covers only part of the region is refused (`interferes`):
+forcing a partial cover (a split chosen by NColBestCoverage) is not supported.
+
+**Byte registers.** All 16 GPRs have a byte form with REX (spl bpl sil dil r8b..r15b are 53..64 in the byte family);
+NColor never allocates ah..dh (no order list or initial set has 65..68), so the only conflict would be a fixed ah
+(lahf / sahf, an 8-bit div) in the same instruction as a forced REX byte register. c2force scans c2's own listing
+for an instruction naming ah/bh/ch/dh together with spl..dil / r8..r15 (`HIGH-BYTE CONFLICT`); none seen.
+
+**Callee-saved registers, prologue and unwind [C, measured].** c2 decides the saves after register allocation from
+the registers the rewritten code uses (NColRewriteCandidate's P+9 |= 0x10), and the emitter writes the prologue and
+the UNWIND_INFO from them; it also shrink-wraps saves into chained .pdata fragments (tests/data/ncol/sum.c forced:
+5 fragments). So a forced callee-saved register is saved, restored and described with no help, and c2force checks
+it on every forced compile instead of trusting it: every callee-saved register the forced code names (any width)
+must be saved by a UWOP_PUSH_NONVOL / SAVE_NONVOL(_FAR) / SAVE_XMM128(_FAR) of one of the function's fragments (or be
+its frame register), else `NOT SAVED` (the forced object is then wrong and must not be used). Measured: sum64 saves
+nothing, forced s=rbx saves rbx (`mov [rsp+8], rbx` + its unwind code); keep64 rbx,rdi -> r12,rbx; frame64
+rbp,rbx,rdi,rsi -> r13,rbp,rbx,rdi; every real case below: nothing missing. One callee-saved effect is c2's own and
+is reported, not refused: **NColPostspill** gives a callee-saved register back when the regions that use it earned
+less than 3 (only recalculable regions have a finite benefit); the directive then reads `applied ... UNDONE later:
+final <regs> (given back by NColPostspill)`.
+
+### Validation (x64)
+
+**Probes** (`tests/data/c2force/force64.cpp`, `driver64.cpp`; `tests/probes/c2force64.py`, 9 checks, run by
+`run_tests` under C2_BUILD=17.00 through `c2force_x64_tests`):
+
+- `sum64` (a leaf: every value in a scratch register): `s=rbx` **applied** (r9d -> ebx); `realize --c2 17.00
+  --from-ncol --want-regs s=rbx` says **NOT FOUND** (no single or paired appearance / order edit of ncolsim gives it),
+  so this forced state is out of reach of source edits. `t=rcx` applied, `n=rsp` **reserved**, `k=xmm0` **class**,
+  `zz` **not reached** (no such candidate). The others move as later candidates do when a register is taken
+  (a$1 rcx -> r9, t240 r11 -> r10). Unforced saves nothing; forced saves rbx (prologue and unwind).
+- The derive path, without game data: the forced object's listing as "the original" (`--asm-vs`); the search
+  from the unforced source finds `s$1=rbx t$1=rcx` again (its first, all-at-once trial also names a$1 and t240,
+  which then get those registers anyway: `same`) and reaches edits 0.
+- `across64`: `x=r10` **interferes**, no candidate holds it (the calls' clobber); `y=rbx` **interferes**, `r$1 holds
+  ebx over a..e` (processed first).
+- `frame64` (_alloca): `p=rbp` **reserved** (the frame pointer; useable lists no rbp).
+- `keep64`: v lives across a call that may throw: rbx -> r12 **applied**, the prologue and unwind data save r12
+  instead of rdi.
+- **Run-time equality**: unforced and forced objects linked with driver64.cpp and run under wine print the same 35
+  lines (sum64 over 14 lengths with the global it writes, across64, frame64, keep64 with a callback that throws on
+  odd values, caught by keep64's caller: the exception unwinds through the forced keep64 and its forced saves).
+- Determinism: two uncached forced compiles of the same directive file give the same code bytes (only .debug$S's
+  timestamp differs); the compile cache keys on the directive file's text.
+
+**`trimmed` has no probe**: an `__declspec(align(32))` local makes an rbp frame but not FUNC+0x84 != +0x80, so r13
+stays useable (align64 in force64.cpp: `a=r13` applied).
+
+**Real cases.** The x64 lifter's bench rows (lbench64) whose code is already right and whose registers or slots
+are not (x64metrics shape 0, mapcost > 0): **224** rows of a retail x64 game built with cl 17.00 (the rows, their
+addresses and the per-row results stay in work/, not here). Each row's function is lifted again (lift2il64's first
+four variants), compiled with the traced 17.00 under the row's flags, the closest variant kept, and the directives
+derived from the original's bytes by the search (`--image`), at most 30 forced compiles per function; the score is
+x64check's byte compare with relocations resolved.
+
+| outcome | rows |
+|---|---|
+| a register pair differs (regpairs not the identity) | 123 |
+| ... **forced to 0 differences: bytes equal** | **59** (1..6 directives, most 2..3; 55 of them change the callee-saved saves) |
+| ... closer, not equal (median 22 -> 6 edits; 53 with fewer differing bytes, 10 with a shape difference left) | 60 |
+| ... no move brings it closer | 4 |
+| only stack slots differ (the register map is the identity): M2's | 101 |
+
+So for 59 of the 123 register-differing functions NColor's register choice is the **only** difference: the
+inverse search (realize --from-ncol, ncolsim want) has a precise target. The residuals keep a second cause: most
+often the slots (the remaining mapcost with an identity register map), sometimes a refusal that shows the original's
+lifetimes differ from ours (one: the original keeps a value in rdx over the range where our a0 still holds it,
+`interferes`, so no choice in our lifetime structure gives it). Unwind check: no forced object of the 224 names a
+callee-saved register its unwind data does not save. Files: in work/ (batch.py, results.json; not published).
+
+### Limits (x64)
+
+- One choice per region: the register of a region DPA returned. Partial covers (NColBestCoverage's split), the
+  window stealing of NColTryToImproveAllocation, NColMakePhysregAvail's forced spills and the regions that get no
+  register are not forced; nor are values NColor never sees (fixed / pre-assigned registers of the IL, the
+  emitter's scratch registers).
+- The derive search is greedy (one move at a time on top of the kept ones, all moves together first); two moves that
+  only help together and that refuse alone are found only by the all-at-once trial.
+- The x64 stack frame (slots) is M2's: a residual whose register map is the identity but whose mapcost is not 0
+  is a slot difference, outside this milestone.

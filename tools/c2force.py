@@ -1,0 +1,1639 @@
+#!/usr/bin/env python3
+"""c2force: compile with c2's register choices forced, as an oracle.  Doc: docs/c2/c2force.md (ticket T32)
+
+usage: c2force.py --hookchk [BUILD..]     offline: check each build's decision point in its pristine c2.dll
+       c2force.py SRC --func F [--force reg:VAR=REG ...] [--directives FILE] [--asm-vs ORIG.s [--asm-func DEC]]
+                  [--run DRIVER.c] [--keep DIR] [--c2 BUILD] [-- <cl args>]
+
+Compiles SRC twice with the traced c2 (tools/c2trace.py): as it is, and with directives that make ChoosePhysReg
+give VAR the register REG (docs/c2/regalloc.md section 4) when that is legal. VAR is a `regs` row name (`i`, `this`,
+`t132`, `local386`, `imm0`); `VAR#k` names VAR's k-th colouring only (a split variable's pieces, in pop order).
+A directive is refused, with the reason, and the compiler's own choice kept, when REG is
+  class       another register class than the web's (an XMM register for an int value, or the other way round)
+  reserved    esp, or a register the function cannot use (_regAvail: ebx for an aligned frame / EH, ebp as the
+              frame pointer)
+  byte        the web needs a byte register (GLOBREG fl5 & 0x80) and REG has none (esi, edi, ebp)
+  interferes  REG is not in the web's avail set: a coloured neighbour, a call's clobber or a fixed register has it
+Every directive is reported as applied (with each colouring it changed), same (the compiler's choice already),
+refused (why), or not reached (no colouring of VAR in F: the reason from `regs`).
+
+--asm-vs ORIG.s     also score both listings against the original (tsweep bdiff / rdiff) and show where the forced
+                    one still differs. Without --force / --directives the directives are derived from the original:
+                    regmap's WANTS rows (int and XMM) for the values Color colours.
+--run DRIVER.c      link the unforced and the forced object each with DRIVER.c (stock cl, main() prints results)
+                    and run both: the outputs must be equal (the forced code is still correct code)
+--directives FILE   more directives, the C2FORCE format: `reg FUNC VAR REG` (FUNC as c2 names it: `_f` / `?f@@..`)
+
+Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
+source exists for them. Do not submit or land it as a match.
+"""
+import argparse, collections, difflib, os, re, subprocess, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import c2trace, c2regs, tsweep, msvc
+
+NOTE = ("NOTE: forced output is an oracle, not a match. The forced listing was made by a patched c2 and must never be "
+        "submitted or landed as a match; a match is stock cl compiling the source to the original's bytes.")
+REGS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"] + ["xmm%d" % k for k in range(8)]
+LINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) (\S+) web ([0-9a-f]+) gr ([0-9a-f]+) #(\d+) (\S+) "
+                  r"(?:-> (\S+) |want (\S+) )?avail (\S+)(?: fl5 [0-9a-f]+: (.*))?$")
+
+
+def parse_force(text):
+    """reg:VAR=REG -> (VAR, REG)."""
+    m = re.fullmatch(r"reg:([^=\s]+)=(\w+)", text)
+    if not m or m.group(2) not in REGS:
+        sys.exit("c2force: --force %r: want reg:VAR=REG (REG one of %s)" % (text, " ".join(REGS)))
+    return m.group(1), m.group(2)
+
+
+def read_directives(path):
+    out = []
+    for ln in open(path):
+        ln = re.sub(r"\s#.*", "", ln).strip()
+        if not ln or ln.startswith("#"):
+            continue
+        f = ln.split()
+        if f[0] in ("slot", "order", "scratch"):         # read_more (T32 M2, M4)
+            continue
+        if f[0] != "reg" or len(f) != 4:
+            sys.exit("c2force: %s: %r: want `reg FUNC VAR REG`, `slot FUNC VAR OFF` or `order ...`" % (path, ln))
+        out.append((f[1], f[2], f[3]))
+    return out
+
+
+def force_log(log):
+    """{directive index: [event dict]} from the `# c2force` lines of a trace log, and the directive list echoed."""
+    ev, echo = collections.defaultdict(list), {}
+    for ln in log.splitlines():
+        if not ln.startswith("# c2force "):
+            continue
+        m = LINE.match(ln)
+        if m:
+            k, what, fn, var, web, gr, nth, had, to, want, av, why = m.groups()
+            ev[int(k)].append(dict(what=what, func=fn, var=var, web=int(web, 16), gr=int(gr, 16), nth=int(nth), had=had,
+                                   want=to or want or had, avail=av.split(","), why=why))
+            continue
+        f = ln.split()
+        if len(f) > 3 and f[3] in ("directive", "unsupported", "bad"):
+            echo[int(f[2])] = f[3]
+    return ev, echo
+
+
+def rows_of(log, func):
+    funcs = c2regs.parse(log, func)
+    return funcs
+
+
+def pick_func(funcs, func):
+    if not funcs:
+        return None
+    exact = [f for f in funcs if f["name"] in (func, "_" + func)]
+    if exact:
+        return exact[0]
+    if len(funcs) > 1:
+        sys.exit("c2force: --func %r matches %d functions (%s): give the decorated name" % (
+            func, len(funcs), ", ".join(f["name"] for f in funcs[:6])))
+    return funcs[0]
+
+
+def holder(fn, e):
+    """For an `interferes` refusal: the coloured neighbour that took the register (an earlier colouring that listed
+    this web among its uncoloured neighbours and got the register), else what else removes a register from a web."""
+    if fn is None:
+        return ""
+    mine = [r for r in fn["rows"] if r["gr"] == e["gr"] and r.get("out") == e["had"]]
+    upto = mine[-1]["pop"] if mine else len(fn["rows"]) + 1
+    for r in fn["rows"]:
+        if r["pop"] >= upto or r.get("out") != e["want"]:
+            continue
+        if any(n.get("gr") == e["gr"] for n in (r.get("choice") or {}).get("nbrs", [])):
+            return "%s holds it (pop %d, coloured %s; it lists %s as a neighbour)" % (r["name"], r["pop"], e["want"], e["var"])
+    if e["want"] in ("eax", "ecx", "edx"):
+        return "no coloured neighbour has it: a call (eax ecx edx), a shift count (ecx), a division (eax edx) or an " \
+               "argument register in the web's range clobbers it"
+    return "no coloured neighbour has it: a fixed use of %s in the web's range" % e["want"]
+
+
+def not_reached(fn, var):
+    """Why a directive for var met no colouring in fn (the unforced compile's regs report)."""
+    if fn is None:
+        return "the function was not register-allocated (not compiled, inlined away, or another name)"
+    base, _, nth = var.partition("#")
+    rows = [r for r in fn["rows"] if r["name"] == base]
+    col = [r for r in rows if r.get("out") and r["out"] not in ("spill/defer", "uncolourable")]
+    if nth and col and int(nth) > len(col):
+        return "%s has %d colourings, not %s" % (base, len(col), nth)
+    if rows and not col:
+        return "%s has %d web(s), none coloured (%s): no ChoosePhysReg call to force" % (
+            base, len(rows), ", ".join(sorted({r.get('out') or '?' for r in rows})))
+    if not rows:
+        miss = {m[0]: m for m in (c2regs.missing(fn) or [])}
+        if base in miss:
+            return "%s has no web: %s" % (base, miss[base][2])
+        return "no web named %s in %s (regs rows: %s)" % (base, fn["name"], " ".join(r["name"] for r in fn["rows"][:24]))
+    return "not seen in the forced compile (an earlier forced choice changed the splits?)"
+
+
+def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
+    """[(regs name, wanted register, note)] from regmap's votes against the original (int and XMM rows)."""
+    import regmap, c2scratch
+    d = os.path.join(keep, "regmap")
+    hooks = c2scratch.HOOKS + c2scratch._color_hooks() + [h for _, h in c2scratch.origin_hooks()]
+    _, _, rc, out, log = c2trace.run_trace(src, hooks, cl, keep=d, quiet=True)
+    srcs, final = regmap.sources(log, func, len(c2scratch.HOOKS))
+    if not final:
+        sys.exit("c2force: regmap found no final IL for %r (compile error?)\n%s" % (func, out[-500:]))
+    asm = os.path.join(d, os.path.splitext(os.path.basename(src))[0] + ".asm")
+    have, votes, where, agree, order, notes = regmap.analyse(final, asm, asm_func, tsweep.orig_instrs(asm_vs))
+    out = []
+    for key in sorted(have, key=lambda v: -sum(have[v].values())):
+        var, cls = key
+        if cls not in ("int", "xmm") or not votes[key]:
+            continue
+        bad = collections.Counter((w[3], w[4]) for w in where[key])
+        mine = have[key].most_common()
+        if not bad:
+            continue
+        if len(bad) == 1 and sum(bad.values()) >= agree[key]:
+            (fr, to), = bad
+            out.append((regmap.regs_name(var), to, "" if len(mine) == 1 else "only where it has %s" % fr))
+        else:
+            out.append((regmap.regs_name(var), None, "mixed votes (%s): not derived" % " ".join(
+                "%s->%s:%d" % (a, b, c) for (a, b), c in bad.most_common(3))))
+    return out, srcs
+
+
+def run_check(driver, objs, keep, cl):
+    """Link each object with the driver (stock cl and link of the selected build), run it; [(rc, output)]."""
+    d = os.path.join(keep, "run")
+    os.makedirs(d, exist_ok=True)
+    dobj = os.path.join(d, "driver.obj")
+    rc, out = msvc.run("cl", ["/nologo", "/c", "/O2", "/Fo" + dobj, os.path.abspath(driver)], capture=True)
+    if rc:
+        sys.exit("c2force: driver compile failed\n" + out[-1500:])
+    res = []
+    for k, o in enumerate(objs):
+        exe = os.path.join(d, "p%d.exe" % k)
+        rc, out = msvc.run("link", ["/nologo", "/OUT:" + exe, dobj, o], capture=True)
+        if rc:
+            sys.exit("c2force: link failed\n" + out[-1500:])
+        e = msvc.env()
+        msvc.ensure_wine(e)
+        with tempfile.TemporaryFile() as f:
+            p = subprocess.run(([] if msvc.NATIVE else ["wine"]) + [exe], env=e, stdin=subprocess.DEVNULL, stdout=f,
+                               stderr=subprocess.STDOUT, timeout=120)
+            f.seek(0)
+            res.append((p.returncode, f.read().decode("latin-1").replace("\r\n", "\n")))
+    return res
+
+
+def compile_one(src, cl, keep, func, directives=None, more=()):
+    """A traced regs compile; with directives (reg tuples, then `more`: whole slot / order lines), forced.
+    -> (log, asm path, obj path)."""
+    os.makedirs(keep, exist_ok=True)
+    old = os.environ.pop("C2FORCE", None)
+    try:
+        if directives is not None:
+            path = os.path.join(keep, "c2force.txt")
+            with open(path, "w") as f:
+                f.write("# c2force directives (docs/c2/c2force.md): reg FUNC VAR REG\n")
+                f.writelines("reg %s %s %s\n" % d for d in directives)
+                f.writelines(x + "\n" for x in more)
+            os.environ["C2FORCE"] = path
+        _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True)
+    finally:
+        os.environ.pop("C2FORCE", None)
+        if old is not None:
+            os.environ["C2FORCE"] = old
+    if rc:
+        sys.stdout.write(out)
+        sys.exit("c2force: compile failed (cl rc %d)" % rc)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    return log, os.path.join(keep, stem + ".asm"), os.path.join(keep, stem + ".obj")
+
+
+def show_diff(ours, orig, n=40):
+    """The forced listing against the original, as aligned shape keys: lines only on one side or differing."""
+    a = [" ".join(x) for x in tsweep.cs_text(ours)]
+    b = [" ".join(x) for x in orig]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    shown = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        for k in range(max(i2 - i1, j2 - j1)):
+            if shown >= n:
+                print("    ... (more)")
+                return
+            x = a[i1 + k] if i1 + k < i2 else ""
+            y = b[j1 + k] if j1 + k < j2 else ""
+            print("    %4s  %-44s | %s" % (i1 + k if x else "", x[:44], y))
+            shown += 1
+
+
+# ---------------------------------------------------------------------------------- slots (T32 M2)
+# docs/c2/c2force.md "Slots". `slot FUNC VAR OFF`: after the packer placed every frame element (ColorStackElements'
+# exit), VAR (the listing name _x$802 / $T815 / tv12, its stem x, or @IDX) moves to OFF (the listing's `name$ = N`
+# coordinates) when the new range lies in one colour's slot and overlaps no element live at the same time.
+SLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) (\S+) elem (-?\d+)(?: size (-?\d+) (-?\d+))?"
+                   r"(?: -> (-?\d+) slot (-?\d+) (-?\d+)| want (-?\d+))?(?:: (.*))?$")
+
+
+def parse_slot(text):
+    """slot:VAR=OFF -> (VAR, OFF)."""
+    m = re.fullmatch(r"slot:([^=\s]+)=(-?(?:0x[0-9a-fA-F]+|\d+))", text)
+    if not m:
+        sys.exit("c2force: --force %r: want slot:VAR=OFF (OFF the listing's offset, e.g. -16)" % text)
+    return m.group(1), int(m.group(2), 0)
+
+
+def read_more(path):
+    """The slot / order / scratch directives of a C2FORCE file: {kind: [fields after the kind]}."""
+    out = collections.defaultdict(list)
+    for ln in open(path):
+        ln = re.sub(r"\s#.*", "", ln).strip()
+        f = ln.split()
+        if not f or f[0] not in ("slot", "order", "scratch"):
+            continue
+        out[f[0]].append(f[1:])
+    for f in out["slot"]:
+        if len(f) != 3 or not re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|\d+)", f[2]):
+            sys.exit("c2force: %s: %r: want `slot FUNC VAR OFF`" % (path, " ".join(["slot"] + f)))
+    return out
+
+
+def slot_log(log):
+    """{directive index: [event]} from the slot `# c2force` lines."""
+    ev = collections.defaultdict(list)
+    for ln in log.splitlines():
+        if ln.startswith("# c2force "):
+            m = SLINE.match(ln)
+            if m:
+                k, what, fn, nm, e, sz, off, to, b, bs, want, why = m.groups()
+                ev[int(k)].append(dict(what=what, func=fn, name=nm, elem=int(e), size=int(sz) if sz else None,
+                                       off=int(off) if off else None, to=int(to) if to else None,
+                                       slot=(int(b), int(bs)) if b else None, want=int(want) if want else None, why=why))
+    return ev
+
+
+def slots_snap(src, fname, cl, keep):
+    """The unforced compile's slots snapshot of fname (c2slots: elements, colours, the listing's names), the model's
+    result and the listing path; (None, None, None) when the packer did not run for it (no frame elements)."""
+    import c2slots
+    info, funcs, asm, d = c2slots.trace(src, fname, cl, keep)
+    F = next((F for F in funcs if (F["name"] or "").strip('"') in (fname, "_" + fname)), funcs[0] if funcs else None)
+    if F is None:
+        return None, None, asm
+    lst = c2slots.attach_listing(F, c2slots.listing_slots(asm, F["name"])) if os.path.exists(asm) else {}
+    s = c2slots.snapshot(F, info, lst)
+    return s, c2slots.model_of(s).run(c2slots.base_order(s), record=True), asm
+
+
+def derive_slots(s, res, asm, asm_vs):
+    """[(listing name, the original's offset, note)] for the elements c2slots' alignment with the original puts at
+    another offset (most votes; x86: our packer's coordinates, the fitted frame shift)."""
+    import c2slots
+    om, oi = c2slots.orig_map(s, asm, c2slots.read_orig(asm_vs))
+    out = []
+    for i, (o, n, t) in sorted(om.items(), key=lambda kv: kv[1][0]):
+        nm = c2slots.ename(s, i)
+        if res["offs"].get(i) == o:
+            continue
+        out.append((nm, o, "%d of %d votes%s" % (n, t, "" if 2 * n > t else ": split, not derived")))
+    return out, oi
+
+
+def report_slots(sdirs, base, ev, echo, s0, fname, dead=None):
+    """Print one line per slot directive (index base + k); -> Counter of outcomes. Indices of directives that did
+    nothing (bad, not reached, refused) are added to `dead`."""
+    dead = set() if dead is None else dead
+    counts = collections.Counter()
+    for k, (f, v, off) in enumerate(sdirs):
+        es = ev.get(base + k, [])
+        head = "  slot %-12s %-6s" % (v, off)
+        if echo.get(base + k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        if not es:
+            why = ("the packer never ran for %s (no local frame elements: parameters only, or not compiled)" % f
+                   if f == fname and s0 is None else "%s was not compiled (or another name)" % f if f != fname else
+                   "not seen (the function's packing ran without reaching ColorStackElements' exit)")
+            print(head + " not reached: " + why)
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        e = es[-1]
+        if e["what"] == "applied":
+            print(head + " applied  %s (elem %d, %d bytes): %d -> %d, in the slot at %d (%d bytes)" % (
+                e["name"], e["elem"], e["size"], e["off"], e["to"], e["slot"][0], e["slot"][1]))
+        elif e["what"] == "same":
+            print(head + " applied  %s (elem %d): already at %d (the packer's own choice)" % (e["name"], e["elem"], e["off"]))
+        else:
+            print(head + " REFUSED  %s%s: %s" % (e["name"], " (elem %d, kept at %s)" % (e["elem"], e["off"])
+                                                 if e["elem"] >= 0 else "", e["why"]))
+        counts["refused" if e["what"] == "refused" else "applied"] += 1
+        if e["what"] == "refused":
+            dead.add(base + k)
+    return counts
+
+
+# ---------------------------------------------------------------------------------- schedule (T32 M4)
+# docs/c2/c2force.md "Schedule". `order FUNC R L1 < L2 [< ..]`: in scheduling region R (c2sched.py's region number),
+# the DAG nodes of lexical index L1, L2, .. (c2sched's `lex`) issue in that order wherever the DAG lets them: when the
+# scheduler picks a node with an earlier node of its chain unissued and ready, that one issues instead.
+OLINE = re.compile(r"^# c2force (\d+) (applied|refused) (\S+) r (\d+) lex (\d+) < (\d+)(?:: (.*))?$")
+PLINE = re.compile(r"^# c2force pick (\S+) (\d+) (\d+)$")
+
+
+def parse_order(text):
+    """order:R:L1<L2[<..] -> (R, [L1, L2, ..])."""
+    m = re.fullmatch(r"order:(\d+):(\d+(?:<\d+)+)", text)
+    if not m:
+        sys.exit("c2force: --force %r: want order:R:L1<L2[<..] (region R, c2sched's lex numbers)" % text)
+    return int(m.group(1)), [int(x) for x in m.group(2).split("<")]
+
+
+def rewrite_directives(path, lines, dead):
+    """Rewrite a --write-directives FILE without the directives the forced compile refused or never reached (index
+    order = the file's directive order). A refused or unreached directive keeps c2's own choice, so leaving it out
+    gives the same forced object; a kept one would make every later check report a refusal. They stay as comments."""
+    with open(path) as f:
+        head = [x for x in f if x.startswith("#")]
+    with open(path, "w") as f:
+        f.writelines(head)
+        f.writelines(x + "\n" for k, x in enumerate(lines) if k not in dead)
+        f.writelines("# dropped (refused or not reached in the forced compile): %s\n" % x
+                     for k, x in enumerate(lines) if k in dead)
+    print("# %s rewritten: %d directive(s) that did nothing left out (refused or not reached)" % (path, len(dead)))
+
+
+def forced_bdiff(src, cl, keep, func, lines, orig, fname):
+    """bdiff of the compile forced with these directive lines against the original's instructions."""
+    dirs = [tuple(x.split()[1:4]) for x in lines if x.startswith("reg ")]
+    _, asm, _ = compile_one(src, cl, keep, func, dirs, [x for x in lines if not x.startswith("reg ")])
+    return tsweep.bdiff(tsweep.listing_instrs(asm, fname), orig)
+
+
+def minimize(lines, ok, log=print):
+    """`lines` without every directive the match does not need (dropped one at a time, greedily: ok(trial) is one
+    forced compile), then every order chain shortened node by node the same way. The result still gives ok()."""
+    i = 0
+    while i < len(lines):
+        trial = lines[:i] + lines[i + 1:]
+        if ok(trial):
+            log("#   not needed: %s" % lines[i])
+            lines = trial
+        else:
+            i += 1
+    for i, x in enumerate(lines):
+        m = re.match(r"order (\S+) (\d+) (.*)", x)
+        if not m:
+            continue
+        nodes = [y.strip() for y in m.group(3).split("<")]
+        j = 0
+        while j < len(nodes) and len(nodes) > 2:
+            cut = nodes[:j] + nodes[j + 1:]
+            trial = lines[:i] + ["order %s %s %s" % (m.group(1), m.group(2), " < ".join(cut))] + lines[i + 1:]
+            if ok(trial):
+                nodes, lines = cut, trial
+            else:
+                j += 1
+        if lines[i] != x:
+            log("#   shortened: %s -> %s" % (x, lines[i]))
+    return lines
+
+
+def order_lines(odirs):
+    return ["order %s %d %s" % (f, r, " < ".join(map(str, ch))) for f, r, ch in odirs]
+
+
+def order_log(log):
+    """({directive index: [event]}, {(func, region): [issued lex in order]}) from the `# c2force` schedule lines."""
+    ev, picks = collections.defaultdict(list), collections.defaultdict(list)
+    for ln in log.splitlines():
+        if not ln.startswith("# c2force "):
+            continue
+        m = PLINE.match(ln)
+        if m:
+            picks[(m.group(1), int(m.group(2)))].append(int(m.group(3)))
+            continue
+        m = OLINE.match(ln)
+        if m:
+            k, what, fn, r, a, b, why = m.groups()
+            ev[int(k)].append(dict(what=what, func=fn, region=int(r), a=int(a), b=int(b), why=why))
+    return ev, picks
+
+
+def sched_regions(src, cl, keep, fname, asm_vs=None, asm_func=None, lines=()):
+    """A traced compile with c2sched's hooks (and the final IL at Encode, which places each node in our listing),
+    forced by `lines` (C2FORCE) when given. -> [(region, {lex: text}, traced lex order, wanted lex order or None,
+    how)], schedwant's reading of the original's order per region (want_from_listing, else by instruction keys)."""
+    import schedwant, c2sched, c2scratch
+    os.makedirs(keep, exist_ok=True)
+    old = os.environ.pop("C2FORCE", None)
+    try:
+        if lines:
+            path = os.path.join(keep, "c2force.txt")
+            with open(path, "w") as f:
+                f.writelines(x + "\n" for x in lines)
+            os.environ["C2FORCE"] = path
+        enc = [h for h in c2scratch.HOOKS if h.startswith("@Encode@")]
+        _, _, rc, out, log = c2trace.run_trace(src, c2sched.HOOKS + enc[:1], cl, keep=keep, quiet=True)
+    finally:
+        os.environ.pop("C2FORCE", None)
+        if old is not None:
+            os.environ["C2FORCE"] = old
+    if rc:
+        sys.stdout.write(out)
+        sys.exit("c2force: compile failed (cl rc %d)" % rc)
+    funcs = c2sched.parse(log, fname)
+    if not funcs:
+        return []
+    asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
+    ours = orig = amap = None
+    offmap = {}
+    if asm_vs:
+        ours = tsweep.listing_instrs(asm, asm_func or fname)
+        ours.cs = tsweep.cs_text(ours)
+        orig = tsweep.orig_instrs(asm_vs)
+        amap = schedwant.anchor_map(ours.cs, orig)
+        offmap = schedwant.final_offsets(log, fname, len(c2sched.HOOKS)) if getattr(ours, "addrs", None) else {}
+    name, pre, post, regions = funcs[0]
+    txt = c2sched.instr_text(pre)
+    out = []
+    for k, r in enumerate(regions):
+        reg = schedwant.Region(r, txt)
+        if len(reg.N) < 2:
+            continue
+        lexo = [reg.N[t]["lex"] for t in reg.order]
+        texts = {n["lex"]: c2sched.short(txt.get(t, "?")) for t, n in reg.N.items()}
+        want, how = None, None
+        if asm_vs:
+            w = schedwant.want_from_listing(reg, offmap, ours, orig, amap) if offmap and amap else None
+            how = "through our listing"
+            if w is None:
+                w = schedwant.want_from_orig(reg, orig, ours if amap else None, amap)
+                how = "by instruction keys"
+            if w is not None:
+                want = [reg.N[t]["lex"] for t in w[0]]
+        out.append((k, texts, lexo, want, how))
+    return out
+
+
+def derive_orders(regions, fname):
+    """[(fname, region, chain)] for every region whose wanted order differs from the traced one; the chain is the
+    wanted order without its unchanged prefix and suffix (the nodes in place at either end need no constraint)."""
+    out = []
+    for k, texts, lexo, want, how in regions:
+        if not want or want == lexo:
+            continue
+        i = 0
+        while i < len(want) and i < len(lexo) and want[i] == lexo[i]:
+            i += 1
+        j = 0
+        while j < len(want) - i and j < len(lexo) - i and want[-1 - j] == lexo[-1 - j]:
+            j += 1
+        ch = want[max(i - 1, 0):len(want) - max(j - 1, 0)]
+        if len(ch) >= 2:
+            out.append((fname, k, ch, how))
+    return out
+
+
+def report_orders(odirs, base, ev, echo, picks, fname, dead=None):
+    """One line per order directive (index base + k) and its pairs; -> Counter of outcomes (`dead` as report_slots;
+    a chain only some of whose pairs hold is kept)."""
+    dead = set() if dead is None else dead
+    counts = collections.Counter()
+    for k, (f, r, ch) in enumerate(odirs):
+        head = "  order r%-3d %-22s" % (r, "<".join(map(str, ch)))
+        if echo.get(base + k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        got = next((v for (fn, rr), v in picks.items() if rr == r and fn in (f, "_" + f)), None)
+        if got is None:
+            print(head + " not reached: %s" % ("no region %d was scheduled in %s (sched.md rule 1: /Od, SEH, EH under "
+                                                "/EHa; or fewer regions)" % (r, f)))
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        pos = {x: q for q, x in enumerate(got)}
+        es = ev.get(base + k, [])
+        nf = sum(1 for e in es if e["what"] == "applied")
+        bad = []
+        for a_, b_ in zip(ch, ch[1:]):
+            if a_ not in pos or b_ not in pos:
+                bad.append("%d<%d: missing (no node of that lex issued in the region)" % (a_, b_))
+            elif pos[a_] > pos[b_]:
+                why = next((e["why"] for e in es if e["what"] == "refused" and e["a"] == a_ and e["b"] == b_), None) or \
+                      next((e["why"] for e in es if e["what"] == "refused" and e["a"] == a_), None) or \
+                      "another directive's pick or the chain's order in the DAG"
+                bad.append("%d<%d: %s" % (a_, b_, why))
+        if not bad:
+            print(head + " applied  (%s; issued %s)" % ("%d pick(s) forced" % nf if nf else "the scheduler's own order",
+                                                       " ".join(map(str, got))))
+            counts["applied"] += 1
+        else:
+            print(head + " %s  %d of %d pairs hold (%d pick(s) forced); issued %s" % (
+                "REFUSED" if len(bad) == len(ch) - 1 else "PARTLY ", len(ch) - 1 - len(bad), len(ch) - 1, nf,
+                " ".join(map(str, got))))
+            for x in bad:
+                print("      refused %s" % x)
+            counts["refused" if len(bad) == len(ch) - 1 else "partly"] += 1
+            if len(bad) == len(ch) - 1:
+                dead.add(base + k)
+    return counts
+
+
+# ---------------------------------------------------------------------------------- scratch picks
+# docs/c2/c2force.md "Scratch". `scratch FUNC tN[#k] REG [keep]`: RegAssign gives temp tN (its k-th pick) REG when its
+# own preference test would take it; a pick of eax / ecx / edx also moves the cursor as a rotation pick of REG would.
+CLINE = re.compile(r"^# c2force (\d+) (applied|refused) (\S+) t(\d+) #(\d+) cur (\S+) pref (\S+) "
+                   r"(?:-> (\S+)( keep)?|want (\S+): (.*))$")
+
+
+def parse_scratch(text):
+    """scratch:tN[#k]=REG[:keep] -> (tN[#k], REG + [' keep'])."""
+    m = re.fullmatch(r"scratch:(t\d+(?:#\d+)?)=(\w+)(:keep)?", text)
+    if not m or m.group(2) not in REGS[:8]:
+        sys.exit("c2force: --force %r: want scratch:tN[#k]=REG[:keep] (REG eax..edi)" % text)
+    return m.group(1), m.group(2) + (" keep" if m.group(3) else "")
+
+
+def scratch_log(log):
+    ev = collections.defaultdict(list)
+    for ln in log.splitlines():
+        m = CLINE.match(ln) if ln.startswith("# c2force ") else None
+        if m:
+            k, what, fn, t, nth, cur, pref, to, keep, want, why = m.groups()
+            ev[int(k)].append(dict(what=what, func=fn, tmp=int(t), nth=int(nth), cur=cur, pref=pref, to=to or want,
+                                   keep=bool(keep), why=why))
+    return ev
+
+
+def scratch_picks(src, cl, keep, fname, asm_vs, lines=()):
+    """The scratch picks of fname's body run (c2scratch) on a compile forced by `lines`, each with the original's
+    register at the aligned instruction (c2scratch.orig_regs, regmap's alignment). -> [(pick, orig reg, why)]."""
+    import c2scratch
+    os.makedirs(keep, exist_ok=True)
+    old = os.environ.pop("C2FORCE", None)
+    try:
+        if lines:
+            path = os.path.join(keep, "c2force.txt")
+            with open(path, "w") as f:
+                f.writelines(x + "\n" for x in lines)
+            os.environ["C2FORCE"] = path
+        hooks = c2scratch.HOOKS + c2scratch._color_hooks()
+        _, _, rc, out, log = c2trace.run_trace(src, hooks, cl, keep=keep, quiet=True)
+    finally:
+        os.environ.pop("C2FORCE", None)
+        if old is not None:
+            os.environ["C2FORCE"] = old
+    if rc:
+        sys.stdout.write(out)
+        sys.exit("c2force: compile failed (cl rc %d)" % rc)
+    segs, final = c2scratch.parse_segments(log, fname, cbase=len(c2scratch.HOOKS))
+    segs = [s for s in segs if s["picks"]]
+    if not segs or not final:
+        return []
+    picks = max(segs, key=lambda s: len(s["picks"]))["picks"]
+    asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
+    got, _np, _no, _nr = c2scratch.orig_regs(picks, c2scratch.offsets(final), asm, fname, asm_vs, final)
+    return [(p,) + tuple(got.get(p["n"], (None, "?"))) for p in picks]
+
+
+def derive_scratch(picks, fname):
+    """[(fname, tN[#k], REG)] for the picks whose register differs from the original's (integer, not esp)."""
+    out, seen = [], collections.Counter()
+    for p, r, why in picks:
+        if p.get("tmp") is None:
+            continue
+        seen[p["tmp"]] += 1
+        if r and r != p.get("reg") and r in REGS[:8] and r != "esp":
+            n = sum(1 for q, _r, _w in picks if q.get("tmp") == p["tmp"])
+            out.append((fname, "t%d%s" % (p["tmp"], "#%d" % seen[p["tmp"]] if n > 1 else ""), r,
+                        "pick %d: ours %s%s" % (p["n"], p.get("reg"), " (%s)" % why if why else "")))
+    return out
+
+
+def report_scratch(cdirs, base, ev, echo, fname, dead=None):
+    dead = set() if dead is None else dead
+    counts = collections.Counter()
+    for k, (f, t, r) in enumerate(cdirs):
+        head = "  scratch %-9s %-9s" % (t, r)
+        if echo.get(base + k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        es = ev.get(base + k, [])
+        if not es:
+            print(head + " not reached: no RegAssign pick of %s%s in %s (not a scratch temp: a Color web, a temp "
+                  "renamed or folded away; `c2trace.py scratch` lists the picks)" % (
+                      t.split("#")[0], " #" + t.split("#")[1] if "#" in t else "", f))
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        e = es[-1]
+        if e["what"] == "applied":
+            print(head + " applied  pick #%d of t%d (cursor at %s, preference %s): %s%s" % (
+                e["nth"], e["tmp"], e["cur"], e["pref"], e["to"], "" if e["keep"] or e["to"] not in ("eax", "ecx", "edx")
+                else ", cursor after it"))
+        else:
+            print(head + " REFUSED  pick #%d of t%d (cursor at %s): %s" % (e["nth"], e["tmp"], e["cur"], e["why"]))
+        counts["refused" if e["what"] == "refused" else "applied"] += 1
+        if e["what"] == "refused":
+            dead.add(base + k)
+    return counts
+
+
+def hookchk_more(build):
+    """The same offline check for the slot and schedule decision points (T32 M2, M4) a build's table has: >= 5 bytes
+    of whole instructions at each `at`, no rel8 / rel32 branch or call anywhere in .text into the displaced bytes,
+    and each point's own shape: slot, the function's exit (`ret 8` within 8 instructions); sched_pick, the
+    ready-list unlink (`cmp [readyhead], edi` within 4); sched_region, SchSchedGraph's entry. -> problems."""
+    import capstone, pefile, struct
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = build
+    try:
+        if c2trace.c2build.get("arch") == "x64":
+            return []
+        q = c2trace.force_point("sched") or {}
+        pts = {"slot": c2trace.force_point("slot"), "scratch": c2trace.force_point("scratch"),
+               "sched_pick": q.get("pick") and {"at": q["pick"]},
+               "sched_region": q.get("region") and {"at": q["region"]}}
+        path = c2trace.c2build.orig_c2() if c2trace.c2build.table() else os.path.join(c2trace.ROOT, "Bin", "c2.dll")
+    finally:
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    pe = pefile.PE(path, fast_load=True)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    img = pe.get_memory_mapped_image()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    text = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    lo, hi = text.VirtualAddress, text.VirtualAddress + text.Misc_VirtualSize
+    probs, spans = [], []
+    for kind, fp in pts.items():
+        if not fp:
+            continue
+        at = int(fp["at"], 16)
+        ins = list(md.disasm(img[at - base:at - base + 64], at))
+        n, k = 0, 0
+        while n < 5 and k < len(ins):
+            n += ins[k].size
+            k += 1
+        if n < 5:
+            probs.append("%s: fewer than 5 bytes decode at %x" % (kind, at))
+        if kind == "slot" and not any(i.mnemonic == "ret" and i.op_str == "8" for i in ins[:8]):
+            probs.append("slot: no `ret 8` within 8 instructions of %x (not ColorStackElements' exit?)" % at)
+        if kind == "sched_pick" and not any(i.mnemonic == "cmp" and i.op_str.endswith(", edi") for i in ins[:4]):
+            probs.append("sched_pick: no `cmp <ready head>, edi` within 4 instructions of %x" % at)
+        if kind == "scratch" and not (ins[0].mnemonic == "mov" and re.fullmatch(r"eax, dword ptr \[e\w\w \+ 0x30\]", ins[0].op_str)):
+            probs.append("scratch: %x is not RegAssign's `mov eax, [tmp+0x30]` (the preference test)" % at)
+        if kind == "sched_region" and not (ins[0].mnemonic == "mov" and ins[0].op_str.startswith("dword ptr [0x")):
+            probs.append("sched_region: %x is not a store of the region's entry node" % at)
+        spans.append((kind, at, n))
+    for o in range(lo, hi - 1):
+        b = img[o]
+        tg = None
+        if b in (0xe8, 0xe9) and o + 5 <= hi:
+            tg = base + o + 5 + struct.unpack_from("<i", img, o + 1)[0]
+        elif b == 0x0f and 0x80 <= img[o + 1] <= 0x8f and o + 6 <= hi:
+            tg = base + o + 6 + struct.unpack_from("<i", img, o + 2)[0]
+        elif 0x70 <= b <= 0x7f or b == 0xeb:
+            tg = base + o + 2 + struct.unpack_from("<b", img, o + 1)[0]
+        for kind, at, n in spans:
+            if tg is not None and at < tg < at + n and _insn_start(build, md, img, base, base + o):
+                probs.append("%s: %x may branch into the displaced bytes %x..%x" % (kind, base + o, at, at + n))
+    return probs
+
+
+def _insn_start(build, md, img, base, va):
+    """False when a linear sweep of the c2 function holding va (the build's index) shows va inside an instruction:
+    a byte pattern that only looks like a branch. True when it is an instruction start or the function is unknown."""
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = build
+    try:
+        fn = c2trace.containing(c2trace.Image("c2"), va)
+    except Exception:
+        fn = None
+    finally:
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    if not fn or fn.get("flags") == "address":
+        return True
+    starts = {i.address for i in md.disasm(img[fn["va"] - base:fn["va"] - base + fn["size"]], fn["va"])}
+    return va in starts
+
+
+def slot_moves(asm0, asm1, fname):
+    """Listing names whose `name$ = N` differs between the unforced and the forced listing."""
+    import c2slots
+    try:
+        a, b = c2slots.listing_slots(asm0, fname), c2slots.listing_slots(asm1, fname)
+    except KeyError:
+        return []
+    return ["%s %s->%s" % (n, a[n]["off"], b[n]["off"]) for n in sorted(a) if n in b and a[n]["off"] != b[n]["off"]]
+
+
+def hookchk(build):
+    """Offline check of a build's register decision point in its pristine c2.dll: the hooked instructions decode and
+    are >= 5 bytes, the instruction after the hook writes gr.color (`mov [gr+0x10], r`) from the pick within 12
+    instructions, and no rel8 / rel32 jmp, jcc or call anywhere in the image lands inside the displaced bytes (a
+    byte scan: it over-reports, never under-reports). -> list of problems (empty = ok)."""
+    import capstone, pefile
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = build
+    try:
+        fp = c2trace.force_point("reg") if c2trace.c2build.table() else c2trace.FORCE14
+        fp = fp.get("reg", fp) if "at" not in fp else fp
+        path = c2trace.c2build.orig_c2() if c2trace.c2build.table() else os.path.join(c2trace.ROOT, "Bin", "c2.dll")
+    finally:
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    if not fp:
+        return ["no force point"]
+    if fp.get("kind") == "ncol":            # x64 NColor (17.00, T32 M3)
+        return hookchk64(fp, path)
+    pe = pefile.PE(path, fast_load=True)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    img = pe.get_memory_mapped_image()
+    at = int(fp["at"], 16)
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    ins = list(md.disasm(img[at - base:at - base + 64], at))
+    n, k, probs = 0, 0, []
+    while n < 5 and k < len(ins):
+        n += ins[k].size
+        k += 1
+    if n < 5:
+        probs.append("fewer than 5 bytes decode at %x" % at)
+    if not any(i.mnemonic == "mov" and re.fullmatch(r"dword ptr \[e\w\w \+ 0x10\], e\w\w", i.op_str) for i in ins[:12]):
+        probs.append("no `mov [gr+0x10], reg` (gr.color) within 12 instructions of %x" % at)
+    text = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    lo, hi = text.VirtualAddress, text.VirtualAddress + text.Misc_VirtualSize
+    import struct
+    for o in range(lo, hi - 1):
+        b = img[o]
+        tg = None
+        if b in (0xe8, 0xe9) and o + 5 <= hi:
+            tg = base + o + 5 + struct.unpack_from("<i", img, o + 1)[0]
+        elif b == 0x0f and 0x80 <= img[o + 1] <= 0x8f and o + 6 <= hi:
+            tg = base + o + 6 + struct.unpack_from("<i", img, o + 2)[0]
+        elif 0x70 <= b <= 0x7f or b == 0xeb:
+            tg = base + o + 2 + struct.unpack_from("<b", img, o + 1)[0]
+        if tg is not None and at < tg < at + n:     # every such byte pattern counts, instruction or not
+            probs.append("%x may branch into the displaced bytes %x..%x" % (base + o, at, at + n))
+    return probs
+
+
+# ---------------------------------------------------------------------------------- x64: cl 17.00 NColor (T32 M3)
+# docs/c2/c2force.md "x64". The decision point is NColor's: NColProcessCandidateRegion just after
+# NColDeterminePhysregAvail returned. VAR is the c2ncol row name (i$1, t327, s9; a name without $N also matches its
+# $N lifetimes), `VAR#k` its k-th region; REG rax..r15 / xmm0..xmm15 (the DLL takes the register of the same width or
+# view as c2's pick: rbx for a dword candidate is ebx). The original is the image's bytes (--image EXE --va VA, the
+# x64check compare) or a listing (--asm-vs FILE: rows `+0x0000  mnem ops`).
+
+USAGE64 = """c2force.py --c2 17.00 SRC --func F [--force reg:VAR=REG ...] [--directives FILE]
+                  [--image EXE --va VA [--size N] | --asm-vs ORIG.txt] [--max-compiles N] [--run DRIVER.c[pp]]
+                  [--write-directives FILE] [--keep DIR] [-- <cl args>]"""
+LINE64 = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) (\S+) web ([0-9a-f]+) gr ([0-9a-f]+) #(\d+) (\S+) "
+                    r"(?:-> (\S+) |want (\S+) )?avail (\S+) tup ([0-9a-f]+) ([0-9a-f]+)(?:: (.*))?$")
+GPR64 = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi") + tuple("r%d" % k for k in range(8, 16))
+XMM64 = tuple("xmm%d" % k for k in range(16))
+CS64 = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"} | {"xmm%d" % k for k in range(6, 16)}
+K32 = os.path.join(c2trace.ROOT, "work", "c2force64", "lib")
+
+
+def master64(name):
+    """A c2 or capstone register name -> its 64-bit GPR or xmm<n> (r8d -> r8, fxmm3l -> xmm3), else None."""
+    import x64metrics
+    if not name or name == "-":
+        return None
+    if name in x64metrics.FULL:
+        return x64metrics.FULL[name]
+    m = re.fullmatch(r"[fdi]?[xy]mm(\d+)[lsh]?", name)
+    return "xmm%s" % m.group(1) if m else None
+
+
+def parse_force64(text):
+    m = re.fullmatch(r"reg:([^=\s]+)=(\w+)", text)
+    if not m or m.group(2) not in GPR64 + XMM64:
+        sys.exit("c2force: --force %r: want reg:VAR=REG (REG rax..r15 or xmm0..xmm15)" % text)
+    return m.group(1), m.group(2)
+
+
+def force_log64(log):
+    """{directive index: [event]} from the x64 `# c2force` lines, and the directive echo."""
+    ev, echo = collections.defaultdict(list), {}
+    for ln in log.splitlines():
+        if not ln.startswith("# c2force "):
+            continue
+        m = LINE64.match(ln)
+        if m:
+            k, what, fn, var, web, L, nth, had, to, want, av, t0, t1, why = m.groups()
+            ev[int(k)].append(dict(what=what, func=fn, var=var, web=int(web, 16), nth=int(nth), had=had,
+                                   want=to or want or had, avail=av.split(","), first=int(t0, 16), last=int(t1, 16),
+                                   why=why))
+            continue
+        f = ln.split()
+        if len(f) > 3 and f[3] in ("directive", "unsupported", "bad"):
+            echo[int(f[2])] = f[3]
+    return ev, echo
+
+
+def compile64(src, cl, keep, directives=None):
+    """A traced compile with c2ncol's hooks (every function's NColor run); with directives, forced.
+    -> (log, obj path)."""
+    import c2ncol
+    os.makedirs(keep, exist_ok=True)
+    old = os.environ.pop("C2FORCE", None)
+    try:
+        if directives is not None:
+            path = os.path.join(keep, "c2force.txt")
+            with open(path, "w") as f:
+                f.write("# c2force directives (docs/c2/c2force.md, x64): reg FUNC VAR REG\n")
+                f.writelines("reg %s %s %s\n" % d for d in directives)
+            os.environ["C2FORCE"] = path
+        # c2ncol's kinds: CAND..REWRITE, STATE (small: only its place in the list matters), FN (the function's name)
+        hk = list(c2ncol.hooks()) + [c2trace.c2build.hooks("ncol_state", None) % dict(nblk=1, ntup=1, ninfo=1),
+                                     c2trace.c2build.hooks("ncol_fn", None)]
+        _, _, rc, out, log = c2trace.run_trace(src, hk, cl, keep=keep, quiet=True)
+    finally:
+        os.environ.pop("C2FORCE", None)
+        if old is not None:
+            os.environ["C2FORCE"] = old
+    if rc:
+        sys.stdout.write(out)
+        sys.exit("c2force: compile failed (cl rc %d)" % rc)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    return log, os.path.join(keep, stem + ".obj")
+
+
+def ncol_rec(log, func):
+    """The NColor record (c2ncol.parse_all) of the function named func: exact, ?func@.., or the one containing it."""
+    import c2ncol
+    fns = [f for f in c2ncol.parse_all(log) if f["cands"] and f.get("func")]
+    for test in (lambda n: n == func, lambda n: n.startswith("?%s@" % func), lambda n: func in n):
+        hit = [f for f in fns if test(f["func"])]
+        if hit and len({f["func"] for f in hit}) == 1:
+            return hit[-1]
+        if hit:
+            sys.exit("c2force: --func %r matches %s: give the decorated name" % (func, ", ".join(sorted({f["func"] for f in hit}))))
+    return None
+
+
+def obj_func64(obj, fname):
+    """(Coff, symbol, listing rows, extent) of fname in an AMD64 object, or None."""
+    import x64check
+    coff = x64check.Coff(obj)
+    fns = [s for s in coff.functions() if s["name"] == fname]
+    if not fns:
+        return None
+    s = fns[0]
+    sec = coff.sections[s["section"]]["data"]
+    nxt = [x["value"] for x in coff.functions() if x["section"] == s["section"] and x["value"] > s["value"]]
+    end = min(nxt) if nxt else len(sec)
+    return coff, s, [(o, k.strip()) for o, k in x64check.listing(sec[s["value"]:end], 0)], end - s["value"]
+
+
+def orig_rows64(path):
+    """Rows (offset, key) of an original listing file (`+0x0000  mov  qword ptr [rsp + 8], rbx` per line), in
+    x64check.listing's spelling: [rip ...] -> [rip], a direct call -> call <target>."""
+    rows = []
+    for ln in open(path, errors="replace"):
+        m = re.match(r"\s*(\+0x[0-9a-f]+)\s+(\S+)\s*(.*?)\s*$", ln)
+        if not m:
+            continue
+        mn, ops = m.group(2), re.sub(r"\s+", " ", m.group(3))
+        ops = re.sub(r"\[rip[^\]]*\]", "[rip]", ops)
+        if mn == "call" and not re.search(r"\[|^r\w+$", ops):
+            ops = "<target>"
+        rows.append((m.group(1), (mn + " " + ops).strip()))
+    return rows
+
+
+def unwind64(coff, sym, extent):
+    """The non-volatile registers the function's unwind data saves (every .pdata fragment that starts inside it:
+    UWOP_PUSH_NONVOL, SAVE_NONVOL(_FAR), SAVE_XMM128(_FAR)), the frame register (SET_FPREG) and the fragment count."""
+    import struct
+    saved, frame, frags = set(), None, 0
+    lo, hi = sym["value"], sym["value"] + extent
+    for sec in coff.sections[1:]:
+        if not sec["name"].startswith(".pdata"):
+            continue
+        rel = {off: ix for off, ix, kind in sec["relocs"]}
+        d = sec["data"]
+        for e in range(0, len(d) - 11, 12):
+            b, u = coff.symbols.get(rel.get(e)), coff.symbols.get(rel.get(e + 8))
+            if not b or not u or b["section"] != sym["section"]:
+                continue
+            if not lo <= b["value"] + struct.unpack_from("<I", d, e)[0] < hi:
+                continue
+            frags += 1
+            x = coff.sections[u["section"]]["data"]
+            p = u["value"] + struct.unpack_from("<I", d, e + 8)[0]
+            n, fr = x[p + 2], x[p + 3]
+            k = 0
+            while k < n:
+                op, info = x[p + 4 + 2 * k + 1] & 15, x[p + 4 + 2 * k + 1] >> 4
+                if op == 0:
+                    saved.add(GPR64[info])
+                elif op in (4, 5):
+                    saved.add(GPR64[info])
+                elif op in (8, 9):
+                    saved.add("xmm%d" % info)
+                elif op == 3:
+                    frame = GPR64[fr & 15]
+                k += 1 + {1: 1 if info == 0 else 2, 4: 1, 5: 2, 8: 1, 9: 2}.get(op, 0)
+    return saved, frame, frags
+
+
+def cs_used64(rows):
+    """Callee-saved registers the listing names (any width)."""
+    import x64metrics
+    out = set()
+    for _, k in rows:
+        for r in x64metrics.REGS.findall(k):
+            m = master64(r)
+            if m in CS64:
+                out.add(m)
+    return out
+
+
+def highbyte64(asm, fname):
+    """Instructions of fname in c2's own listing (/FAsc) that name ah/bh/ch/dh together with a register that needs a
+    REX prefix (spl bpl sil dil, r8..r15 in any width): x64 cannot encode them. NColor never allocates the high-byte
+    registers (no order list or initial set has them), so only a fixed ah (lahf / sahf, an 8-bit div) could meet a
+    forced REX byte register; the listing shows c2's intent, which a decode of the bytes would not."""
+    if not os.path.exists(asm):
+        return []
+    bad, on = [], False
+    for ln in open(asm, errors="replace"):
+        if re.match(r"^%s\s+PROC\b" % re.escape(fname), ln):
+            on = True
+        elif on and re.match(r"^%s\s+ENDP\b" % re.escape(fname), ln):
+            break
+        elif on and "\t" in ln and not ln.lstrip().startswith(";"):
+            ins = ln.split(";")[0]
+            if re.search(r"\b[abcd]h\b", ins) and re.search(r"\b(?:spl|bpl|sil|dil|r(?:8|9|1[0-5])[dwb]?)\b", ins):
+                bad.append(ins.strip())
+    return bad
+
+
+def score64(rows, orig, coff=None, sym=None, image=None, va=None, size=None):
+    """x64metrics against the original listing; with the image, also x64check's byte compare (errors)."""
+    import x64metrics, x64check
+    m = x64metrics.metrics(orig, rows)
+    if image is not None:
+        m["errors"] = x64check.compare(coff, image, sym, va, size)
+    return m
+
+
+def derive64(rec, pairs, fname, have=None):
+    """Directives from x64metrics' regpairs {our register: the original's}: every candidate region whose register's
+    master maps to another register. have: {(VAR, k): REG} directives so far (kept unless re-derived)."""
+    out = dict(have or {})
+    for c in rec["cands"]:
+        regs = [r["reg"] for r in c["regions"]]
+        for k, r in enumerate(regs):
+            m = master64(r)
+            w = pairs.get(m)
+            if not m or not w or w == m or (w in XMM64) != (m in XMM64):
+                continue
+            key = (c["name"], k + 1 if len(regs) > 1 else 0)
+            out[key] = w
+    return out
+
+
+def search64(src, cl, keep, fname, rec0, m0, score, max_compiles=30, say=print):
+    """Directives from the original, by trial (a forced choice moves other candidates, and a register pair of
+    x64metrics' map is shared by every candidate that had the register, of which often only one differs). Each step
+    takes the moves derive64 reads off the current compile's map (every candidate region whose register maps to
+    another), tries them all at once and then each one alone on top of the directives kept so far, and keeps the
+    trial closest to the original (edits, then mapcost, then the byte compare); it stops at the original, when no
+    trial is closer, or after max_compiles compiles. -> ({(VAR, k): REG}, metrics, compiles)."""
+    cache, n = {}, [0]
+
+    def trial(d):
+        t = tuple(sorted(d.items()))
+        if t not in cache:
+            if n[0] >= max_compiles:
+                return None
+            n[0] += 1
+            log, obj = compile64(src, cl, os.path.join(keep, "try%d" % n[0]), dirs_of(fname, d))
+            rec, f = ncol_rec(log, fname), obj_func64(obj, fname)
+            cache[t] = (score(f), rec) if f and rec else (None, None)
+        return cache[t]
+
+    def k(m):
+        return (m["edits"], m["mapcost"], len(m.get("errors") or []))
+    cur, cm, crec = {}, m0, rec0
+    while cm["edits"] or cm.get("errors"):
+        moves = {kk: v for kk, v in derive64(crec, cm["regpairs"], fname).items() if cur.get(kk) != v}
+        if not moves:
+            break
+        best = None
+        for d in [{**cur, **moves}] + [{**cur, kk: v} for kk, v in sorted(moves.items())]:
+            r = trial(d)
+            if r is None:
+                break
+            m, rec = r
+            if m is not None and (best is None or k(m) < k(best[1])):
+                best = (d, m, rec)
+            if m is not None and not m["edits"] and not m.get("errors"):
+                break
+        if best is None or k(best[1]) >= k(cm):
+            break
+        cur, cm, crec = best
+        say("# search: %s" % " ".join("%s=%s" % (v, r) for _, v, r in dirs_of(fname, cur)))
+        say(cm)
+    return cur, cm, n[0]
+
+
+def dirs_of(fname, d):
+    return [(fname, v + ("#%d" % k if k else ""), r) for (v, k), r in sorted(d.items())]
+
+
+def holder64(rec, e):
+    """For an `interferes` refusal: the candidate allocated before whose region holds the register over the range."""
+    if rec is None:
+        return ""
+    want = master64(e["want"])
+    names = [c["name"] for c in rec["cands"]]
+    me = names.index(e["var"]) if e["var"] in names else len(names)
+    for c in rec["cands"][:me]:
+        for r in c["regions"]:
+            if master64(r["reg"]) == want and r["first"] <= e["last"] and e["first"] <= r["last"]:
+                return "%s holds %s over %x..%x" % (c["name"], r["reg"], r["first"], r["last"])
+    if want in ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11") or want in XMM64[:6]:
+        return "no candidate holds it: a call's clobber, an argument / return register or a fixed operand in %x..%x" % (
+            e["first"], e["last"])
+    return "no candidate holds it: a fixed use of %s in %x..%x" % (want, e["first"], e["last"])
+
+
+def not_reached64(rec, var):
+    if rec is None:
+        return "the function was not register-allocated (not compiled, inlined away, or another name)"
+    base, _, nth = var.partition("#")
+    cs = [c for c in rec["cands"] if c["name"] == base or ("$" not in base and re.sub(r"\$\d+$", "", c["name"]) == base)]
+    if not cs:
+        return "no NColor candidate named %s (candidates: %s)" % (base, " ".join(c["name"] for c in rec["cands"][:30]))
+    n = sum(len(c["regions"]) for c in cs)
+    if nth and int(nth) > n:
+        return "%s has %d region(s), not %s" % (base, n, nth)
+    return "not seen in the forced compile (an earlier forced choice changed the regions?)"
+
+
+def run_check64(driver, objs, keep):
+    """Link each object with DRIVER (stock cl 17.00 x64 and link; kernel32.lib made from wine's exports) and run it
+    under wine; [(rc, output)]."""
+    d = os.path.join(keep, "run")
+    os.makedirs(d, exist_ok=True)
+    if not os.path.exists(os.path.join(K32, "kernel32.lib")):
+        import glob, pefile
+        dll = (glob.glob("/Applications/Wine*.app/Contents/Resources/wine/lib/wine/x86_64-windows/kernel32.dll") +
+               glob.glob("/usr/lib/wine/x86_64-windows/kernel32.dll") + glob.glob("/usr/lib*/wine/x86_64-windows/kernel32.dll"))
+        if not dll:
+            sys.exit("c2force: --run on x64 needs an x64 kernel32.lib (the SDK copy has none) and found no wine "
+                     "x86_64-windows/kernel32.dll to make one from")
+        os.makedirs(K32, exist_ok=True)
+        pe = pefile.PE(dll[0])
+        with open(os.path.join(K32, "kernel32.def"), "w") as f:
+            f.write("LIBRARY kernel32.dll\nEXPORTS\n")
+            f.writelines("  %s\n" % e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name)
+        rc, out = msvc.run("lib", ["/nologo", "/machine:x64", "/def:" + os.path.join(K32, "kernel32.def"),
+                                   "/out:" + os.path.join(K32, "kernel32.lib")], capture=True)
+        if rc:
+            sys.exit("c2force: lib /def failed\n" + out[-1500:])
+    dobj = os.path.join(d, "driver.obj")
+    rc, out = msvc.run("cl", ["/nologo", "/c", "/O2", "/EHsc", "/Fo" + dobj, os.path.abspath(driver)], capture=True)
+    if rc:
+        sys.exit("c2force: driver compile failed\n" + out[-1500:])
+    res = []
+    for k, o in enumerate(objs):
+        exe = os.path.join(d, "p%d.exe" % k)
+        rc, out = msvc.run("link", ["/nologo", "/OUT:" + exe, "/LIBPATH:" + K32, "/NODEFAULTLIB:uuid.lib", dobj, o],
+                           capture=True)
+        if rc:
+            sys.exit("c2force: link failed\n" + out[-1500:])
+        e = msvc.env()
+        msvc.ensure_wine(e)
+        with tempfile.TemporaryFile() as f:
+            p = subprocess.run(([] if msvc.NATIVE else ["wine"]) + [exe], env=e, stdin=subprocess.DEVNULL, stdout=f,
+                               stderr=subprocess.STDOUT, timeout=120)
+            f.seek(0)
+            res.append((p.returncode, f.read().decode("latin-1").replace("\r\n", "\n")))
+    return res
+
+
+def hookchk64(fp, path):
+    """The x64 decision point in the pristine c2.dll: `call NColDeterminePhysregAvail` right before it, >= 5 bytes of
+    whole instructions there, no rel8 / rel32 branch into the displaced bytes, and the two c2 functions the DLL
+    calls begin as functions (push ebp; mov ebp, esp)."""
+    import capstone, pefile, struct
+    pe = pefile.PE(path, fast_load=True)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    img = pe.get_memory_mapped_image()
+    at = int(fp["at"], 16)
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    probs = []
+    before = list(md.disasm(img[at - 24 - base:at - base], at - 24))
+    if not any(i.mnemonic == "call" and i.op_str == "0x%x" % int(fp["dpa"], 16) and i.address + i.size + 16 > at
+               for i in before):
+        probs.append("no `call %s` (NColDeterminePhysregAvail) just before %x" % (fp["dpa"], at))
+    ins = list(md.disasm(img[at - base:at - base + 32], at))
+    n = k = 0
+    while n < 5 and k < len(ins):
+        n += ins[k].size
+        k += 1
+    if n < 5:
+        probs.append("fewer than 5 bytes decode at %x" % at)
+    for f in ("ffo", "covered"):
+        a = int(fp[f], 16) - base
+        if img[a:a + 3] != b"\x55\x8b\xec":
+            probs.append("%s %s does not begin `push ebp; mov ebp, esp`" % (f, fp[f]))
+    # inside the hooked function (fp["func"]: its first and end address) only instruction starts of the linear
+    # decode count; elsewhere every byte pattern does (the conservative scan of hookchk)
+    f0, f1 = (int(x, 16) for x in fp["func"])
+    starts = {i.address for i in md.disasm(img[f0 - base:f1 - base], f0)}
+    text = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    lo, hi = text.VirtualAddress, text.VirtualAddress + text.Misc_VirtualSize
+    for o in range(lo, hi - 1):
+        b = img[o]
+        tg = None
+        if b in (0xe8, 0xe9) and o + 5 <= hi:
+            tg = base + o + 5 + struct.unpack_from("<i", img, o + 1)[0]
+        elif b == 0x0f and 0x80 <= img[o + 1] <= 0x8f and o + 6 <= hi:
+            tg = base + o + 6 + struct.unpack_from("<i", img, o + 2)[0]
+        elif 0x70 <= b <= 0x7f or b == 0xeb:
+            tg = base + o + 2 + struct.unpack_from("<b", img, o + 1)[0]
+        if tg is not None and at < tg < at + n and not (f0 <= base + o < f1 and base + o not in starts):
+            probs.append("%x may branch into the displaced bytes %x..%x" % (base + o, at, at + n))
+    return probs
+
+
+def main64(argv):
+    import x64check
+    ap = argparse.ArgumentParser(prog="c2force.py", usage=USAGE64)
+    ap.add_argument("src")
+    ap.add_argument("--func", required=True)
+    ap.add_argument("--force", action="append", default=[])
+    ap.add_argument("--directives")
+    ap.add_argument("--image", help="the original PE32+ executable (with --va): x64check's byte compare")
+    ap.add_argument("--va")
+    ap.add_argument("--size", type=int)
+    ap.add_argument("--asm-vs", help="the original's listing (rows `+0x0000  mnem ops`)")
+    ap.add_argument("--max-compiles", type=int, default=30, help="deriving directives: at most N forced compiles "
+                    "in the search (default 30)")
+    ap.add_argument("--run", help="DRIVER.c / .cpp: link both objects with it, run under wine, compare the outputs")
+    ap.add_argument("--write-directives", help="write the directives used (given or derived) to FILE, the C2FORCE "
+                    "format: the file to check in beside the source and give to --directives")
+    ap.add_argument("--keep")
+    tool, cl = c2trace.split_cl(argv)
+    a = ap.parse_args(tool)
+    keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force64_")
+    src = os.path.abspath(a.src)
+    pe = orig = None
+    if a.image:
+        if not a.va:
+            sys.exit("c2force: --image needs --va")
+        pe = x64check.Pe(a.image)
+        va = int(a.va, 16)
+        size = a.size
+        if not size:
+            import lift2il64
+            size = (lift2il64.index(lift2il64.Image(a.image)).get(va) or {}).get("size")
+            if not size:
+                sys.exit("c2force: no size for %s (give --size)" % a.va)
+        orig = x64check.listing(pe.read(va, size), va)
+        orig = [(o, k.strip()) for o, k in orig]
+    elif a.asm_vs:
+        orig = orig_rows64(a.asm_vs)
+
+    log0, obj0 = compile64(src, cl, os.path.join(keep, "base"))
+    rec0 = ncol_rec(log0, a.func)
+    if rec0 is None:
+        sys.exit("c2force: no NColor run for a function matching %r" % a.func)
+    fname = rec0["func"]
+    f0 = obj_func64(obj0, fname)
+
+    def score(f):
+        if orig is None or f is None:
+            return None
+        coff, sym, rows, ext = f
+        return score64(rows, orig, coff, sym, pe, va if pe else None, size if pe else None)
+
+    def line(tag, m):
+        return "%s: edits %d shape %d mapcost %d%s" % (tag, m["edits"], m["edits_noreg"], m["mapcost"],
+                                                        "; bytes: %s" % (m["errors"][0] if m["errors"] else "MATCH")
+                                                        if "errors" in m else "")
+    m0 = score(f0)
+    dirs = [(fname, v, r) for v, r in (parse_force64(x) for x in a.force)]
+    if a.directives:
+        dirs += read_directives(a.directives)
+    derived = None
+    if not dirs and orig is not None:
+        derived, ms, n = search64(src, cl, keep, fname, rec0, m0, score, a.max_compiles,
+                                  say=lambda t: print(t if not isinstance(t, dict) else line("#   ", t)))
+        print("# directives derived from the original (x64metrics' register map, tried one move at a time, %d "
+              "compile(s)): %s" % (n, " ".join("%s=%s" % (v, r) for _, v, r in dirs_of(fname, derived)) or "none"))
+        dirs = dirs_of(fname, derived)
+        if not dirs:
+            print(line("# unforced against the original", m0))
+            print("# oracle: no NColor candidate's register move brings the code closer (regpairs %s): nothing to "
+                  "force" % ({k: v for k, v in m0["regpairs"].items() if k != v} or "{}"))
+            print(NOTE)
+            return 0
+    if not dirs:
+        sys.exit("c2force: nothing to force (give --force reg:VAR=REG, --directives, or --image / --asm-vs to derive)")
+    if a.write_directives:
+        with open(a.write_directives, "w") as f:
+            f.write("# c2force directives (docs/c2/c2force.md, x64; cl 17.00 NColor) for %s: reg FUNC VAR REG\n"
+                    "# an oracle's input: a build forced with them is never a match\n" % os.path.basename(src))
+            f.writelines("reg %s %s %s\n" % d for d in dirs)
+        print("# directives written to %s" % a.write_directives)
+
+    log1, obj1 = compile64(src, cl, os.path.join(keep, "forced"), dirs)
+    if "# c2force point" not in log1 or "# c2force point -1" in log1:
+        sys.exit("c2force: the traced c2trace.dll did not set up the decision point (old DLL? run "
+                 "`c2trace.py install` under --c2 17.00)")
+    rec1 = ncol_rec(log1, fname)
+    f1 = obj_func64(obj1, fname)
+    m1 = score(f1)
+
+    ev, echo = force_log64(log1)
+    print("%s  c2 %s (x64 NColor)  %d directive(s)%s" % (fname, c2trace.c2build.name(), len(dirs),
+                                                          "  (derived)" if derived is not None else ""))
+    counts = collections.Counter()
+    dead, base = set(), 0                       # directives that did nothing: left out of --write-directives
+    final = {c["name"]: c for c in (rec1 or {}).get("cands", [])}
+    for k, (f, v, r) in enumerate(dirs):
+        es = ev.get(k, [])
+        head = "  reg %-12s %-6s" % (v, r)
+        if echo.get(k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        if not es:
+            print(head + " not reached: " + not_reached64(rec0 if f == fname else None, v))
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        for e in es:
+            if e["what"] in ("applied", "same"):
+                c = final.get(e["var"])
+                fin = [x for x in (c or {}).get("final") or [] if x != "-"]
+                undone = ""
+                if fin and master64(e["want"]) not in {master64(x) for x in fin}:
+                    undone = "; UNDONE later: final %s%s" % (",".join(fin), " (given back by NColPostspill)" if any(
+                        master64(g) == master64(e["want"]) for g in (rec1 or {}).get("given", [])) else "")
+                if e["what"] == "applied":
+                    print(head + " applied  %s region #%d %x..%x: %s -> %s%s" % (e["var"], e["nth"], e["first"],
+                                                                               e["last"], e["had"], e["want"], undone))
+                else:
+                    print(head + " applied  %s region #%d %x..%x: already %s (the compiler's own choice)%s" % (
+                        e["var"], e["nth"], e["first"], e["last"], e["had"], undone))
+            else:
+                why = e["why"] or "?"
+                if why.startswith("interferes"):
+                    why = "interferes: " + holder64(rec1, e)
+                print(head + " REFUSED  %s region #%d %x..%x: kept %s; %s; useable %s" % (
+                    e["var"], e["nth"], e["first"], e["last"], e["had"], why, ",".join(e["avail"])))
+        kinds = {e["what"] for e in es}
+        counts["refused" if kinds == {"refused"} else "applied"] += 1
+        if kinds == {"refused"}:
+            dead.add(base + k)
+    print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
+    if a.write_directives and dead:
+        rewrite_directives(a.write_directives, ["reg %s %s %s" % d for d in dirs], dead)
+
+    if rec1 is not None:
+        b0 = {c["name"]: [r["reg"] for r in c["regions"]] for c in rec0["cands"]}
+        moved = ["%s %s->%s" % (c["name"], ",".join(b0.get(c["name"], ["?"])), ",".join(r["reg"] for r in c["regions"]))
+                 for c in rec1["cands"] if b0.get(c["name"]) != [r["reg"] for r in c["regions"]]]
+        print("# registers that moved (c2ncol regions, unforced -> forced): %s" % (" ".join(moved) or "none"))
+    if f0 and f1:
+        import x64metrics
+        print("# forced listing against the unforced one: %d edits (%d -> %d instructions)" % (
+            x64metrics.lev(x64metrics.keys(f0[2]), x64metrics.keys(f1[2])), len(f0[2]), len(f1[2])))
+        u0, u1 = unwind64(f0[0], f0[1], f0[3]), unwind64(f1[0], f1[1], f1[3])
+        used = cs_used64(f1[2])
+        miss = sorted(used - u1[0] - ({u1[1]} if u1[1] else set()))
+        print("# prologue / unwind: unforced saves %s, forced saves %s (%d .pdata fragment(s)); forced code names "
+              "callee-saved %s: %s" % (",".join(sorted(u0[0])) or "-", ",".join(sorted(u1[0])) or "-", u1[2],
+                                       ",".join(sorted(used)) or "-",
+                                       "every one saved in the unwind data" if not miss else
+                                       "NOT SAVED: %s (the unwind data does not restore them)" % ",".join(miss)))
+        hb = highbyte64(os.path.splitext(obj1)[0] + ".asm", fname)
+        if hb:
+            print("# HIGH-BYTE CONFLICT: ah/bh/ch/dh with a REX register in one instruction (no encoding): %s" % hb[:3])
+    if m0 is not None and m1 is not None:
+        print(line("# unforced against the original", m0))
+        print(line("# forced against the original", m1))
+        exact = m1["edits"] == 0 and not m1.get("errors")
+        if exact:
+            print("# oracle: with these registers forced the code is the original's%s: register choice is the only "
+                  "difference. Next: the source edit that makes stock c2 choose them (realize --from-ncol, "
+                  "ncolsim want)." % (" (bytes equal)" if pe else " (listing equal)"))
+        else:
+            print("# oracle: still %d edits (shape %d) from the original with these registers forced: a difference "
+                  "besides NColor's choice (or a choice refused / not reached). Remaining pairs: %s" % (
+                      m1["edits"], m1["edits_noreg"], {k: v for k, v in m1["regpairs"].items() if k != v} or "-"))
+    if a.run:
+        res = run_check64(a.run, [obj0, obj1], keep)
+        same = res[0] == res[1]
+        print("# run %s: unforced rc %d, forced rc %d, outputs %s (%d lines)" % (
+            os.path.basename(a.run), res[0][0], res[1][0], "EQUAL" if same else "DIFFER", res[0][1].count("\n")))
+        if not same:
+            for x in difflib.unified_diff(res[0][1].splitlines(), res[1][1].splitlines(), "unforced", "forced", lineterm="", n=1):
+                print("    " + x)
+    print("# kept %s (base/, forced*/: logs, listings, objects; c2force.txt: the directives)" % keep)
+    print(NOTE)
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["--hookchk"]:
+        bad = 0
+        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00"]:
+            p = hookchk(b) + hookchk_more(b)          # (T32 M2/M4: the slot and schedule points)
+            print("%-12s %s" % (b, "ok" if not p else "; ".join(p)))
+            bad += bool(p)
+        return int(bad > 0)
+    if c2trace.c2build.get("arch") == "x64":          # cl 17.00: NColor (T32 M3)
+        return main64(argv)
+    ap = argparse.ArgumentParser(prog="c2force.py", usage=__doc__)
+    ap.add_argument("src")
+    ap.add_argument("--func", required=True)
+    ap.add_argument("--force", action="append", default=[])
+    ap.add_argument("--directives")
+    ap.add_argument("--asm-vs")
+    ap.add_argument("--asm-func")
+    ap.add_argument("--run", help="DRIVER.c: link both objects with it, run, compare the outputs")
+    ap.add_argument("--keep")
+    ap.add_argument("--write-directives", help="write the directives used (given or derived) to FILE (C2FORCE format)")
+    ap.add_argument("--minimize", action="store_true", help="with --asm-vs and --write-directives, when the forced "
+                    "compile is the original's: leave out every directive (and order-chain node) the match does not "
+                    "need, one forced compile per trial, and write the rest")
+    ap.add_argument("--derive", default=None,
+                    help="with --asm-vs: the kinds to derive from the original (reg,slot,scratch,order; the default "
+                         "when no directives are given). Given together with --directives / --force, it derives a "
+                         "second round on a compile forced with them, and adds what it finds")
+    tool, cl = c2trace.split_cl(argv)
+    a = ap.parse_args(tool)
+    if a.minimize and not (a.asm_vs and a.write_directives):
+        sys.exit("c2force: --minimize needs --asm-vs (what to match) and --write-directives (where to write the rest)")
+    if not c2trace.force_point("reg"):
+        sys.exit("c2force: c2 %s has no register decision point in its build table (\"force\")" % c2trace.c2build.name())
+    keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force_")
+    src = os.path.abspath(a.src)
+
+    log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base"), a.func)
+    fn0 = pick_func(rows_of(log0, a.func), a.func)
+    if fn0 is None:
+        sys.exit("c2force: no function matching %r was register-allocated" % a.func)
+    fname = fn0["name"]
+    if len(fname) >= 79:
+        # the trace logs names cut to 79 characters, but the DLL compares a directive's FUNC with c2's whole name: a
+        # cut name in the directives is never reached (M&B, long C++ names). The full decorated --func restores it.
+        if len(a.func) > len(fname) and a.func.startswith(fname):
+            fname = a.func
+        elif a.func not in (fname, "_" + fname):
+            sys.exit("c2force: %r is cut to 79 characters in the trace: give the full decorated name as --func "
+                     "(the directives need it)" % fname)
+    asm_func = a.asm_func or fname
+
+    explicit = bool(a.force or a.directives)
+    # a second round (--derive with directives): each kind is derived on a compile that has the given ones forced
+    derive = set((a.derive or "reg,slot,scratch,order").split(",")) if a.asm_vs and (not explicit or a.derive) else set()
+    wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "scratch:"))]
+    dirs = [(fname, v, r) for v, r in wants]
+    sdirs = [(fname,) + parse_slot(x) for x in a.force if x.startswith("slot:")]      # T32 M2
+    more = read_more(a.directives) if a.directives else {}
+    odirs = [(fname,) + parse_order(x) for x in a.force if x.startswith("order:")]       # T32 M4
+    cdirs = [(fname,) + parse_scratch(x) for x in a.force if x.startswith("scratch:")]   # scratch picks
+    if a.directives:
+        dirs += read_directives(a.directives)
+        sdirs += [(f, v, int(o, 0)) for f, v, o in more.get("slot", [])]
+        for f in more.get("order", []):
+            m = re.fullmatch(r"(\S+) (\d+) (\d+(?: *< *\d+)+)", " ".join(f))
+            if not m:
+                sys.exit("c2force: %s: %r: want `order FUNC R L1 < L2 [< ..]`" % (a.directives, " ".join(["order"] + f)))
+            odirs.append((m.group(1), int(m.group(2)), [int(x) for x in re.split(r" *< *", m.group(3))]))
+        for f in more.get("scratch", []):
+            if len(f) not in (3, 4) or (len(f) == 4 and f[3] != "keep") or not re.fullmatch(r"t\d+(#\d+)?", f[1]):
+                sys.exit("c2force: %s: %r: want `scratch FUNC tN[#k] REG [keep]`" % (a.directives, " ".join(["scratch"] + f)))
+            cdirs.append((f[0], f[1], " ".join(f[2:])))
+    s0 = res0 = None
+    if sdirs or "slot" in derive:                  # the unforced packing: names, not-reached reasons, derivation
+        s0, res0, sasm = slots_snap(src, fname, cl, os.path.join(keep, "slots"))
+    if "slot" in derive and s0 is not None:
+        dslots, oi = derive_slots(s0, res0, sasm, a.asm_vs)
+        if dslots:
+            print("# slot directives derived from %s (c2slots: the original's offset per element, frame shift %s)" % (
+                a.asm_vs, oi.get("shift")))
+        for nm, o, note in dslots:
+            if any(d[1] == nm for d in sdirs):        # given already (a second round)
+                continue
+            if "not derived" in note:
+                print("#   skip %s -> %d: %s" % (nm, o, note))
+            else:
+                sdirs.append((fname, nm, o))
+                print("#   slot %s %s %d   (%s)" % (fname, nm, o, note))
+    derived = []
+    if "reg" in derive:
+        derived, srcs = regmap_wants(src, a.func, a.asm_vs, asm_func, cl, keep)
+        colour = {r["name"] for r in fn0["rows"]}
+        print("# directives derived from %s (regmap: the original's register per value)" % a.asm_vs)
+        given = {d[1] for d in dirs}                   # a second round keeps the given directive for a value
+        for var, reg, note in derived:
+            if var in given:
+                continue
+            if reg and var in colour:
+                dirs.append((fname, var, reg))
+                print("#   reg %s %s %s%s" % (fname, var, reg, ("   (" + note + ")") if note else ""))
+            else:
+                why = note if not reg else "not a Color web: %s" % (
+                    srcs.get(var) or srcs.get("_" + var) or "no regs row").replace("%s", var)
+                print("#   skip %s%s: %s" % (var, " -> " + reg if reg else "", why))
+    if "scratch" in derive:                       # on a compile with the registers and slots above forced
+        if not c2trace.force_point("scratch"):
+            sys.exit("c2force: c2 %s has no scratch decision point in its build table (\"force\": \"scratch\")" %
+                     c2trace.c2build.name())
+        pk = scratch_picks(src, cl, os.path.join(keep, "scratch"), fname, a.asm_vs,
+                           ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
+                           ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs))
+        dc = derive_scratch(pk, fname)
+        print("# scratch directives derived from %s (c2scratch: the original's register per pick; %d picks, %d "
+              "differ)" % (a.asm_vs, len(pk), len(dc)))
+        for f, t, r, note in dc:
+            cdirs.append((f, t, r))
+            print("#   scratch %s %s %s   (%s)" % (f, t, r, note))
+    if "order" in derive:                         # on a compile with the registers, slots, scratch picks forced
+        if not c2trace.force_point("sched"):
+            sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" %
+                     c2trace.c2build.name())
+        regs_ = sched_regions(src, cl, os.path.join(keep, "sched"), fname, a.asm_vs, asm_func,
+                              ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
+                              ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs))
+        dd = derive_orders(regs_, fname)
+        nl = sum(1 for x in regs_ if x[3] is None)
+        print("# order directives derived from %s (schedwant: the original's issue order per region; %d regions, %d "
+              "differ, %d not located)" % (a.asm_vs, len(regs_), len(dd), nl))
+        have = {(f, r) for f, r, _ in odirs}         # a second round keeps the given chain of a region
+        for f, r, ch, how in dd:
+            if (f, r) in have:
+                continue
+            odirs.append((f, r, ch))
+            print("#   order %s %d %s   (%s)" % (f, r, " < ".join(map(str, ch)), how))
+    if not dirs and not sdirs and not odirs and not cdirs and a.asm_vs:
+        L0 = tsweep.listing_instrs(asm0, fname)
+        orig = tsweep.orig_instrs(a.asm_vs)
+        print("# against %s: bdiff %d rdiff %d" % (a.asm_vs, tsweep.bdiff(L0, orig), tsweep.rdiff(L0, orig)))
+        print("# oracle: nothing derived (%s; no slot, scratch pick or issue order differs as read): the difference "
+              "is outside these choices (source structure, a choice the alignment cannot read)" % (
+                  "%d register value(s) skipped" % len(derived) if derived else "regmap: every value agrees"))
+        print(NOTE)
+        return 0
+    if cdirs and not c2trace.force_point("scratch"):
+        sys.exit("c2force: c2 %s has no scratch decision point in its build table" % c2trace.c2build.name())
+    if not dirs and not sdirs and not odirs and not cdirs:
+        sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF / order:R:A<B or --directives)")
+    if odirs and not c2trace.force_point("sched"):
+        sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" % c2trace.c2build.name())
+    if sdirs and not c2trace.force_point("slot"):
+        sys.exit("c2force: c2 %s has no slot decision point in its build table (\"force\": \"slot\")" % c2trace.c2build.name())
+
+    slines = ["slot %s %s %d" % d for d in sdirs]
+    if a.write_directives:                          # the file to keep beside the source (CI: --directives FILE)
+        with open(a.write_directives, "w") as f:
+            f.write("# c2force directives (docs/c2/c2force.md) for %s, c2 %s: an oracle's input; a build forced with "
+                    "them is never a match\n" % (os.path.basename(src), c2trace.c2build.name()))
+            f.writelines("reg %s %s %s\n" % d for d in dirs)
+            f.writelines(x + "\n" for x in slines + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs))
+        print("# directives written to %s" % a.write_directives)
+    clines = ["scratch %s %s %s" % d for d in cdirs]
+    log1, asm1, obj1 = compile_one(src, cl, os.path.join(keep, "forced"), a.func, dirs, slines + clines + order_lines(odirs))
+    if "# c2force point -1" in log1 or "# c2force point" not in log1:
+        sys.exit("c2force: the traced c2trace.dll did not set up the decision point (old DLL? run `c2trace.py install`)")
+    ev, echo = force_log(log1)
+    fn1 = pick_func(rows_of(log1, a.func), a.func)
+
+    print("%s  c2 %s  %d directive(s)" % (fname, c2trace.c2build.name(), len(dirs) + len(sdirs) + len(cdirs) + len(odirs)))
+    counts = collections.Counter()
+    dead, base = set(), 0                       # directives that did nothing: left out of --write-directives
+    for k, (f, v, r) in enumerate(dirs):
+        es = ev.get(k, [])
+        head = "  reg %-12s %-6s" % (v, r)
+        if echo.get(k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        if not es:
+            print(head + " not reached: " + not_reached(fn0 if f == fname else None, v))
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        for e in es:
+            if e["what"] == "applied":
+                print(head + " applied  web %x (colouring #%d): %s -> %s" % (e["web"], e["nth"], e["had"], e["want"]))
+            elif e["what"] == "same":
+                print(head + " applied  web %x (colouring #%d): already %s (the compiler's own choice)" % (e["web"], e["nth"], e["had"]))
+            else:
+                why = e["why"]
+                if why.startswith("interferes"):
+                    why = "interferes: " + holder(fn1, e)
+                print(head + " REFUSED  web %x (colouring #%d): kept %s; %s; avail %s" % (
+                    e["web"], e["nth"], e["had"], why, ",".join(e["avail"])))
+        kinds = {e["what"] for e in es}
+        counts["refused" if kinds == {"refused"} else "applied"] += 1
+        if kinds == {"refused"}:
+            dead.add(base + k)
+    if sdirs:                                       # T32 M2: slot directives follow the reg lines in the file
+        if "# c2force slotpoint" not in log1 or "# c2force slotpoint -1" in log1:
+            sys.exit("c2force: the traced c2trace.dll did not set up the slot point (old DLL? run `c2trace.py install`)")
+        counts.update(report_slots(sdirs, len(dirs), slot_log(log1), echo, s0, fname, dead))
+    if cdirs:                                       # scratch directives follow the slot lines
+        counts.update(report_scratch(cdirs, len(dirs) + len(sdirs), scratch_log(log1), echo, fname, dead))
+    if odirs:                                       # T32 M4: order directives follow the scratch lines
+        if "# c2force schedpoint" not in log1 or "# c2force schedpoint -1" in log1:
+            sys.exit("c2force: the traced c2trace.dll did not set up the schedule points (old DLL? `c2trace.py install`)")
+        oev, picks = order_log(log1)
+        counts.update(report_orders(odirs, len(dirs) + len(sdirs) + len(cdirs), oev, echo, picks, fname, dead))
+    print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
+    if a.write_directives and dead:
+        rewrite_directives(a.write_directives, ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs),
+                           dead)
+    if sdirs:
+        print("# slots that moved (listing, unforced -> forced): %s" % (" ".join(slot_moves(asm0, asm1, fname)) or "none"))
+
+    if fn1 is not None and dirs:
+        moved = []
+        o = collections.Counter()
+        b0 = collections.defaultdict(list)
+        for r in fn0["rows"]:
+            b0[r["name"]].append(r.get("out"))
+        seen = collections.Counter()
+        for r in fn1["rows"]:
+            nm = r["name"]
+            was = b0[nm][seen[nm]] if seen[nm] < len(b0[nm]) else None
+            seen[nm] += 1
+            if was != r.get("out"):
+                moved.append("%s %s->%s" % (nm, was, r.get("out")))
+        print("# registers that moved (regs, unforced -> forced): %s" % (" ".join(moved) or "none"))
+
+    L0, L1 = tsweep.listing_instrs(asm0, fname), tsweep.listing_instrs(asm1, fname)
+    print("# forced listing against the unforced one: bdiff %d (%d -> %d instructions)" % (
+        tsweep.bdiff(L1, L0), len(L0), len(L1)))
+    if a.asm_vs:
+        orig = tsweep.orig_instrs(a.asm_vs)
+        b0_, b1_ = tsweep.bdiff(L0, orig), tsweep.bdiff(L1, orig)
+        r0_, r1_ = tsweep.rdiff(L0, orig), tsweep.rdiff(L1, orig)
+        print("# against %s: unforced bdiff %d rdiff %d; forced bdiff %d rdiff %d" % (a.asm_vs, b0_, r0_, b1_, r1_))
+        what = " and ".join(x for x, on in (("registers", dirs), ("slots", sdirs), ("scratch picks", cdirs),
+                                            ("orders", odirs)) if on)
+        if b1_ == 0:
+            print("# oracle: with these %s forced the code is the original's (bdiff 0): %s choice is the only "
+                  "difference. Next: find the source edit that makes stock c2 choose them (rasim need/want, slotwant)."
+                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick")))
+            if a.minimize:
+                lines = [x for k, x in enumerate(["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs))
+                         if k not in dead]
+                short = minimize(lines, lambda ls: forced_bdiff(src, cl, os.path.join(keep, "min"), a.func, ls, orig,
+                                                                fname) == 0)
+                with open(a.write_directives, "w") as f:
+                    f.write("# c2force directives (docs/c2/c2force.md) for %s, c2 %s, minimized (each one needed for "
+                            "bdiff 0 against %s): an oracle's input; a build forced with them is never a match\n" % (
+                                os.path.basename(src), c2trace.c2build.name(), os.path.basename(a.asm_vs)))
+                    f.writelines(x + "\n" for x in short)
+                print("# minimized: %d -> %d directive(s), written to %s" % (len(lines), len(short), a.write_directives))
+        else:
+            print("# oracle: still %d from the original with the %s forced: there is a difference besides "
+                  "these choices (or a choice not forced / refused). Where the forced listing differs:" % (b1_, what))
+            show_diff(L1, orig)
+    if a.run:
+        res = run_check(a.run, [obj0, obj1], keep, cl)
+        same = res[0] == res[1]
+        print("# run %s: unforced rc %d, forced rc %d, outputs %s (%d lines)" % (
+            os.path.basename(a.run), res[0][0], res[1][0], "EQUAL" if same else "DIFFER", res[0][1].count("\n")))
+        if not same:
+            for x in difflib.unified_diff(res[0][1].splitlines(), res[1][1].splitlines(), "unforced", "forced", lineterm="", n=1):
+                print("    " + x)
+    print("# kept %s (base/, forced/: logs, listings, objects; forced/c2force.txt: the directives)" % keep)
+    print(NOTE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(c2trace.pipe_safe(main, sys.argv[1:]))

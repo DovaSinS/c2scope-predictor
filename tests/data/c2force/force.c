@@ -1,0 +1,35 @@
+/* c2force probes (docs/c2/c2force.md; tests/run_tests.py c2force_tests). Each function is called by driver.c. */
+int g;
+
+/* the tracer demo: i, t132, s, t, n, a take eax, ecx, edx, esi, edi, ebx in pop order (all weights 0) */
+int sum(int *a, int n, int k)
+{
+    int i, s = 0, t = 1;
+    for (i = 0; i < n; i++) {
+        s += a[i] * k;
+        t ^= a[i] + s;
+    }
+    g = t;
+    return s + t;
+}
+
+/* c is a byte value (stored as a byte): only eax, ebx, ecx, edx have a byte form */
+void bytes(unsigned char *d, const unsigned char *s, int n)
+{
+    int i;
+    unsigned char c = 0;
+    for (i = 0; i < n; i++) {
+        c = (unsigned char)(c * 3 + s[i]);
+        d[i] = c;
+    }
+}
+
+int h(int);
+
+/* x lives across a call: eax, ecx, edx are not in its avail set */
+int across(int x, int y)
+{
+    int r = h(y);
+    r += h(r + x);
+    return r * x + (x ^ y);
+}
