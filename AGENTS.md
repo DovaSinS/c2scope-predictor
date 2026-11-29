@@ -85,7 +85,8 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
 
     reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name; #k: k-th piece)
     scratch FUNC tN[#k] REG [keep]  # x86 RegAssign's eax/ecx/edx pick for temp tN (keep: leave the rotation cursor)
-    slot    FUNC VAR OFF            # x86: frame element VAR at OFF, inside the frame c2 already built
+    slot    FUNC VAR OFF            # frame element VAR at OFF, inside the frame c2 already built (x64: OFF pI =
+                                    # parameter home I, or a packed local offset)
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
 
 Workflow:
@@ -97,7 +98,10 @@ Workflow:
    --keep K -- FLAGS`. x64: `--c2 17.00 --image GAME.exe --va 0xVA --size N` instead of `--asm-vs` (no `--minimize`
    on x64; its files are 1 to 6 lines). Pass the full decorated name for long C++ names.
 3. Read the report: every directive `applied` or `same`; `bytes: MATCH` (x64) or `forced bdiff 0` (x86); on x64
-   no `NOT SAVED`, no `UNDONE later ... NColPostspill`, no `HIGH-BYTE CONFLICT`. Directives that were refused or not
+   no `NOT SAVED`, no `UNDONE later ... NColPostspill`, no `HIGH-BYTE CONFLICT`. x64 slot lines are
+   `slot FUNC VAR pI` (parameter home I) or `slot FUNC VAR N` (a packed local offset: the listing's `name$` minus the
+   argument area); the derive tries them after the registers, on the register-forced compile, and `# frame check:
+   the saves moved` is c2's own follow-up, not a problem. Directives that were refused or not
    reached are left out of the file (kept as `# dropped` comments).
 4. Not a match yet? The derive is one pass and a forced register can move other values:
    - derive again on top of what worked: `--directives F.c2force --derive scratch,order` (a second round);
@@ -118,7 +122,8 @@ What it cannot force (move on, or fix the source): x87 operand / stack order (`o
 `order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have:
 schedwant's `unalias:X`), SIB base/index order, which operand a two-address op overwrites, copy-propagated base
 registers, 13.10's Riscify registers, a slot that needs a new colour or another frame size (`noslot`), and on x64
-stack slots and partial register covers.
+partial register covers and where c2 puts a callee-saved save in the homes (it follows which homes the locals and
+parameter uses leave free; a slot move that changes the frame's size or saved set is refused `frame`).
 
 Pitfalls: run c2force from the c2scope directory with absolute paths; write directive files from Python or a quoted
 heredoc (`$S5`, `?$vector@` lose their `$` in a shell); take flags from the function's row (one x64 row needed

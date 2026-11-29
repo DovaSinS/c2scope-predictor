@@ -471,7 +471,7 @@ x64check's byte compare with relocations resolved.
 | ... **forced to 0 differences: bytes equal** | **59** (1..6 directives, most 2..3; 55 of them change the callee-saved saves) |
 | ... closer, not equal (median 22 -> 6 edits; 53 with fewer differing bytes, 10 with a shape difference left) | 60 |
 | ... no move brings it closer | 4 |
-| only stack slots differ (the register map is the identity): M2's | 101 |
+| only stack slots differ (the register map is the identity): "x64 slots" below (21 forced to bytes equal) | 101 |
 
 So for 59 of the 123 register-differing functions NColor's register choice is the **only** difference: the
 inverse search (realize --from-ncol, ncolsim want) has a precise target. The residuals keep a second cause: most
@@ -488,5 +488,138 @@ callee-saved register its unwind data does not save. Files: in work/ (batch.py, 
   emitter's scratch registers).
 - The derive search is greedy (one move at a time on top of the kept ones, all moves together first); two moves that
   only help together and that refuse alone are found only by the all-at-once trial.
-- The x64 stack frame (slots) is M2's: a residual whose register map is the identity but whose mapcost is not 0
-  is a slot difference, outside this milestone.
+- Stack slots: the next section (M2 on x64).
+
+## x64 slots: cl 17.00 StackPack (milestone 2 on x64)
+
+`slot FUNC VAR OFF` under `--c2 17.00`, with the x86 contract: VAR moves into bytes the frame already has (one
+colour's slot), the frame size never changes, every move is checked as a whole layout by c2's own rules and refused
+with the reason otherwise, and the later readers see the move.
+
+```sh
+# swap two locals' slots, and a local colour's q with home p1's f (the two spaces), then check the program
+uv run tools/c2force.py --c2 17.00 tests/data/c2force/slots64.cpp --func many64 --force 'slot:e$=4' \
+    --force 'slot:a$=0' --force 'slot:q$=p1' --force 'slot:f$=8' --run tests/data/c2force/slotdrv64.cpp -- /GS-
+# derived from the original: registers first, then slots on the register-forced compile
+uv run tools/c2force.py --c2 17.00 lifted.cpp --func FUN_<va> --image GAME.exe --va 0x<va> --size N \
+    --write-directives FUN_<va>.c2force -- /Gy /W0 /GS-
+```
+
+**Two spaces, so OFF says which [C].** The packer gives a parameter colour's members the parameter's home, offset
+8 + 8i from the entry rsp's return-address slot, and a local colour's members a packed offset ascending from 0
+(slots.md 6; work/port1700/slots_map.md 2.4 f). The numbers overlap (packed 8 and home p0 are both 8), so OFF is
+`pI` for home slot I (p0..p3 the register homes, p4.. stack arguments) and an integer for a packed local offset: the
+`offset` column of `c2trace.py slots`; the listing's `name$ = N` is packed + A for a local (A the outgoing-argument
+area) and 8 + 8i + F + pushes for a home. VAR is the listing's name (`x$`, `tv12`, `$T3`), its stem (`x`), or
+`@IDX`; the x64 listing numbers a block's locals itself (`ch$1`), so the DLL names every auto by its stem `ch$` and
+two of the same stem are `ambiguous` (give `@IDX`). Log lines as on x86, positions written `p1` / `16`:
+`# c2force N applied FUNC v_lh1$ elem 0 size 8 p0 -> p1 slot p1 8`.
+
+**The decision point and why [C].** ColorStackElements' own exit (100e1e5b) has 4 bytes before its `ret 8`, too few
+to displace, so the hook is its caller: `StackPack::StackPacking` right after `call ColorStackElements` returns,
+**10091af9** (`mov ecx, edi; mov [ebp-4], ecx`, 5 bytes; esi = this). There every element has its packed offset, the
+overlay list (TLS+0x11500, one node per colour, newest first) is built, and the colour sets and LiveOnDef are not yet
+freed (the loop at 10091afe frees them). Nothing has read an offset yet: StkStackAlloc then allotemps the cookie, EH
+catch objects and over-aligned locals above Alloc_local (bytes no overlay holds), MdmCalculateFrameInfo sizes the frame
+from Alloc_local and asks MdmUsesOneParamHomeLocation which homes are free for callee-saved saves (a home is used when
+its overlay lists another SYM), and MdmInsertEntryExit gives every SYM listed with a parameter (StkGetOverlayedSyms) the
+home delta F + pushes and every other local + A (slots_map.md 1.3, 3.2, 3.4). So an applied move also takes VAR out of
+its node's list and appends it to the target node's (at the tail: StkUpdateOverlayOffsets reads the head); a local
+node none of whose members stays gets size 0. The colour of each element is read from the colours' member sets; the
+node of colour c is the (ncolours - 1 - c)-th of the list, and the count must equal the colour count (else `layout`).
+Table: `force.slot` of the 17.00 build table (kind `stackpack`: `at`, `this`, the TLS offsets of FUNC, the overlay
+list, the no-home switch and MOD, the FUNC / StackPack / SYM offsets; cfg line `fslot64`). `--hookchk 17.00` checks
+that `at` follows `call ColorStackElements` (100e1b40), >= 5 bytes of whole instructions with no branch or return in
+them, and no rel8 / rel32 branch anywhere into them.
+
+**Legality, in this order [C]** (the rules ColorStackElements (c) 0x100e1e89..0x100e1f13 and colorElemental
+0x10052ec0 apply when they place an element):
+
+| reason | check |
+|---|---|
+| `missing` / `ambiguous` / `duplicate` | as on x86 (the refusal lists every element with its position) |
+| `param` | VAR is a parameter (kind 5; the dummy parameters `tvN` that fill unused homes too) |
+| `gs` | a colour has a GS level (/GS buffers; not checked, so refused) |
+| `layout` | the overlay node count is not the colour count, or VAR is not listed in its colour's node, or its offset is outside that node's range: nothing is forced |
+| `param-home` | OFF is a home and c2 offers no homes to locals here: FUNC+0x9c clear (dynamic alignment, ...) or TLS+0x116b8 set, a /GS cookie (MOD+0x396 & 1 and FUNC+0x68), GS copies (FUNC+0xe4 & 1) |
+| `noslot` | no such home (`pI` past the parameter colours), VAR larger than the home's colour (align4 of the parameter's size), or no local colour's range holds [OFF, OFF + size): the frame would grow |
+| `align` | a home: (8i) % (1 << (SYM+0x30 - 1)), the packer's own home test; a local: OFF % min(that, FUNC+0x4c or 16) |
+| `shared` | another auto with the same storage record overlaps |
+| `overlap` | an element of the same space whose final range (moved ones at their target) meets VAR's, with X in LiveOnDef[VAR] or VAR in LiveOnDef[X] or either never shares (SYM+0xa & 4: a parameter only passed on as a call argument refuses every local) |
+
+The directives of one function are a target layout, checked as a whole as on x86 (swaps apply; a move across the two
+spaces is one, `many64`'s q$ <-> f$).
+
+**The frame check (x64 only).** Moving a local into or out of a home changes which homes are free, and c2 decides
+the callee-saved saves after packing: it saves a register in a free home instead of pushing it when that is not
+dearer (MdmCalculateFrameInfo's smallest-k rule, slots_map.md 3.4), and puts a shrink-wrapped save in the lowest
+free home (slots.md 6.3 rule 5). So every forced compile with slot directives is compared with the same compile
+without them (the register directives only): its UNWIND_INFO per .pdata fragment (allocation, pushes, frame
+register, the set of saved registers, each save's offset) and `sub rsp`. If the allocation, the pushes, the frame
+register or the saved set differ, the moves that touch a home are refused `frame` (all of them when none does) and the
+function is compiled again without them: the frame size stays. If only a save's offset differs ("re-homed": rbx in p2
+instead of p3), the move stands and the report says so: that is c2's own follow-up, and it is the original's layout
+when the original's locals left the same homes free. Probe `frame64b`: t (indexed, so exact liveness) is dead before
+x, y, z, which take the three homes a call-argument-only parameter does not refuse; c2 pushes rbx, rsi, rdi. x moved
+into t's bytes frees a second home, and c2 would then save rbx and rsi there (`alloc 48 push rdi,rsi,rbx saves - ->
+alloc 48 push rdi saves rbx,rsi`): refused `frame`. The existing callee-saved check (every callee-saved register
+the code names is saved) runs on every forced object as before.
+
+**Derive.** With `--image` / `--asm-vs` and no directives: the register search first (M3); when the result is not the
+original's, c2slots traces the register-forced compile and `orig_map` reads the original's frame (orig_slots64:
+homes 8 + 8i, locals packed = key + body depth - A; its info now carries each element's region, so a home and a packed
+8 are told apart); every element the original has elsewhere with a majority of the votes becomes a candidate (`pI`
+for a home, the packed offset for a local; a split vote, an original home that is none of ours, or a negative packed
+offset is printed and not derived). The candidates are tried as the register search tries its moves: all at once,
+then each alone on top of the ones kept, the closest kept while it gets closer; a trial whose frame differs in size
+(above) does not count. The budget is what `--max-compiles` leaves after the registers. `--write-directives` writes
+the reg and slot lines; the dropped ones stay as comments.
+
+**Validation.** Probes `tests/data/c2force/slots64.cpp` + `slotdrv64.cpp` (`tests/probes/c2force64.py`, 12 slot
+checks with M3's 9):
+
+- `apart64`: b$ into the empty dummy home p3 **applied** (rbx's home save follows: re-homed); x$ into a$'s home
+  `overlap` (every escaped local is in every later call's may-use set, so all three conflict); zz `missing`.
+- `many64` (four homes and three local colours, all live): e$ / a$ swap local slots and q$ (8 bytes, a local colour)
+  / f$ (home p1) swap spaces, all four applied as one layout; e$ alone into a$'s slot `overlap`; at 2 `align`; b$ at
+  16 `noslot` (no local colour there); c$ into d$'s home `overlap`.
+- `keepn64`: n is only a call argument: x$ into its home `overlap` (never shares); n$ itself `param`.
+- `dyn64` (a 32-byte aligned local: dynamic alignment): x$ into a home `param-home`. `gsbuf64 /GS`: `gs`.
+- `frame64b`: `frame` (above). `saves64`: x$, y$ into the dummy homes applied, rbx's home save follows into p0.
+- Derive: many64's forced object as "the original" (`--asm-vs`): the four moves derived from the unforced source,
+  edits 0; the written file through `--directives` gives the same.
+- **Run-time equality**: the applied cases (apart64, many64, saves64), forced and unforced, linked with slotdrv64.cpp
+  (use64 also reports two live locals at one address) and run under wine, print the same.
+
+**Real cases.** The 161 x64 lifter rows M3 left (above): the 101 "only stack slots differ" rows (shape 0, the
+register map the identity, mapcost > 0) and the 60 "closer, not equal" ones, each derived from the original's bytes
+(`--image`, registers then slots, at most 40 forced compiles) and scored by x64check's byte compare (batch and per-row
+results in work/, not here).
+
+| rows | **bytes equal** with the forced choices | the rest |
+|---|---|---|
+| 101 "slots only" | **21** (slot directives only, 1 to 4 lines: mostly a local into another home, the original's homes free in another order, slots.md 6.3) | 5 closer with slots applied; 75 nothing to derive: 35 have no packed element (parameters only), 40 have every element at the original's offset already |
+| 60 "closer, not equal" | **22** (the M3 registers and 1 to 4 slot lines) | 38 left, 30 of them closer than with the registers alone |
+
+So 43 more functions reach 0 byte differences (M3: 59). What blocks the other 118, from the aligned listings: 82
+differ only in **a register that the majority map hides** (one value in rcx where the original has rdx while rcx and
+rdx map to themselves everywhere else, so x64metrics' regpairs are the identity and the register derive names no
+move): the "slots only" label was the metric's, not the cause; 16 differ in **where a callee-saved register is
+saved** (a home the original left free that ours uses for a parameter or the other way round: no element moves,
+slots.md 6.3; 15 of them with a hidden register too); 9 keep an element slot difference next to saves or registers;
+10 have a shape difference; 2 have equal listings and 1 or 2 differing bytes (an encoding, not a choice). Refusals on
+the way: 2 `overlap` (an original home where our compile keeps another live local), dropped by the trial search; no
+`frame` refusal and no `NOT SAVED` in any forced object.
+
+### Limits (x64 slots)
+
+- Only moves into bytes the frame has (no new colour, no frame growth); not in /GS-buffer functions; parameters stay.
+- The frame check refuses whole groups: every home-touching move of the function when the frame size changes (it
+  does not search for the one move to drop).
+- Functions whose only frame elements are parameters (StackPacking returns before ColorStackElements; most leaf and
+  register-only x64 functions) have nothing to move. Their `[rsp+N]` differences are the callee-saved saves, whose
+  homes c2 picks from MdmUsesOneParamHomeLocation's answer (a parameter's home referenced or not, slots.md 6.3):
+  not forced (a `home` directive at MdmCalculateFrameInfo would be the next step).
+- Spill slots: NColor spills to a temporary (an ordinary element, movable) or into the parameter's own home
+  (NColAttemptToReuseParamHome: the parameter's element, refused `param`).
+- The funclets' own frames (EhFuncletStackAlloc), the fresh-stack path (/RTC) and FrameChain builds are not read.

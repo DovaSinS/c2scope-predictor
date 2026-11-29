@@ -1508,13 +1508,14 @@ def orig_map(s, asm, ins, callee_pop=None):
         # rbp frames included), so packed = key + the original's body depth - A, with A (the outgoing-argument area)
         # taken as ours; a dynamically aligned frame register's operands: packed = displacement - the locals' delta
         dl = frame_deltas(fr)[0]
+        region = {}                         # 1: a home / stack argument (8 + 8i), else a packed local (c2force64)
         for e, v in votes.items():
             key, n = v.most_common(1)[0]
-            r = _region(key)
+            r = region[e] = _region(key)
             out[e] = (key if r == 1 else key - ALIGNED - dl if r == 2 else key + info["body"] - fr["A"], n,
                       sum(v.values()))
         # the shift the x86 fit would take, in the listing's coordinates: -(body depth) when the frames agree
-        return out, dict(info, pairs=len(pairs), ours=len(ours), orig=len(orig), shift=CL, pshift=CP,
+        return out, dict(info, pairs=len(pairs), ours=len(ours), orig=len(orig), shift=CL, pshift=CP, region=region,
                          absolute=-(info["body"] - fr["A"] + frame_deltas(fr)[0]) if not fr.get("dyn") else None)
     # x86: the listing's offsets are the packer's (ESP frames relative to the return-address slot)
     for e, v in votes.items():

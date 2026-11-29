@@ -84,5 +84,86 @@ def c2force64_tests():
           ({"v=r12": "applied"}, ("rbx,rdi", "r12,rbx", "every one saved"), True))
 
 
+
+def _slots64(out):
+    """{VAR=OFF: 'applied' / 'same' / 'REFUSED <reason word>' / 'not reached'} from c2force's slot lines."""
+    d = {}
+    for m in _re.finditer(r"^  slot (\S+)\s+(\S+)\s+(applied|REFUSED|not reached)(.*)$", out, _re.M):
+        k = "%s=%s" % (m.group(1), m.group(2))
+        if m.group(3) == "REFUSED":
+            w = _re.search(r": (\w[\w-]*)", m.group(4))
+            d[k] = "REFUSED " + (w.group(1) if w else "?")
+        else:
+            d[k] = "same" if "already" in m.group(4) else m.group(3)
+    return d
+
+
+def c2force64_slot_tests():
+    """T32 M2 on x64: slot directives at StackPacking after ColorStackElements (tests/data/c2force/slots64.cpp)."""
+    import tempfile as _tf
+    src = os.path.join(HERE, "tests", "data", "c2force", "slots64.cpp")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "slotdrv64.cpp")
+    eq = lambda o: bool(_re.search(r"^# run slotdrv64\.cpp: unforced rc 0, forced rc 0, outputs EQUAL", o, _re.M))
+    out = _c2force64(src, "--func", "apart64", "--force", "slot:b$=p3", "--force", "slot:x$=p1", "--force", "slot:zz=4",
+                     "--run", drv, "--", "/GS-")
+    check("c2force64 slots apart64: b$ into the empty dummy home p3 applied (rbx's save re-homed), x$ into a$'s home "
+          "overlap, zz missing; the program prints the same",
+          (_slots64(out), bool(_re.search(r"^# frame check: the saves moved.*rbx", out, _re.M)), eq(out)),
+          ({"b$=p3": "applied", "x$=p1": "REFUSED overlap", "zz=4": "REFUSED missing"}, True, True))
+    keep = _tf.mkdtemp(prefix="c2force64s_")
+    out = _c2force64(src, "--func", "many64", "--force", "slot:e$=4", "--force", "slot:a$=0", "--force", "slot:q$=p1",
+                     "--force", "slot:f$=8", "--run", drv, "--keep", keep, "--", "/GS-")
+    check("c2force64 slots many64: e$ / a$ swap local slots, q$ (local colour) / f$ (home p1) swap spaces, all applied "
+          "as one layout; listing offsets moved; the program prints the same",
+          (_slots64(out), bool(_re.search(r"^# listing names that moved .*f\$ 72->40 q\$ 40->72", out, _re.M)), eq(out)),
+          ({"e$=4": "applied", "a$=0": "applied", "q$=p1": "applied", "f$=8": "applied"}, True, True))
+    o2 = _c2force64(src, "--func", "many64", "--force", "slot:e$=4", "--force", "slot:e$=2", "--force", "slot:b$=16",
+                    "--force", "slot:c$=p3", "--", "/GS-")
+    check("c2force64 slots many64: e$ alone into a$'s slot overlap; a duplicate; 2 align; b$ at 16 (no local colour "
+          "there) noslot; c$ into d$'s home overlap",
+          _slots64(o2), {"e$=4": "REFUSED overlap", "e$=2": "REFUSED duplicate", "b$=16": "REFUSED noslot",
+                         "c$=p3": "REFUSED overlap"})
+    o3 = _c2force64(src, "--func", "many64", "--force", "slot:e$=2", "--", "/GS-")
+    check("c2force64 slots many64: e$ at 2 refused align", _slots64(o3), {"e$=2": "REFUSED align"})
+    out = _c2force64(src, "--func", "keepn64", "--force", "slot:x$=p0", "--force", "slot:n$=p1", "--", "/GS-")
+    check("c2force64 slots keepn64: n is only a call argument (never shares): x$ into its home overlap; n$ param",
+          _slots64(out), {"x$=p0": "REFUSED overlap", "n$=p1": "REFUSED param"})
+    out = _c2force64(src, "--func", "dyn64", "--force", "slot:x$=p1", "--run", drv, "--", "/GS-")
+    check("c2force64 slots dyn64 (dynamic alignment): x$ into a home refused param-home",
+          _slots64(out), {"x$=p1": "REFUSED param-home"})
+    out = _c2force64(src, "--func", "gsbuf64", "--force", "slot:x$=p1", "--", "/GS")
+    check("c2force64 slots gsbuf64 /GS: refused gs", _slots64(out), {"x$=p1": "REFUSED gs"})
+    out = _c2force64(src, "--func", "frame64b", "--force", "slot:x$=4", "--", "/GS-")
+    check("c2force64 slots frame64b: x$ out of its home into dead t's bytes frees a second home; c2 then saves two "
+          "registers there instead of pushing three: refused frame",
+          (_slots64(out), bool(_re.search(r"push rdi,rsi,rbx saves - -> alloc 48 push rdi saves rbx,rsi", out))),
+          ({"x$=4": "REFUSED frame"}, True))
+    out = _c2force64(src, "--func", "saves64", "--force", "slot:x$=p2", "--force", "slot:y$=p3", "--run", drv, "--", "/GS-")
+    check("c2force64 slots saves64: x$, y$ into the dummy homes applied, rbx's home save follows to p0; same output",
+          (_slots64(out), bool(_re.search(r"saves moved.*rbx \+0x40 -> \+0x30", out)), eq(out)),
+          ({"x$=p2": "applied", "y$=p3": "applied"}, True, True))
+    # the derive path: the forced many64 above as "the original" (--asm-vs), from the unforced source
+    import importlib as _il
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    _x = _il.import_module("x64check")
+    co = _x.Coff(os.path.join(keep, "forced", "slots64.obj"))
+    f = next(x for x in co.functions() if x["name"] == "many64")
+    sec = co.sections[f["section"]]["data"]
+    nxt = [x["value"] for x in co.functions() if x["section"] == f["section"] and x["value"] > f["value"]]
+    orig = os.path.join(keep, "orig_many64.txt")
+    with open(orig, "w") as fo:
+        fo.writelines("  %s  %s\n" % r for r in _x.listing(sec[f["value"]:min(nxt) if nxt else len(sec)], 0))
+    wd = os.path.join(keep, "many64.c2force")
+    out = _c2force64(src, "--func", "many64", "--asm-vs", orig, "--write-directives", wd, "--", "/GS-")
+    m = _re.search(r"^# slot directives derived from the original .*: (.*)$", out, _re.M)
+    check("c2force64 slots --asm-vs: the four moves are derived from the forced listing and reproduce it (edits 0)",
+          (sorted((m.group(1) if m else "").split()), bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M))),
+          (["a$=0", "e$=4", "f$=8", "q$=p1"], True))
+    out = _c2force64(src, "--func", "many64", "--directives", wd, "--asm-vs", orig, "--", "/GS-")
+    check("c2force64 slots --directives: the written file gives the same forced listing",
+          bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M)), True)
+
+
 if X64:
     c2force64_tests()
+    c2force64_slot_tests()

@@ -98,6 +98,12 @@ SCRATCH_KEYS = ("tmp", "leaf", "regmap", "regavail", "conflicts", "regsym", "nex
 SCHED_KEYS = ("ready", "entry", "exit", "lex", "unit", "fl")
 SLOT_KEYS = ("nelem", "num2sym", "lod", "colours", "ncolours", "func", "cap", "flags", "alloca", "nohome", "cookie",
              "gscopy", "overlays")
+# x64 (17.00, kind "stackpack"): `this` (StackPack) where the point has it, TLS offsets of FUNC / the overlay list / the
+# no-home switch / MOD, MOD's /GS byte, FUNC offsets (cap, cookie SSR, flags, GS-copies mask, the param-shadow byte),
+# StackPack offsets, the SYM fields (ssr kind tnum toff size acode fl6) and the overlay node's next
+SLOT64_KEYS = ("this", "tfunc", "tovl", "tnohome", "tmod", "modgs", "cap", "cookie", "flags", "gscopy", "shadow",
+               "nelem", "lod", "colours", "ncolours", "nparams", "num2sym", "sssr", "skind", "stnum", "stoff", "ssize",
+               "sacode", "sfl6", "nnext")
 
 
 def force_point(kind="reg"):
@@ -1081,9 +1087,12 @@ static void force_ncol(Regs *r, DWORD *stk) {
  * element has VAR's SSR). Applied moves keep the overlay lists right (the scheduler's and alias analysis' "which
  * symbols share a slot", StkGetOverlayedSyms): VAR leaves its old overlay's list and is appended to the new one's. */
 #define MAXFS 64
-typedef struct { int n; char func[256]; char var[96]; int idx; long off; int seen; } FSDir;
+typedef struct { int n; char func[256]; char var[96]; int idx; long off; int seen; int home; } FSDir;
 static FSDir fsdir[MAXFS]; static int nfsdir;
-static int FSHOOKID = -1, FSHOOK = -1;
+/* SYM fields force_slot / force_slot64 read (x86 defaults; `fslot64` sets the x64 ones): the storage record, the kind
+ * byte, a temporary's number and frame offset, the size, the alignment code, fl6 */
+static int FS_SSR = 0, FS_KIND = 4, FS_TNUM = 0x1c, FS_TOFF = 0x28, FS_SIZE = 0x20, FS_ACODE = 0x2c, FS_FL6 = 6;
+static int FSHOOKID = -1, FSHOOK = -1, FS64 = 0;
 static DWORD FS_NEL, FS_N2S, FS_LOD, FS_COL, FS_NCOL, FS_FUNC, FS_OVL;
 static int FS_CAP, FS_FLAGS, FS_ALLOCA, FS_NOHOME, FS_COOKIE, FS_GSCOPY;
 static int fsbit(DWORD sbv, int n) {            /* bit n of an SBV (14.00/15.00 64-bit nodes, 13.10 32-bit) */
@@ -1101,13 +1110,14 @@ static int fsbit(DWORD sbv, int n) {            /* bit n of an SBV (14.00/15.00 
     return 0;
 }
 static void fsname(DWORD sym, char *nm, int max) {   /* the listing's name of a frame element */
-    BYTE k = rb(sym + 4); DWORD rec = rd(sym), sp, scope; char s[80];
+    BYTE k = rb(sym + FS_KIND); DWORD rec = rd(sym + FS_SSR), sp, scope; char s[80];
     s[0] = 0;
-    if (k == 3) { _snprintf(nm, max, "tv%lu", rd(sym + 0x1c)); nm[max - 1] = 0; return; }
+    if (k == 3) { _snprintf(nm, max, "tv%lu", rd(sym + FS_TNUM)); nm[max - 1] = 0; return; }
     sp = rec ? rd(rec + 4) : 0; scope = rec ? rd(rec + 0x28) : 0;
     if (sp) rstr(sp, s, sizeof s);
     if (!s[0]) _snprintf(nm, max, "$T%lu", scope);
-    else if (scope && k != 5) _snprintf(nm, max, "%s$%lu", s, scope);   /* a parameter: name$ */
+    else if (scope && k != 5 && !FS64) _snprintf(nm, max, "%s$%lu", s, scope);   /* a parameter: name$ */
+    /* x64: the listing numbers a block local's scope itself (ch$1); the name is the stem `ch$` (fsmatch's stem rule) */
     else _snprintf(nm, max, "%s$", s);
     nm[max - 1] = 0;
 }
@@ -1121,7 +1131,7 @@ static int fsmatch(const char *want, const char *nm) {   /* exact listing name, 
     n = strcspn(a, "$");
     return n == strcspn(b, "$") && !strncmp(a, b, n) && b[n] == '$';
 }
-static long fsoff(DWORD sym) { return (long)(rb(sym + 4) == 3 ? rd(sym + 0x28) : rd(rd(sym) + 0x18)); }
+static long fsoff(DWORD sym) { return (long)(rb(sym + FS_KIND) == 3 ? rd(sym + FS_TOFF) : rd(rd(sym + FS_SSR) + 0x18)); }
 static void fsload(char *line, int n) {           /* slot FUNC VAR OFF */
     char fn[256], var[96], o[32], *e, *h; FSDir *d;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))       /* a comment starts with '#' after a blank */
@@ -1131,9 +1141,14 @@ static void fsload(char *line, int n) {           /* slot FUNC VAR OFF */
     memset(d, 0, sizeof *d);
     d->n = n; strcpy(d->func, fn); strcpy(d->var, var);
     d->idx = var[0] == '@' ? atoi(var + 1) : -1;          /* @IDX: the element number */
-    d->off = strtol(o, &e, 0);
-    if (*e) { out("# c2force %d bad\n", n); nfsdir--; return; }
-    out("# c2force %d directive slot %s %s %ld\n", n, d->func, d->var, d->off);
+    d->home = -1;
+    if (o[0] == 'p' && isdigit((unsigned char)o[1])) {    /* x64: pI, parameter home slot I (packer offset 8 + 8I) */
+        d->home = (int)strtol(o + 1, &e, 10);
+        d->off = 8 + 8L * d->home;
+    } else d->off = strtol(o, &e, 0);
+    if (*e || (d->home >= 0 && !FS64)) { out("# c2force %d bad\n", n); nfsdir--; return; }
+    if (d->home >= 0) out("# c2force %d directive slot %s %s p%d\n", n, d->func, d->var, d->home);
+    else out("# c2force %d directive slot %s %s %ld\n", n, d->func, d->var, d->off);
 }
 static DWORD fsovl(long off, long sz, DWORD *prev) {   /* the overlay whose range holds [off, off+sz) */
     DWORD o = rd(FS_OVL + delta); int k = 0;
@@ -1299,6 +1314,211 @@ static void force_slot(Regs *r, DWORD *stk) {
             (long)rd(sym + 0x20), was, coff[c], (long)rd(cov[c]), (long)rd(cov[c] + 4));
     }
     fsempty();
+}
+
+/* c2force slots on x64 (cl 17.00 StackPack; docs/c2/c2force.md "x64 slots"). The point is StackPacking right after
+ * `call ColorStackElements` returned (17.00: 10091af9; esi = this): every element has its packed offset, the overlay
+ * list (TLS+0x11500) is built, the colours and LiveOnDef sets are not freed yet, and nothing has read an offset
+ * (the cookie, EH objects and over-aligned locals are allotemp'd above Alloc_local afterwards; MdmCalculateFrameInfo
+ * then sizes the frame and decides which parameter homes are free for register saves, MdmInsertEntryExit adds the
+ * deltas). Two coordinate spaces, as the packer has them: a parameter colour's members sit at its home, 8 + 8i
+ * (directive OFF `pI`), a local colour's at a packed offset from 0 (OFF an integer, the `offset` column of
+ * `c2trace.py slots`; the listing's `name$ = N` is that + A). Which space an element is in is which overlay node
+ * lists it: MdmInsertEntryExit gives every SYM listed with a parameter (StkGetOverlayedSyms) the parameter's delta
+ * (F + pushes) and every other local + A, and MdmUsesOneParamHomeLocation calls a home used when it lists another
+ * SYM. So an applied move takes VAR out of its node's list and appends it to the target's.
+ *     fslot64 <id> <this loc> <func tls> <overlay tls> <nohome tls> <mod tls> <mod gs> <cap> <cookie> <flags> <gscopy>
+ *             <shadow> <nelem> <lod> <colours> <ncolours> <nparams> <num2sym> <sym: ssr kind tnum toff size acode fl6>
+ *             <node next>
+ * Refused (the rules of colorElemental / ColorStackElements (c) [C 0x100e1e89..0x100e1f13, 0x10052ec0]): param,
+ * gs, layout, align (a local colour: OFF % min(1 << (code-1), FUNC+0x4c or 16); a home: (8i) % (1 << (code-1))),
+ * noslot (no colour of that space holds the range: no new bytes), param-home (c2 offers no homes: FUNC+0x9c clear or
+ * TLS no-home set, a /GS cookie, GS copies), shared, overlap (LiveOnDef either way, or fl6 & 4). */
+static FLoc fs64this;
+static DWORD FS_TFUNC, FS_TOVL, FS_TNOHOME, FS_TMOD;
+static int FS_MODGS, FS_SHADOW, FS_ONEL, FS_OLOD, FS_OCOL, FS_ONCOL, FS_ONPAR, FS_ON2S, FS_NNEXT;
+#define MAXFC64 512
+static void fs64pos(char *t, int max, int home, long off) {
+    if (home) _snprintf(t, max, "p%ld", (off - 8) / 8); else _snprintf(t, max, "%ld", off);
+    t[max - 1] = 0;
+}
+static void force_slot64(Regs *r, DWORD *stk) {
+    char fn[1024], nm[96], xn[96], ob[24], nb[24], bb[24];
+    static char why[MAXFE][300];
+    static DWORD node[MAXFC64];
+    int i, j, e, nel, ncol, npar, nP, gs = 0, hits, nc = 0, c, q, drop, k, tc, nn;
+    int ce[MAXFE], cd[MAXFE], cok[MAXFE], ccol[MAXFE]; long coff[MAXFE];
+    DWORD th, tls, n2s, lod, col, func, mod, sym, xs, o;
+    long cap;
+    if (!nfsdir || !fcurname(fn, sizeof fn)) return;
+    th = *flocp(&fs64this, r, stk); tls = tlsblock();
+    if (!th || !tls) return;
+    nel = (int)rd(th + FS_ONEL); n2s = rd(th + FS_ON2S); lod = rd(th + FS_OLOD);
+    col = rd(th + FS_OCOL); ncol = (int)rd(th + FS_ONCOL); npar = (int)rd(th + FS_ONPAR);
+    func = rd(tls + FS_TFUNC); mod = rd(tls + FS_TMOD);
+    if (nel <= 0 || nel > 100000 || !n2s || !lod || !col || ncol <= 0 || ncol > MAXFC64) return;
+    /* the overlay list: one node per colour, newest first (ColorStackElements' offset loop pushes colour c's node) */
+    for (nn = 0, o = rd(tls + FS_TOVL); o && nn <= MAXFC64; o = rd(o + FS_NNEXT)) {
+        if (nn < MAXFC64) node[nn] = o;
+        nn++;
+    }
+    if (nn == ncol) for (c = 0; c < ncol / 2; c++) { o = node[c]; node[c] = node[ncol - 1 - c]; node[ncol - 1 - c] = o; }
+    cap = func ? (long)rd(func + FS_CAP) : 0;
+    if (!cap) cap = 16;
+    nP = func && rb(func + FS_SHADOW) && !rd(tls + FS_TNOHOME);
+    for (j = 0; j < ncol; j++) if (rb(col + 0x1c * j + 0x18)) gs = 1;
+    for (i = 0; i < nfsdir; i++) {                              /* 1: each directive on its own */
+        FSDir *d = &fsdir[i];
+        long eoff, esz, a; BYTE ek; int ec;
+        const char *w = NULL; char wb[300];
+        if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
+        d->seen++;
+        e = -1; hits = 0;
+        for (j = 0; j < nel; j++) {
+            fsname(rd(n2s + 4 * j), nm, sizeof nm);
+            if (d->idx >= 0 ? j == d->idx : fsmatch(d->var, nm)) { if (e < 0) e = j; hits++; }
+        }
+        fs64pos(nb, sizeof nb, d->home >= 0, d->off);
+        if (e < 0) {
+            char ls[400]; int m = 0;
+            ls[0] = 0;
+            for (j = 0; j < nel && m < (int)sizeof ls - 100; j++) {
+                xs = rd(n2s + 4 * j); fsname(xs, xn, sizeof xn);
+                for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), j); ec++) ;
+                fs64pos(ob, sizeof ob, ec < npar, fsoff(xs));
+                m += _snprintf(ls + m, sizeof ls - m, m ? " %s@%s" : "%s@%s", xn, ob);
+            }
+            out("# c2force %d refused %s %s elem -1: missing (no frame element of that name; the %d elements: %s)\n",
+                d->n, fn, d->var, nel, ls);
+            continue;
+        }
+        sym = rd(n2s + 4 * e);
+        fsname(sym, nm, sizeof nm);
+        eoff = fsoff(sym); esz = (long)rd(sym + FS_SIZE); ek = rb(sym + FS_KIND);
+        for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), e); ec++) ;
+        fs64pos(ob, sizeof ob, ec < npar, eoff);
+        tc = -1;                                     /* the target colour: a home by its offset, a local by range */
+        if (d->home >= 0) { for (k = 0; k < npar; k++) if ((long)rd(col + 0x1c * k + 0x10) == d->off) { tc = k; break; } }
+        else if (nn == ncol)
+            for (k = npar; k < ncol; k++) {
+                long b = (long)rd(node[k]), z = (long)rd(node[k] + 4);
+                if (b <= d->off && d->off + esz <= b + z) { tc = k; break; }
+            }
+        for (c = 0; c < nc; c++) if (ce[c] == e) break;
+        if (hits > 1) w = "ambiguous (several elements have that name: give @IDX)";
+        else if (c < nc) w = "duplicate (an earlier directive moves this element)";
+        else if (ec < ncol && tc == ec && d->off == eoff) {
+            out("# c2force %d same %s %s elem %d size %ld %s\n", d->n, fn, nm, e, esz, ob);
+            continue;
+        }
+        else if (ek == 5) w = "param (a parameter's home is fixed by the calling convention)";
+        else if (gs) w = "gs (the function has /GS buffers: their order against the cookie is not checked)";
+        else if (nn != ncol || ec >= ncol || !fsinlist(node[ec], sym) || eoff < (long)rd(node[ec]) ||
+                 eoff + esz > (long)rd(node[ec]) + (long)rd(node[ec] + 4))
+            w = "layout (the element's own colour, overlay node or offset does not read as such: wrong build offsets?)";
+        else if (nc >= MAXFE) w = "too many (more than 64 slot moves in one function)";
+        if (!w) {
+            BYTE code = rb(sym + FS_ACODE);
+            a = code ? 1L << (code - 1) : 1;
+            if (d->home >= 0) {
+                if (!nP || (mod && (rb(mod + FS_MODGS) & 1) && rd(func + FS_COOKIE)) || (rd(func + FS_FLAGS) & (DWORD)FS_GSCOPY))
+                    w = "param-home (c2 offers no parameter homes to locals in this function: FUNC+0x9c clear (dynamic "
+                        "alignment, ...), a /GS cookie or GS parameter copies)";
+                else if (tc < 0) {
+                    _snprintf(wb, sizeof wb, "noslot (no parameter home p%d: the function has %d parameter colours)", d->home, npar);
+                    wb[sizeof wb - 1] = 0; w = wb;
+                } else if ((d->off - 8) % a) {
+                    _snprintf(wb, sizeof wb, "align (home p%d: (%ld - 8) is not a multiple of %ld, the packer's home test)",
+                              d->home, d->off, a);
+                    wb[sizeof wb - 1] = 0; w = wb;
+                } else if (esz > (long)rd(col + 0x1c * tc + 8)) {
+                    _snprintf(wb, sizeof wb, "noslot (%ld bytes do not fit home p%d's %ld)", esz, d->home, (long)rd(col + 0x1c * tc + 8));
+                    wb[sizeof wb - 1] = 0; w = wb;
+                }
+            } else {
+                if (a > cap) a = cap;
+                if (d->off % a) {
+                    _snprintf(wb, sizeof wb, "align (offset %ld is not a multiple of %ld, the packer's alignment for it)", d->off, a);
+                    wb[sizeof wb - 1] = 0; w = wb;
+                } else if (tc < 0)
+                    w = "noslot (no local colour holds the whole range: the frame would grow, or it straddles two slots)";
+            }
+        }
+        if (w) {
+            out("# c2force %d refused %s %s elem %d size %ld %s want %s: %s\n", d->n, fn, nm, e, esz, ob, nb, w);
+            continue;
+        }
+        ce[nc] = e; cd[nc] = i; coff[nc] = d->off; ccol[nc] = tc; cok[nc] = 1; nc++;
+    }
+    do {                                                         /* 2: the layout as a whole */
+        drop = 0;
+        for (c = 0; c < nc; c++) {
+            long eo, ez, xo, xz; int xm, xc, ehome;
+            if (!cok[c]) continue;
+            sym = rd(n2s + 4 * ce[c]); eo = coff[c]; ez = (long)rd(sym + FS_SIZE); ehome = ccol[c] < npar;
+            why[c][0] = 0;
+            for (j = 0; j < nel && !why[c][0]; j++) {
+                if (j == ce[c]) continue;
+                xs = rd(n2s + 4 * j);
+                for (xm = 0, q = 0; q < nc; q++) if (cok[q] && ce[q] == j) { xm = 1; break; }
+                if (xm) { xo = coff[q]; xc = ccol[q]; }
+                else { xo = fsoff(xs); for (xc = 0; xc < ncol && !fsbit(rd(col + 0x1c * xc), j); xc++) ; }
+                if (xc >= ncol || (xc < npar) != ehome) continue;          /* another space: never the same bytes */
+                xz = (long)rd(xs + FS_SIZE);
+                if (xo >= eo + ez || eo >= xo + xz) continue;
+                fsname(xs, xn, sizeof xn);
+                fs64pos(ob, sizeof ob, ehome, xo);
+                if (rb(sym + FS_KIND) == 4 && rb(xs + FS_KIND) == 4 && rd(xs + FS_SSR) == rd(sym + FS_SSR))
+                    _snprintf(why[c], 300, "shared (%s has the same storage record)", xn);
+                else if (fsbit(rd(lod + 4 * ce[c]), j) || fsbit(rd(lod + 4 * j), ce[c]) || (rb(sym + FS_FL6) & 4) ||
+                         (rb(xs + FS_FL6) & 4))
+                    _snprintf(why[c], 300, "overlap (%s%s at %s size %ld is live at the same time%s)", xn,
+                              xm ? " (moved)" : "", ob, xz, (rb(sym + FS_FL6) & 4) || (rb(xs + FS_FL6) & 4) ?
+                              ": one of the two never shares (fl6 & 4)" : "");
+                why[c][299] = 0;
+            }
+            if (why[c][0]) { cok[c] = 0; drop = 1; }
+        }
+    } while (drop);
+    for (c = 0; c < nc; c++) {
+        FSDir *d = &fsdir[cd[c]]; int ec;
+        if (cok[c]) continue;
+        sym = rd(n2s + 4 * ce[c]);
+        fsname(sym, nm, sizeof nm);
+        for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), ce[c]); ec++) ;
+        fs64pos(ob, sizeof ob, ec < npar, fsoff(sym));
+        fs64pos(nb, sizeof nb, ccol[c] < npar, coff[c]);
+        out("# c2force %d refused %s %s elem %d size %ld %s want %s: %s\n", d->n, fn, nm, ce[c], (long)rd(sym + FS_SIZE),
+            ob, nb, why[c]);
+    }
+    for (c = 0; c < nc; c++) {                                   /* 3: apply */
+        FSDir *d = &fsdir[cd[c]]; int ec; DWORD *pp, x;
+        if (!cok[c]) continue;
+        sym = rd(n2s + 4 * ce[c]);
+        fsname(sym, nm, sizeof nm);
+        for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), ce[c]); ec++) ;
+        fs64pos(ob, sizeof ob, ec < npar, fsoff(sym));
+        fs64pos(nb, sizeof nb, ccol[c] < npar, coff[c]);
+        fs64pos(bb, sizeof bb, ccol[c] < npar, (long)rd(node[ccol[c]]));
+        if (ccol[c] != ec) {                     /* out of its node's list (its only member stays: the size goes) */
+            if (rd(rd(node[ec] + 8)) != 0)
+                for (pp = (DWORD *)(node[ec] + 8); (x = *pp) != 0; pp = (DWORD *)x)
+                    if (rd(x + 4) == sym) { *pp = rd(x); break; }
+            if (!fsinlist(node[ccol[c]], sym)) fsappend(node[ccol[c]], sym);
+        }
+        if (rb(sym + FS_KIND) == 3) *(DWORD *)(sym + FS_TOFF) = (DWORD)coff[c];
+        else *(DWORD *)(rd(sym + FS_SSR) + 0x18) = (DWORD)coff[c];
+        out("# c2force %d applied %s %s elem %d size %ld %s -> %s slot %s %ld\n", d->n, fn, nm, ce[c],
+            (long)rd(sym + FS_SIZE), ob, nb, bb, (long)rd(node[ccol[c]] + 4));
+    }
+    for (k = npar; nc && k < ncol; k++) {   /* a local colour none of whose listed members stays in it keeps no range */
+        DWORD x; int stays = 0, qq = 0;
+        if (!rd(node[k] + 4)) continue;
+        for (x = rd(node[k] + 8); x && qq++ < 100000 && !stays; x = rd(x)) {
+            for (stays = 1, q = 0; q < nc; q++) if (cok[q] && rd(n2s + 4 * ce[q]) == rd(x + 4) && ccol[q] != k) stays = 0;
+        }
+        if (!stays) *(DWORD *)(node[k] + 4) = 0;
+    }
 }
 
 /* c2force schedule (ticket T32 M4, docs/c2/c2force.md "Schedule"): the list scheduler's pick overridden. Directive
@@ -1536,7 +1756,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     Frame *f = NULL;
     int k, me = thr(), depth;
     if (i == FHOOK) { if (FX64) force_ncol(r, stk); else force_reg(r, stk); return; }   /* c2force: no event line */
-    if (i == FSHOOK) { force_slot(r, stk); return; }  /* c2force slots (T32 M2): no event line */
+    if (i == FSHOOK) { if (FS64) force_slot64(r, stk); else force_slot(r, stk); return; }  /* c2force slots: no event line */
     if (i == FQREG) { force_region(); return; }        /* c2force schedule (T32 M4) */
     if (i == FCHOOK) { force_scratch(r, stk); return; }  /* c2force scratch picks */
     if (i == FQPICK) { force_pick(r); return; }
@@ -1756,6 +1976,19 @@ static void install(BYTE *base) {
                 FS_NEL = v[0]; FS_N2S = v[1]; FS_LOD = v[2]; FS_COL = v[3]; FS_NCOL = v[4]; FS_FUNC = v[5];
                 FS_CAP = (int)v[6]; FS_FLAGS = (int)v[7]; FS_ALLOCA = (int)v[8]; FS_NOHOME = (int)v[9];
                 FS_COOKIE = (int)v[10]; FS_GSCOPY = (int)v[11]; FS_OVL = v[12];
+            } else FSHOOKID = -1;
+        } else if (!strcmp(a, "fslot64")) {        /* c2force slots on x64 (17.00 StackPack): force_slot64's layout */
+            char l1[32]; unsigned long v[25];
+            if (sscanf(line, "fslot64 %d %31s %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx "
+                       "%lx %lx %lx %lx %lx", &FSHOOKID, l1, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8],
+                       &v[9], &v[10], &v[11], &v[12], &v[13], &v[14], &v[15], &v[16], &v[17], &v[18], &v[19], &v[20],
+                       &v[21], &v[22], &v[23]) == 26 && floc(l1, &fs64this)) {
+                FS_TFUNC = v[0]; FS_TOVL = v[1]; FS_TNOHOME = v[2]; FS_TMOD = v[3]; FS_MODGS = (int)v[4];
+                FS_CAP = (int)v[5]; FS_COOKIE = (int)v[6]; FS_FLAGS = (int)v[7]; FS_GSCOPY = (int)v[8];
+                FS_SHADOW = (int)v[9]; FS_ONEL = (int)v[10]; FS_OLOD = (int)v[11]; FS_OCOL = (int)v[12];
+                FS_ONCOL = (int)v[13]; FS_ONPAR = (int)v[14]; FS_ON2S = (int)v[15]; FS_SSR = (int)v[16];
+                FS_KIND = (int)v[17]; FS_TNUM = (int)v[18]; FS_TOFF = (int)v[19]; FS_SIZE = (int)v[20];
+                FS_ACODE = (int)v[21]; FS_FL6 = (int)v[22]; FS_NNEXT = (int)v[23]; FS64 = 1;
             } else FSHOOKID = -1;
         } else if (!strcmp(a, "func") && nffilt < MAXFF) {
             if (sscanf(line, "func %255s", ffilt[nffilt]) == 1) nffilt++;
@@ -2234,7 +2467,9 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None):
                 f.writelines("i %d %d %d %x\n" % t for t in ins)
             f.writelines("e %s\n" % s for s in h["e"])
             f.writelines("x %s\n" % s for s in h["x"])
-            if h.get("fslot"):                  # c2force slots (T32 M2): force_slot's globals
+            if h.get("fslot") and h["fslot"].get("kind") == "stackpack":   # x64 (17.00): force_slot64's layout
+                f.write("fslot64 %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT64_KEYS)))
+            elif h.get("fslot"):                # c2force slots (T32 M2): force_slot's globals
                 f.write("fslot %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT_KEYS)))
             if h.get("fscratch"):               # c2force scratch picks: force_scratch's locations and globals
                 f.write("fscratch %d %s\n" % (k, " ".join(h["fscratch"][x] for x in SCRATCH_KEYS)))
