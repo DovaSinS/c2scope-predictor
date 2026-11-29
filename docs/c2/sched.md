@@ -208,6 +208,22 @@ address-taken `idx`) among 48 answers; 0x406e50 all 37 regions in the original's
 allocator's); 0x4dc350 regions 1 and 2 replayed exactly, no perturbation gives the original's order. Test:
 `schedwant_break_tests` (tests/data/schedbreak.cpp).
 
+**The DAG diff (`--dagdiff`).** `schedwant.py SRC --func F --asm-vs orig.s --dagdiff [--region K]` prints, per
+region whose order differs, our DAG against the original's order instead of the perturbation search. The original's
+order is a topological order of the original's DAG, so every edge of ours X -> Y where the original issues Y before
+X is one the original does not have: those are exactly the edges that block its order (`BLOCKS cut:X>Y type`, memory
+edges first, both nodes' text), whatever else differs. Backward edges that are breakable (rule 8) are listed apart
+(`breaks`: they do not hold the consumer). The memory edges the original's order keeps are listed in one line. Then
+the replay with the blocking edges cut: "they are the whole difference", or the first position where priority (or
+the lexical order) still differs; with no blocking edge, the difference is priority alone. What a blocking edge
+means: memory, an alias the original's source did not have (an address-taken local, a store through a pointer the
+disambiguation cannot place: rule 4, `unalias:X` / `cut:X>Y` in the search); anti / output, a register reuse
+(allocation); true, a different value. Mount & Blade (13.10.3052), each found before by trial spellings: 0x479e20
+region 7, `BLOCKS cut:15>16 mem-true` (the store of the temporary into `hi.y`, s315, before the load of `r->shape`,
+`[ebx=_r+24]`) and `cut:15>17` (the load through it), cutting both: 13 of 31 positions, then priority; 0x479980
+region 9, one blocking edge `cut:25>26 mem-true` (the `o.w` store s616 before the load of `f`'s vtable through
+`[_f]`), and cutting it gives the original's order.
+
 On x64 (cl 17.00, `--c2 17.00`) the same command runs on tools/c2sched17.py's model (sched17.md 6.3): the DAG
 predicted from the IL (or the traced one), static priorities recomputed per perturbation, the K8 or Atom replay
 with breakable edges. It adds **`move:X<Y` / `move:X>Y`**: X's statement moved in the IL and the DAG rebuilt, the

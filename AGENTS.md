@@ -88,6 +88,10 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     slot    FUNC VAR OFF            # frame element VAR at OFF, inside the frame c2 already built (x64: OFF pI =
                                     # parameter home I, or a packed local offset)
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
+    corder  FUNC A < B [< ..]       # x86 frame: the colours (slots) of elements A, B in this address order, in the
+                                    # positions they hold (when slot lines are refused overlap / noslot as a group)
+    cwidth  FUNC VAR N              # x86 frame: VAR's colour aligned to N, its size rounded up to N (13.10: a 1-byte
+                                    # colour at +3 of its dword where the original has +0)
 
 Workflow:
 
@@ -106,6 +110,10 @@ Workflow:
 4. Not a match yet? The derive is one pass and a forced register can move other values:
    - derive again on top of what worked: `--directives F.c2force --derive scratch,order` (a second round);
    - drop the registers: `--derive scratch,order` (Spore 00957710 went from 30 to 103 differing bytes with them);
+   - the report's `# WARNING: the derived <kind> directive(s) made the forced code worse` names lines it left out
+     (scored by bdiff / rdiff, aligned measures); a mislocated order chain is the usual one;
+   - an `order` refused `not-ready`: `schedwant.py ... --dagdiff` lists the edges of the region that block the
+     original's order (memory edges first) and says whether cutting them gives it;
    - write directives by hand from `c2sched.py --log K/sched/c2trace.log --all` (region, lex, temps) and
      `c2trace.py scratch`; the derive misses pairs that no chain names (Spore 00bff010 needed `order 0 12 < 13` added).
 5. Try to remove each directive with a real source edit before recording: `schedwant` levers for `order` (a store
@@ -118,12 +126,20 @@ Workflow:
    numbers) belong to this exact source: any edit to the function can make them stale, so derive again after
    editing and keep the file next to the source.
 
-What it cannot force (move on, or fix the source): x87 operand / stack order (`order` refuses x87 nodes), an
-`order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have:
-schedwant's `unalias:X`), SIB base/index order, which operand a two-address op overwrites, copy-propagated base
-registers, 13.10's Riscify registers, a slot that needs a new colour or another frame size (`noslot`), and on x64
-partial register covers and where c2 puts a callee-saved save in the homes (it follows which homes the locals and
-parameter uses leave free; a slot move that changes the frame's size or saved set is refused `frame`).
+What it cannot force, and the tool for the source fix instead (the tools explain the difference; the edit is
+yours, and none of them is guaranteed to find one):
+
+| cannot force | use instead |
+|---|---|
+| an `order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have) | `schedwant.py ... --dagdiff` names the edge; `schedwant` levers `unalias:X` / `alias:X` / `cut:X>Y` say which source change removes it |
+| an instruction the original holds back while it is the only ready one (c2 never leaves a cycle idle) | `schedwant.py SRC --func F --asm-vs orig.s`: a different dependence, or an earlier instruction count, made the original's ready set differ; if it finds nothing (x87 regions often), compare counts with `icount` |
+| an instruction in another basic block (a store past a join, a tail duplicated into both arms or shared) | `c2trace.py merges` (each jump pair: merged, or the first difference), then `c2trace.py il --diff` for the pass that moved it; rules in docs/c2/layout.md, il_fg.md sections 6-8 |
+| x87 operand / stack order (`order` refuses x87 nodes) | the source's operand order and temporaries (docs/c2/x87.md); `schedwant` for the issue order |
+| SIB base/index order, which operand a two-address op overwrites | the source's operand order (`a + b` vs `b + a`, `x ^= y` vs `y ^= x`) |
+| copy-propagated base registers | `c2trace.py il --diff` between passes; often a named local vs a re-read |
+| 13.10's Riscify registers | `rasim` / `realize --from-rasim auto` |
+| a slot that needs a new colour or another frame size (`noslot`; a different order or width of whole colours is `corder` / `cwidth`) | `slotwant.py ... --want` (scope, share and size levers) |
+| x64: partial register covers; where c2 puts a callee-saved save in the homes (it follows which homes the locals and parameter uses leave free; a slot move that changes the frame's size or saved set is refused `frame`) | `realize --c2 17.00 --from-ncol`; for saves, the locals and parameter uses that decide which homes are free |
 
 Pitfalls: run c2force from the c2scope directory with absolute paths; write directive files from Python or a quoted
 heredoc (`$S5`, `?$vector@` lose their `$` in a shell); take flags from the function's row (one x64 row needed

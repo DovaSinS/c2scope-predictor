@@ -84,7 +84,9 @@ FORCE14 = {"reg": {"at": "10b14e1a", "gr": "s8", "best": ["ebx", "s4"], "regavai
 # the flags word (alloca mask, GS-copies mask), the no-home byte and the cookie SSR; the overlay list. 14.00: 10beb703.
 FORCE14["slot"] = {"at": "10beb703", "nelem": "10d0faac", "num2sym": "10d0faa4", "lod": "10d0faa0", "colours": "10d0fa9c",
                    "ncolours": "10d0fa98", "func": "10d0d700", "cap": "48", "flags": "ac", "alloca": "100",
-                   "nohome": "52", "cookie": "5c", "gscopy": "1", "overlays": "10d0dd38"}
+                   "nohome": "52", "cookie": "5c", "gscopy": "1", "overlays": "10d0dd38",
+                   # colour order / width: the offset loop's join after the sort (step in [esp+0x2c]), the parameter count
+                   "colour": "10beb38d", "nparams": "10d0faa8", "step": "s11"}
 # c2force schedule (T32 M4): `pick` is SchSelectInstrs where its node (edi) passed the unit / busy / est tests, before the
 # ready-list unlink; `region` a point in SchSchedGraph after the region's entry / exit nodes are stored (globals
 # `entry`, `exit`); `ready` the ready-list head; DAGNODE offsets of the lexical index, the unit and the flags byte.
@@ -819,6 +821,7 @@ static DWORD *flocp(FLoc *l, Regs *r, DWORD *stk) {
 static void fsload(char *line, int n);        /* c2force slots (T32 M2), below */
 static void foload(char *line, int n);        /* c2force schedule (T32 M4), below */
 static void fcload(char *line, int n);        /* c2force scratch picks, below */
+static void fkload(char *line, int n);        /* c2force colour order / width, below */
 static void fload(void) {
     char path[MAX_PATH], line[512], fn[256], var[80], rg[16], kw[16];
     FILE *fp;
@@ -830,6 +833,7 @@ static void fload(void) {
         FDir *d;
         if (sscanf(line, "%15s", kw) != 1 || kw[0] == '#') continue;
         if (!strcmp(kw, "slot")) { fsload(line, nfdir); nfdir++; continue; }   /* T32 M2 */
+        if (!strcmp(kw, "corder") || !strcmp(kw, "cwidth")) { fkload(line, nfdir); nfdir++; continue; }   /* colours */
         if (!strcmp(kw, "order")) { foload(line, nfdir); nfdir++; continue; }  /* T32 M4 */
         if (!strcmp(kw, "scratch")) { fcload(line, nfdir); nfdir++; continue; }  /* scratch picks */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
@@ -1316,6 +1320,118 @@ static void force_slot(Regs *r, DWORD *stk) {
     fsempty();
 }
 
+/* c2force colour order and width (docs/c2/c2force.md "Colours": `corder FUNC A < B [< C ..]`, `cwidth FUNC VAR N`).
+ * The point is ColorStackElements just after the colours are in their final order (QSortColors ran when T > 128 or
+ * /GS) and before the offset loop reads them (13.10: the join after the sort; 3052 1079d48d `mov [overlays], 0`, 3077
+ * 10790df9): ebx = the colour count, eax the first colour the loop visits, ecx its step (-1: an ESP frame, the last
+ * colour allocated first, colour 0 nearest esp; +1: an EBP frame, colour 0 nearest ebp; 14.00 and 15.00: the join
+ * after the step is stored, 14.00 10beb38d with the step at [esp+0x2c], 15.00 51139d81 at [ebp-0x20], each after
+ * TryEbpAdjust and before FixOffsetsForEbpAdj). The loop allocates each
+ * colour with allotemp(colour.size +8, colour.align +0x14) and gives its members (+0, an SBV of element numbers) the
+ * base, then builds the overlay list from the colours in that order: nothing has read a colour's place yet.
+ *   corder: the colours holding A, B, .. (elements named as for `slot`) get the positions those colours already
+ *           occupy, in the chain's ADDRESS order (A's slot below B's): every other colour keeps its place. Refused:
+ *           missing / ambiguous (a name), nocolour (no local colour lists it), param (a parameter's colour: its home is
+ *           fixed), same (two names in one colour), gs (/GS buffers: their order against the cookie is not checked).
+ *   cwidth: VAR's colour gets allotemp alignment N: its slot is aligned to N and its size rounded up to a multiple of
+ *           N, as allotemp does for a colour whose member has alignment N (13.10 aligns nothing for a 1-byte colour:
+ *           M&B 0x4b9110's char at frame+3 where the original's compiler temporary has +0). Refused: N not a power of
+ *           two, narrower (N below the colour's own alignment: its members need it), align (N above the function's
+ *           cap, FUNC+cap or 4, which allotemp would cut it to), param, gs.
+ * Both only choose among layouts c2 itself makes (the colour order is the sort's or the creation order; allotemp
+ * places any order of colours without overlap; a wider alignment is always valid): the frame size can change by the
+ * padding allotemp adds, which the report shows. */
+#define MAXFK 32
+typedef struct { int n, kind, nv, seen; char func[256]; char var[8][96]; long w; } FKDir;     /* kind 0 corder, 1 cwidth */
+static FKDir fkdir[MAXFK]; static int nfkdir;
+static int FKHOOKID = -1, FKHOOK = -1; static DWORD FK_NPAR; static FLoc fkstep;   /* the offset loop's step */
+static void fkload(char *line, int n) {
+    char kw[16], fn[256], rest[512], *p, *h; FKDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    strtok(line, "\r\n");
+    if (nfkdir >= MAXFK || sscanf(line, "%15s %255s %511[^\n]", kw, fn, rest) != 3) { out("# c2force %d bad\n", n); return; }
+    d = &fkdir[nfkdir];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn); d->kind = !strcmp(kw, "cwidth");
+    for (p = strtok(rest, " \t<"); p && d->nv < 8; p = strtok(NULL, " \t<")) {
+        if (d->kind && d->nv == 1) { char *e; d->w = strtol(p, &e, 0); if (*e) { out("# c2force %d bad\n", n); return; } d->nv++; continue; }
+        strncpy(d->var[d->nv++], p, 95);
+    }
+    if (d->kind ? d->nv != 2 : d->nv < 2) { out("# c2force %d bad\n", n); return; }
+    nfkdir++;
+    if (d->kind) out("# c2force %d directive cwidth %s %s %ld\n", n, d->func, d->var[0], d->w);
+    else out("# c2force %d directive corder %s %s ..%s\n", n, d->func, d->var[0], d->var[d->nv - 1]);
+}
+static int fkcolour(const char *var, int nel, DWORD n2s, DWORD col, int ncol, char *why, int max) {
+    int j, e = -1, hits = 0, c; char nm[96];
+    for (j = 0; j < nel; j++) {
+        fsname(rd(n2s + 4 * j), nm, sizeof nm);
+        if (var[0] == '@' ? j == atoi(var + 1) : fsmatch(var, nm)) { if (e < 0) e = j; hits++; }
+    }
+    if (e < 0) { _snprintf(why, max, "missing (no frame element %s)", var); return -1; }
+    if (hits > 1) { _snprintf(why, max, "ambiguous (%d elements are %s: give @IDX)", hits, var); return -1; }
+    for (c = 0; c < ncol; c++) if (fsbit(rd(col + 0x1c * c), e)) return c;
+    _snprintf(why, max, "nocolour (no colour lists %s, element %d)", var, e);
+    return -1;
+}
+static void force_colours(Regs *r, DWORD *stk) {
+    char fn[1024], why[300], buf[600];
+    int i, k, j, nel, ncol, npar, gs = 0, ebpf, cs[8], ps[8], m;
+    DWORD n2s, col, func;
+    BYTE tmp[8][0x1c];
+    if (!nfkdir || !fcurname(fn, sizeof fn)) return;
+    nel = (int)rd(FS_NEL + delta); n2s = rd(FS_N2S + delta); col = rd(FS_COL + delta); ncol = (int)rd(FS_NCOL + delta);
+    npar = (int)rd(FK_NPAR + delta); func = rd(FS_FUNC + delta);
+    ebpf = (long)*flocp(&fkstep, r, stk) == 1;   /* the offset loop's step: +1 EBP frame (colour 0 nearest ebp), -1 ESP */
+    if (nel <= 0 || nel > 100000 || !n2s || !col || ncol <= 0 || ncol > 100000 || npar < 0 || npar > ncol) return;
+    for (j = 0; j < ncol; j++) if (rb(col + 0x1c * j + 0x18)) gs = 1;
+    for (i = 0; i < nfkdir; i++) {
+        FKDir *d = &fkdir[i];
+        if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
+        d->seen++;
+        why[0] = 0;
+        if (d->kind == 1) {                                     /* cwidth VAR N */
+            long a, cap, sz;
+            int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
+            if (c < 0) { out("# c2force %d refused %s cwidth %s: %s\n", d->n, fn, d->var[0], why); continue; }
+            a = (long)rd(col + 0x1c * c + 0x14); sz = (long)rd(col + 0x1c * c + 8);
+            cap = func ? (long)rd(func + FS_CAP) : 0;
+            if (!cap) cap = 4;
+            if (c < npar) _snprintf(why, sizeof why, "param (colour %d is a parameter's home)", c);
+            else if (gs) _snprintf(why, sizeof why, "gs (the function has /GS buffers)");
+            else if (d->w <= 0 || (d->w & (d->w - 1))) _snprintf(why, sizeof why, "bad (%ld is not a power of two)", d->w);
+            else if (d->w < a) _snprintf(why, sizeof why, "narrower (%ld is below the colour's own alignment %ld)", d->w, a);
+            else if (d->w > cap) _snprintf(why, sizeof why, "align (%ld is above the function's alignment cap %ld)", d->w, cap);
+            if (why[0]) { out("# c2force %d refused %s cwidth %s colour %d size %ld align %ld: %s\n", d->n, fn, d->var[0], c, sz, a, why); continue; }
+            if (d->w == a) { out("# c2force %d same %s cwidth %s colour %d size %ld align %ld\n", d->n, fn, d->var[0], c, sz, a); continue; }
+            *(DWORD *)(col + 0x1c * c + 0x14) = (DWORD)d->w;
+            out("# c2force %d applied %s cwidth %s colour %d size %ld align %ld -> %ld\n", d->n, fn, d->var[0], c, sz, a, d->w);
+            continue;
+        }
+        for (k = 0; k < d->nv && !why[0]; k++) {                 /* corder A < B < .. */
+            cs[k] = fkcolour(d->var[k], nel, n2s, col, ncol, why, sizeof why);
+            if (cs[k] < 0) break;
+            if (cs[k] < npar) _snprintf(why, sizeof why, "param (%s is in colour %d, a parameter's home)", d->var[k], cs[k]);
+            for (j = 0; j < k && !why[0]; j++)
+                if (cs[j] == cs[k]) _snprintf(why, sizeof why, "same (%s and %s are one colour, %d)", d->var[j], d->var[k], cs[k]);
+        }
+        if (!why[0] && gs) _snprintf(why, sizeof why, "gs (the function has /GS buffers: their order against the cookie is not checked)");
+        if (why[0]) { out("# c2force %d refused %s corder: %s\n", d->n, fn, why); continue; }
+        for (k = 0; k < d->nv; k++) ps[k] = cs[k];              /* the positions, ascending */
+        for (k = 1; k < d->nv; k++) for (j = k; j > 0 && ps[j - 1] > ps[j]; j--) { int x = ps[j]; ps[j] = ps[j - 1]; ps[j - 1] = x; }
+        /* address order: an ESP frame puts colour 0 lowest, an EBP frame highest */
+        for (k = 0, j = 0; k < d->nv; k++) if (cs[k] != (ebpf ? ps[d->nv - 1 - k] : ps[k])) j = 1;
+        m = 0; buf[0] = 0;
+        for (k = 0; k < d->nv; k++)
+            m += _snprintf(buf + m, sizeof buf - m, " %s c%d->c%d", d->var[k], cs[k], ebpf ? ps[d->nv - 1 - k] : ps[k]);
+        if (!j) { out("# c2force %d same %s corder%s (%s frame)\n", d->n, fn, buf, ebpf ? "ebp" : "esp"); continue; }
+        for (k = 0; k < d->nv; k++) memcpy(tmp[k], (void *)(col + 0x1c * cs[k]), 0x1c);
+        for (k = 0; k < d->nv; k++) memcpy((void *)(col + 0x1c * (ebpf ? ps[d->nv - 1 - k] : ps[k])), tmp[k], 0x1c);
+        out("# c2force %d applied %s corder%s (%s frame)\n", d->n, fn, buf, ebpf ? "ebp" : "esp");
+    }
+}
+
 /* c2force slots on x64 (cl 17.00 StackPack; docs/c2/c2force.md "x64 slots"). The point is StackPacking right after
  * `call ColorStackElements` returned (17.00: 10091af9; esi = this): every element has its packed offset, the overlay
  * list (TLS+0x11500) is built, the colours and LiveOnDef sets are not freed yet, and nothing has read an offset
@@ -1757,6 +1873,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     int k, me = thr(), depth;
     if (i == FHOOK) { if (FX64) force_ncol(r, stk); else force_reg(r, stk); return; }   /* c2force: no event line */
     if (i == FSHOOK) { if (FS64) force_slot64(r, stk); else force_slot(r, stk); return; }  /* c2force slots: no event line */
+    if (i == FKHOOK) { force_colours(r, stk); return; }  /* c2force colour order / width */
     if (i == FQREG) { force_region(); return; }        /* c2force schedule (T32 M4) */
     if (i == FCHOOK) { force_scratch(r, stk); return; }  /* c2force scratch picks */
     if (i == FQPICK) { force_pick(r); return; }
@@ -1977,6 +2094,10 @@ static void install(BYTE *base) {
                 FS_CAP = (int)v[6]; FS_FLAGS = (int)v[7]; FS_ALLOCA = (int)v[8]; FS_NOHOME = (int)v[9];
                 FS_COOKIE = (int)v[10]; FS_GSCOPY = (int)v[11]; FS_OVL = v[12];
             } else FSHOOKID = -1;
+        } else if (!strcmp(a, "fcolour")) {        /* c2force colour order / width: the hook, the parameter count */
+            unsigned long v[1]; char l1[32];
+            if (sscanf(line, "fcolour %d %lx %31s", &FKHOOKID, &v[0], l1) == 3 && floc(l1, &fkstep)) FK_NPAR = v[0];
+            else FKHOOKID = -1;
         } else if (!strcmp(a, "fslot64")) {        /* c2force slots on x64 (17.00 StackPack): force_slot64's layout */
             char l1[32]; unsigned long v[25];
             if (sscanf(line, "fslot64 %d %31s %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx "
@@ -2019,6 +2140,11 @@ static void install(BYTE *base) {
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FSHOOKID) FSHOOK = i;
         out("# c2force slotpoint %d\n", FSHOOK);
         if (FSHOOK >= 0 && FHOOK < 0 && !(FQPICK >= 0 && FQREG >= 0)) fload();
+    }
+    if (FKHOOKID >= 0) {                                /* c2force colour order / width (needs the fslot globals) */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FKHOOKID) FKHOOK = i;
+        if (FSHOOK < 0) FKHOOK = -1;
+        out("# c2force colourpoint %d\n", FKHOOK);
     }
 
     code = (BYTE *)VirtualAlloc(NULL, 64 * MAXHOOK + 10 * MAXDEPTH + 64, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -2471,6 +2597,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None):
                 f.write("fslot64 %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT64_KEYS)))
             elif h.get("fslot"):                # c2force slots (T32 M2): force_slot's globals
                 f.write("fslot %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT_KEYS)))
+            if h.get("fcolour"):                # c2force colour order / width: after the colour sort
+                f.write("fcolour %d %s %s\n" % (k, h["fcolour"]["nparams"], h["fcolour"]["step"]))
             if h.get("fscratch"):               # c2force scratch picks: force_scratch's locations and globals
                 f.write("fscratch %d %s\n" % (k, " ".join(h["fscratch"][x] for x in SCRATCH_KEYS)))
             if h.get("fsched"):                 # c2force schedule (T32 M4): the pick hook, the region hook (next)
@@ -2610,6 +2738,10 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
             sh = parse_hook(img, sp["at"])
             sh["fslot"] = sp
             fhooks = fhooks + [sh]
+            if sp.get("colour"):        # the colour order / width point (after the sort, before the offset loop)
+                kh = parse_hook(img, sp["colour"])
+                kh["fcolour"] = sp
+                fhooks = fhooks + [kh]
         cp = force_point("scratch")     # the scratch-pick point (RegAssign's preference test)
         if cp:
             ch = parse_hook(img, cp["at"])

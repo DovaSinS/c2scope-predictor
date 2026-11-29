@@ -936,7 +936,10 @@
    "nohome": "46",
    "cookie": "50",
    "gscopy": "0",
-   "overlays": "108ac144"
+   "overlays": "108ac144",
+   "colour": "10790df9",
+   "nparams": "108a789c",
+   "step": "ecx"
   },
   "sched": {
    "pick": "107b520c",

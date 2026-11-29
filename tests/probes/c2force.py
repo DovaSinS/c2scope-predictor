@@ -124,6 +124,94 @@ def c2force_slot_tests():
 c2force_slot_tests()
 
 
+def _colours(out):
+    """{'corder a < b' / 'cwidth ch 4': 'applied' / 'same' / 'REFUSED <reason word>' / 'not reached'}."""
+    d = {}
+    for m in _re.finditer(r"^  (corder|cwidth) (.+?)\s+(applied|REFUSED|not reached) +(.*)$", out, _re.M):
+        k = "%s %s" % (m.group(1), m.group(2))
+        if m.group(3) == "REFUSED":
+            w = _re.search(r"(?:^|: )([a-z][\w-]*) \(", m.group(4))
+            d[k] = "REFUSED " + (w.group(1) if w else "?")
+        elif m.group(3) == "applied":
+            d[k] = "same" if m.group(4).startswith("already") else "applied"
+        else:
+            d[k] = "not reached"
+    return d
+
+
+def _moved(out):
+    m = _re.search(r"^# slots that moved \(listing, unforced -> forced\): (.*)$", out, _re.M)
+    return m.group(1) if m else None
+
+
+def c2force_colour_tests():
+    """Colour order / width (docs/c2/c2force.md "Colours"; tests/data/c2force/colours.c, colourdrv.c): every legality
+    rule, both frame kinds, the derive path (a forced listing as the original), and the applied cases run."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force colours (7 checks)", lacking("regs") or "x86 only")
+        return
+    if not ((_c2b.get("force", {}).get("slot") or {}).get("colour") if _c2b.table() is not None else True):
+        skip("c2force colours (7 checks)", "no colour decision point in this build's table (force.slot.colour)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "colours.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "colourdrv.c")
+    import tempfile as _tf
+    keep = _tf.mkdtemp(prefix="c2force_colours_")
+    out = _c2force(src, "--func", "three", "--force", "corder:a<c<b", "--force", "corder:zz<a", "--force", "corder:n<a",
+                   "--run", drv, "--keep", keep)
+    check("c2force colours three: a<c<b applied (a and b trade places, c stays), run equal; zz missing, n param",
+          (_colours(out), _moved(out), bool(_re.search(r"outputs EQUAL", out))),
+          ({"corder a < c < b": "applied", "corder zz < a": "REFUSED missing", "corder n < a": "REFUSED param"},
+           "_a$ -4->-12 _b$ -12->-4", True))
+    out = _c2force(src, "--func", "three", "--force", "corder:b<c<a", "--force", "corder:a<c<b", "--", "/Oy-")
+    check("c2force colours three /Oy- (an EBP frame, colour 0 nearest ebp): b<c<a applied in address order; then a<c<b",
+          (_colours(out), _moved(out)), ({"corder b < c < a": "applied", "corder a < c < b": "applied"}, "none"))
+    out = _c2force(src, "--func", "twoin", "--force", "corder:x<y")
+    check("c2force colours twoin: x and y share one colour: refused same", _colours(out), {"corder x < y": "REFUSED same"})
+    out = _c2force(src, "--func", "onechar", "--force", "cwidth:ch=4", "--force", "cwidth:i=2", "--force", "cwidth:i=8",
+                   "--force", "cwidth:ch=3", "--run", drv)
+    check("c2force colours onechar: ch's 1-byte colour 4 wide applied (-5 -> -8), run equal; i=2 narrower, i=8 align, "
+          "ch=3 bad", (_colours(out), _moved(out), bool(_re.search(r"outputs EQUAL", out))),
+          ({"cwidth ch 4": "applied", "cwidth i 2": "REFUSED narrower", "cwidth i 8": "REFUSED align",
+            "cwidth ch 3": "REFUSED bad"}, "_ch$ -5->-8", True))
+    out = _c2force(src, "--func", "gsbuf", "--force", "corder:x<b", "--force", "cwidth:x=4", "--", "/GS")
+    check("c2force colours gsbuf /GS: refused gs (a /GS buffer)", _colours(out),
+          {"corder x < b": "REFUSED gs", "cwidth x 4": "REFUSED gs"})
+    # the derive path: the forced three above as "the original" (--asm-vs), from the unforced source
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    import capstone as _cs, coff as _coff
+    secs, syms, _ = _coff.parse_coff(os.path.join(keep, "forced", "colours.obj"))
+    si, off = syms["_three"]
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
+    orig = os.path.join(keep, "orig_three.s")
+    with open(orig, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    wd = os.path.join(keep, "three.c2force")
+    out = _c2force(src, "--func", "three", "--asm-vs", orig, "--write-directives", wd)
+    m = _re.findall(r"^#   (corder|cwidth) \S+ (.*?)   \(", out, _re.M)
+    check("c2force colours --asm-vs: the colour order derived from the forced listing reproduces it (bdiff 0)",
+          (m, bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), ([("corder", "_a$ < _c$ < _b$")], True))
+    out = _c2force(src, "--func", "onechar", "--force", "cwidth:ch=4", "--keep", keep + "w")
+    secs, syms, _ = _coff.parse_coff(os.path.join(keep + "w", "forced", "colours.obj"))
+    si, off = syms["_onechar"]
+    origw = os.path.join(keep, "orig_onechar.s")
+    with open(origw, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    out = _c2force(src, "--func", "onechar", "--asm-vs", origw)
+    m = _re.findall(r"^#   (corder|cwidth) \S+ (.*?)   \(", out, _re.M)
+    check("c2force colours --asm-vs: the width derived from the forced onechar reproduces it (bdiff 0)",
+          (m, bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), ([("cwidth", "_ch$ 4")], True))
+
+
+c2force_colour_tests()
+
+
 def _orders(out):
     """{chain: 'applied' / 'PARTLY' / 'REFUSED <reason words>' / 'not reached'} from c2force's order lines."""
     d, last = {}, None

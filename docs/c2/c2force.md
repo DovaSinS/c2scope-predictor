@@ -26,8 +26,9 @@ uv run tools/c2force.py --c2 15.00 tests/data/c2force/slots.c --func swap --forc
 uv run tools/c2force.py --c2 15.00 tests/data/c2force/sched.c --func args --force 'order:0:4<2' --force scratch:t134=edx
 ```
 
-Options: `--force reg:VAR=REG` / `slot:VAR=OFF` / `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` (repeatable),
-`--derive KINDS` (with `--asm-vs`, default `reg,slot,scratch,order`; given with `--directives` / `--force` it
+Options: `--force reg:VAR=REG` / `slot:VAR=OFF` / `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` /
+`corder:A<B[<..]` / `cwidth:VAR=N` (repeatable), `--derive KINDS` (with `--asm-vs`, default
+`reg,slot,colour,scratch,order`; given with `--directives` / `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
 DRIVER.c`, `--keep DIR`, `--c2 BUILD`, and cl arguments after `--`. Compiles run locally (a compile server's
@@ -230,6 +231,80 @@ an overlay none of whose members still sits in it gets size 0, so it can never b
 Log lines: `# c2force N applied FUNC NAME elem E size S OLD -> NEW slot BASE SIZE`, `... same ...`, `... refused
 FUNC NAME elem E size S OLD want NEW: why`.
 
+## Colours: `corder FUNC A < B [< ..]`, `cwidth FUNC VAR N`
+
+A slot move only re-uses bytes of one colour; what M&B 0x4caa40 and 0x4b9110 need is a different layout of whole
+colours (frame.md 4.6 to 4.8): 0x4caa40's 11 slot lines were refused `overlap` / `noslot` because the `i` colour
+(key 5000) sorts below sel / a (3250) and the flags (3000..4000) in ours and not in the original; 0x4b9110's char `c`
+is a 1-byte colour, which 13.10's allotemp leaves unaligned (+3 in its dword), where the original's (a compiler
+temporary: the original passes the char to an inline helper) is aligned (+0), sorting first all the same.
+
+- `corder FUNC A < B [< C ..]` (`--force corder:A<B<C`): the colours holding A, B, C (elements named as for `slot`:
+  listing name, stem or `@IDX`) take the positions those colours already occupy, in the chain's **address order**
+  (A's slot below B's, in either frame kind); every other colour keeps its place.
+- `cwidth FUNC VAR N` (`--force cwidth:VAR=N`): VAR's colour gets allotemp alignment N: its slot is aligned to N and
+  its size rounded up to a multiple of N, as allotemp does for a colour one of whose members has alignment N. The
+  colour's size (+8) and so its sort key stay; on 13.10 this is the only way a 1-byte colour gets an aligned slot.
+
+**Where, per build, and why [C].** In ColorStackElements, after the colours are in their final order (QSortColors ran
+when T > 128 or with /GS, `TryEbpAdjust` chose its adjustment) and before the offset loop reads the first colour: the
+loop allocates each colour with `allotemp(colour.size +8, colour.align +0x14)`, gives its members (+0, an SBV of
+element numbers) the base, and builds the overlay list (StkGetOverlayedSyms) from the colours in that order, so
+nothing has read a colour's place yet; a permutation of whole 0x1c-byte colour records and a wider +0x14 are seen by
+every later reader as if the sort and the colouring had made them. Table key `force.slot` (`colour`, `nparams`, the
+parameter-colour count, `step`, where the loop's step is: +1 an EBP frame, colour 0 nearest ebp; -1 an ESP frame,
+colour 0 nearest esp):
+
+| build | `colour` | displaced | step | nparams |
+|---|---|---|---|---|
+| 13.10.3052 | 1079d48d | `mov dword [overlays 108ac140], 0` (10 bytes; the join after the sort is 1079d487, c2slots' "after the sort" probe) | ecx | 108a7898 |
+| 13.10.3077 | 10790df9 | `mov dword [overlays 108ac144], 0` | ecx | 108a789c |
+| 14.00 | 10beb38d | `cmp esi, ecx; mov [overlays 10d0dd38], ecx` (the join of both step paths) | [esp+0x2c] | 10d0faa8 |
+| 15.00 | 51139d81 | `cmp esi, ecx; mov [overlays 51254334], ecx` | [ebp-0x20] | 51255af4 |
+
+Probes (`tests/data/c2force/colours.c` + `colourdrv.c`, 7 checks in tests/probes/c2force.py; the probe file 28 / 28
+on 13.10.3052, 13.10.3077, 15.00 and 14.00): `three` (three live int colours) `a < c < b` applied, a and b trade
+places (-4 / -12), c stays, and with `/Oy-` (an EBP frame) `b < c < a` applied in address order; `zz` missing, the
+parameter `n` refused param; `twoin` x and y one colour: same; `onechar` the char's 1-byte colour `cwidth 4`
+applied (-5 -> -8), `i` 2 narrower, 8 align, `ch` 3 bad; `gsbuf /GS` both refused gs; derive: the forced `three` and
+`onechar` as "the original" give `corder _a$ < _c$ < _b$` / `cwidth _ch$ 4` and bdiff 0; run-time equality: `three`
+and `onechar` forced, linked with colourdrv.c and run under wine, print what the unforced ones print.
+
+`--hookchk` checks each: >= 5 bytes of whole instructions, the overlay-list store within 2 instructions, no branch
+into the displaced bytes. The point needs the `fslot` globals (colour table, count, elements, FUNC), so it is set up
+with the slot point (`# c2force colourpoint N` in the log). x64 (17.00 StackPack) is not covered.
+
+**Legality, checked in this order [C].** A corder or cwidth only chooses among layouts c2 itself makes: the colour
+order is the sort's (or the creation order) for some uses and sizes, allotemp places any order of colours without
+overlap (each colour gets its own bytes, members of one colour were made conflict-free by colorElemental), and a wider
+alignment is always valid. The frame size can change by the padding allotemp adds, which the forced listing shows.
+
+| reason | check |
+|---|---|
+| `missing` / `ambiguous` | no element of that name / several (give `@IDX`) |
+| `nocolour` | no colour lists the element (it was not packed) |
+| `param` | the element's colour is a parameter's (index < the parameter-colour count): its home is fixed |
+| `same` | corder: two names are in one colour (a colour is one slot; that is a `slot` question) |
+| `gs` | a colour has a GS level (+0x18): /GS buffers must stay next to the cookie in their sorted order; not checked, so refused |
+| `bad` / `narrower` / `align` | cwidth: N not a power of two / below the colour's own alignment (its members need it) / above the function's alignment cap (FUNC+cap or 4), which allotemp would cut it to |
+
+Log lines: `# c2force N applied FUNC corder A c2->c0 B c0->c2 (esp frame)` (each colour's index before and after),
+`... same ...`, `... refused FUNC corder: why`; `# c2force N applied FUNC cwidth VAR colour C size S align A -> N`.
+Directive lines come after the order lines in the file the DLL reads (their index in the report).
+
+**Derive (kind `colour`, part of the default `--derive`).** From the original's offset per element (the slot
+derive's map, both readings): a local colour's original base is its members' (the majority of the well-voted ones,
+each member's place in the colour taken as ours). `cwidth N` where our base is the original's plus 1..N-1, the
+original's is N-aligned and the colour is smaller than N; then `corder` for the colours whose address order differs
+(the chain without the ends already in place; colours whose members disagree, or that share an original base, are
+left out). With colour lines derived, the slots are traced again on the colour-forced compile and the slot lines
+derived from that one. M&B (13.10.3052): 0x4b9110 `cwidth _c$76324 4` (colour 5, one byte at -3277, the original's at
+-3280): every element at the original's offset, forced bdiff 2 -> 0; 0x4caa40 `corder _po$ < _pk$ < _twice$ < _ek$ <
+_eo$ < _sel$ < _count$ < tv2932` (eight colours by the original's offsets): unforced bdiff 41, forced 18 (37 before
+with its 11 refused slot lines); five 1-byte elements are still 2 bytes off, refused `noslot` as slot lines: the
+original has 2 bytes between eo and sel and one below po that no aligned instruction names [I: an element or padding
+ours does not have].
+
 ## Scratch picks: `scratch FUNC tN[#k] REG [keep]`
 
 M1 left registers outside Color unforced; five of the ten Spore `regalloc` rows differ only in scratch picks
@@ -269,7 +344,8 @@ ready head, entry, exit, lex / unit / flags offsets).
 
 **Legality [C].** Correctness is the DAG's: a node is only ever issued when ready, so every true, anti, output,
 memory, volatile and control edge holds; a pair the DAG orders the other way can never be forced and is reported
-`not-ready` with the unissued predecessors it waits on. Refused also: `x87` (either node is an x87 instruction,
+`not-ready` with the unissued predecessors it waits on (`schedwant.py --dagdiff` lists every edge of the region
+that blocks the original's order, memory edges first: sched.md "The DAG diff"). Refused also: `x87` (either node is an x87 instruction,
 unit 2: the FP stack order and `SchmdBadForFPSch` are not re-checked), `missing` (no node of that lex in the
 region), `passed` (X was ready but another chain's forced pick or an x87 refusal issued first). Every issue in a
 region with directives is logged (`# c2force pick FUNC R lex`), and c2force reports per chain how many pairs hold
@@ -284,6 +360,31 @@ picks from c2scratch (`orig_regs`: the original's register at each pick's aligne
 schedwant (the original's order per region, placed through our listing; the chain is the wanted order without the
 unchanged ends). It prints every derived directive (the file to keep beside the source) and scores the forced
 listing against the original.
+
+**Derived kinds that make it worse are left out.** Before the forced compile, the derived directives are checked
+against leaving each kind out, downstream first (order, scratch, slot, reg: leaving out a later kind never
+invalidates the names an earlier one was derived with), one forced compile per kind, scored by bdiff then rdiff
+(aligned measures: an inserted or moved instruction counts where it is, not against every later byte). A kind with
+which the forced code is further from the original than without it is dropped, with a `# WARNING: the derived
+<kind> directive(s) made the forced code worse (bdiff A rdiff B with them, C D without): dropped:` line naming each
+line; a kept order or slot kind of 2 to 4 lines is then tried line by line the same way. Only derived lines are
+tried (given ones stay). M&B 0x51ee80 (cl 13.10.3052, `--directives` with 4 scratch lines and `--derive
+scratch,order`): the order chain `1 22 < 25 < 23 < 26 < 24` was derived through a mislocated lex (the original's load
+folds into a `cmp` after scheduling, so the lex numbers do not line up) and took the forced code from bdiff 0 to 4;
+it is now dropped with the warning and the result is bdiff 0 (the row's landed scratch-only file).
+
+**Slots: the frame check.** The slot derive reads the original's offsets twice, by the original's own push depth
+(c2slots `orig_map`, a fitted shift per region) and, in an ESP frame, by our push depth at each aligned instruction
+(slotwant's `orig_keys_ourdepth`, the reading `slotwant --diag` uses), and keeps per element the better-voted one.
+It prints `# slots against ORIG: frame N (ours M), K of our elements seen in its code, J at our offset`, and derives
+nothing for an element already at the original's offset (our listing's or the model's) or for a parameter (its home
+is fixed). Why M&B 0x507400 (`_n$96391 -260`), 0x4fc820 (`_v$...`, six `_n$` lines) and 0x50ec40 (`_dt$ 4`) got slot
+lines for frames that were already the original's: the original's push-depth walk loses or misreads a push in a
+stretch (a cdecl cleanup merged across calls, a by-value argument), which shifts the keys of every element used in
+that stretch by 4..24 bytes, all with full votes (0x50ec40 `_dt$`: key above the return address, read as a parameter
+area; 0x507400 `_n$96391` 24 bytes off); the derive used that reading alone and compared it with the model. Read
+with our depth, every element of the three is at our offset (125 of 125, 34 of 34, 4 of 4), so nothing is derived:
+0x507400's forced code is bdiff 5 (unforced 5) instead of 8 with the bogus applied move.
 
 ## Validation (M2, M4, scratch)
 
@@ -329,7 +430,8 @@ used; `--directives FILE` reproduces the same forced object (00fe49e0: 3 scratch
 ways): that file, the source and retail are all a CI check needs.
 
 **Limits (M2, M4, scratch).** Slots: only moves into bytes the frame already has (no new colour, no frame-size
-change: the colour form `slot VAR new` / `with OTHER` at colorElemental is not built); not in /GS-buffer functions.
+change: the colour form `slot VAR new` / `with OTHER` at colorElemental is not built; the order and width of whole
+colours are `corder` / `cwidth`, "Colours" above); not in /GS-buffer functions.
 Schedule: integer nodes only (x87 refused); names are region / lex numbers of the current compile, derived afresh
 from the original by `--asm-vs` (no address-in-the-original form in the file yet). Scratch: integer temps; the
 funclet runs share the function's `#k` count. Derivation is one pass per kind (no second round on the forced

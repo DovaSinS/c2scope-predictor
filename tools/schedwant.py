@@ -2,6 +2,8 @@
 """Scheduler inverse: which DAG changes give the issue order the original has.  Doc: docs/c2/sched.md
 
 usage: schedwant.py <src> --func F --asm-vs ORIG.s [--asm-func F] [--region K] [--depth 1|2] [--keep DIR | --from-keep DIR] [-- <cl args>]
+       schedwant.py <src> --func F --asm-vs ORIG.s --dagdiff [--region K] [-- <cl args>]    our DAG against the
+            original's order: the edges that block it (memory edges first), and whether cutting them gives it (sched.md)
        schedwant.py <src> --func F --region K --want-lex 1,2,4,3,... [-- <cl args>]
 
 c2sched.py prints what the list scheduler did (heights, successor counts, priorities, issue order). This tool runs
@@ -689,6 +691,56 @@ def analyse(reg, want, a):
                 print("     %s > %s: %s, %d" % (reg.name(e[0]), reg.name(e[1]) if e[1] in reg.N else "exit", etype(e[3]), e[2]))
 
 
+def dagdiff(reg, want, say=print):
+    """Our DAG against the original's order (--dagdiff). The original issues `want`; every edge of ours from X to Y
+    where the original issues Y before X is an edge the original's DAG does not have (its order is a topological order
+    of its own DAG), so these are exactly the edges that block its order, whatever else differs: a memory edge is an
+    alias the original's source did not have (sched.md rule 4: an address-taken local, a store through a pointer the
+    disambiguation cannot place), a register edge (anti / output) a register reuse, i.e. allocation, a true edge a
+    different value. Edges consistent with the order are counted, not listed. A breakable true edge (rule 8) does not
+    hold its consumer back and is marked. Then the replay with the blocking edges cut: the original's order (the edges
+    are the whole difference) or the first position where priority (heights, successors, lexical order) still
+    differs. Every memory edge is listed with both nodes' text."""
+    L = lambda t: reg.N[t]["lex"]
+    pos = {t: k for k, t in enumerate(want)}
+    edges = [e for e in reg.edges if e[0] in reg.N and e[1] in reg.N]
+    back = [e for e in edges if pos.get(e[1], 1 << 30) < pos.get(e[0], 1 << 30)]
+    block = sorted((e for e in back if (e[0], e[1]) not in reg.brk), key=lambda e: (not e[3] & MEM, L(e[0]), L(e[1])))
+    brk = [e for e in back if (e[0], e[1]) in reg.brk]
+    say("   traced order : %s" % " ".join(str(L(t)) for t in reg.order))
+    say("   wanted       : %s" % " ".join(str(L(t)) for t in want))
+    say("   DAG diff: %d edges of ours, %d consistent with the original's order, %d block it%s%s" % (
+        len(edges), len(edges) - len(back), len(block), " (memory: %d)" % sum(1 for e in block if e[3] & MEM)
+        if block else "", "; %d more point backwards but are breakable (rule 8: they do not hold the consumer)" %
+        len(brk) if brk else ""))
+    for tag, es in (("BLOCKS ", block), ("breaks ", brk)):
+        for e in es:
+            say("     %s cut:%d>%d  %-11s lat %d   %s  ->  %s" % (
+                tag, L(e[0]), L(e[1]), etype(e[3]), e[2], c2sched.short(reg.txt.get(e[0], "?")),
+                c2sched.short(reg.txt.get(e[1], "?"))))
+    mem = [e for e in edges if e[3] & MEM and e not in back]
+    if mem:
+        say("   memory edges the original's order keeps (%d): %s%s" % (len(mem), " ".join(
+            "%d>%d(%s)" % (L(e[0]), L(e[1]), etype(e[3])) for e in mem[:16]), " .." if len(mem) > 16 else ""))
+    if not block:
+        o, prio = reg.replay(edges)
+        p = prefix(o, want)
+        say("   no edge of ours blocks the original's order: the difference is priority or the lexical order%s" % (
+            "" if p >= len(want) else " (replay first differs at position %d: %s, the original %s)" % (
+                p, reg.name(o[p]), reg.name(want[p])) if p < len(o) else ""))
+        return block
+    if reg.replay(reg.edges)[0] != reg.order:
+        say("   (the replay of our DAG differs from the trace: the verdict below is the model's)")
+    o, _ = reg.replay([e for e in reg.edges if e not in block])
+    if o == want:
+        say("   cutting the %d blocking edge(s) gives the original's order: they are the whole difference" % len(block))
+    else:
+        p = prefix(o, want)
+        say("   cutting them: %d of %d positions in the original's order; then %s where the original has %s (priority)"
+            % (p, len(want), reg.name(o[p]) if p < len(o) else "-", reg.name(want[p]) if p < len(want) else "-"))
+    return block
+
+
 # ------------------------------------------------------------------------------------------ x64 (cl 17.00)
 # The table's `arch` is x64: the regions, DAG and replay are tools/c2sched17.py's (docs/c2/sched17.md): its probes
 # (with the IL, `--il`), the DAG predicted from the IL (predict_dag, 6.1; exact on zlib with the logged alias
@@ -1017,6 +1069,9 @@ def main(argv):
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--top", type=int, default=12)
     ap.add_argument("--edges", action="store_true", help="also print the region's DAG edges")
+    ap.add_argument("--dagdiff", action="store_true", help="per region: our DAG edges against the order the original "
+                    "issues, the edges that block it (memory edges first), and whether cutting them gives it; no "
+                    "perturbation search")
     ap.add_argument("--keep", help="keep the traced compile (log, listing) in this directory")
     ap.add_argument("--from-keep", metavar="DIR", help="no compile: read the trace and listing a --keep run left in DIR")
     cl = []
@@ -1107,7 +1162,10 @@ def main(argv):
                 n = reg.N[t]
                 print("   %3d ht %2d ns %d %-4s %6x  %s" % (n["lex"], n["ht"], n["ns"], c2sched.flags(n["fl"]), n["prio"],
                                                         c2sched.short(txt.get(t, "?"))))
-            analyse(reg, want, a)
+            if a.dagdiff:
+                dagdiff(reg, want)
+            else:
+                analyse(reg, want, a)
     if not a.want_lex:
         print("# %d regions with 2+ instructions: %d in the original's order, %d differ%s, %d not located in the original%s" % (
             sum(stats.values()), stats["same"], stats["differ"], " (above)" if stats["differ"] else "", stats["lost"],
