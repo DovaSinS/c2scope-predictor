@@ -185,14 +185,19 @@ class Region:
         """SchSchedGraph / SchSelectInstrs cycle by cycle with the unit model c2sched.simulate_p6 checks against the
         trace (sched.md rule 7): each cycle walk the ready list (priority descending, lex ascending) and issue the
         first node whose unit is free (busy < 3, one node per unit and cycle; unit >= 4 = any, counted on unit 0) and
-        whose earliest cycle (the latest issued predecessor's cycle + the edge latency; a node with none: its traced
-        est) is <= cycle + busy; then walk again, up to 3 issues. An issue adds the op's cost to the unit's busy
+        whose earliest cycle (the latest of its issued predecessors' cycle + busy + edge latency, below; a node with
+        none: its traced est) is <= cycle + busy; then walk again, up to 3 issues. An issue adds the op's cost to the unit's busy
         counter; every cycle subtracts 1. Latency and units matter where integer and x87 code interleave (Mount &
-        Blade 0x4dc350) and after imul / idiv, which the shortcut ignores."""
+        Blade 0x4dc350) and after imul / idiv, which the shortcut ignores. A successor's est counts from the issue
+        cycle plus the issuing unit's busy counter at the cycle's start (SchSelectInstrs: est = cyc + max(busy, 0) +
+        edge latency; 13.10.3077 107b529d, 13.00.9466 1075fdc1), and the costs of a cycle's issues land after its
+        picks (SchSchedGraph adds them once SchSelectInstrs returns), so an imul (unit "any", counted on unit 0) can
+        follow an integer op in the same cycle only if its est allows it without that op's cost (port-1300-9466.md
+        5: 13.10.3077 kept traces 9580 of 9694 regions replayed exactly, 9395 before)."""
         N = self.N
-        issued, out, busy, cyc = {}, [], [0, 0, 0, 0], 0
+        issued, eff, out, busy, cyc = {}, {}, [], [0, 0, 0, 0], 0
         while len(out) < len(N) and cyc < 100000:
-            used = set()
+            used, picked = set(), []
             for _slot in range(3):
                 ready = sorted((t for t in N if t not in issued and pred.get(t, set()) <= issued.keys()),
                                key=lambda x: (-prio[x], N[x]["lex"]))
@@ -205,7 +210,7 @@ class Region:
                         u = None
                     if u is None:
                         continue
-                    ps = [issued[a] + lat for a, lat in lat_in.get(x, ()) if a in issued]
+                    ps = [eff[a] + lat for a, lat in lat_in.get(x, ()) if a in issued]
                     est = max(ps) if ps else N[x]["est"]
                     if est <= cyc + max(busy[u], 0) and not self._delayed(x, pred, issued):
                         pick = (x, u)
@@ -214,8 +219,11 @@ class Region:
                     break
                 x, u = pick
                 issued[x] = cyc
+                eff[x] = cyc + max(busy[u], 0)
                 out.append(x)
                 used.add(u)
+                picked.append((x, u))
+            for x, u in picked:            # the costs land after the cycle's picks (SchSchedGraph)
                 busy[u] = max(busy[u], 0) + c2sched.op_cost(N[x]["op"])[1]
             cyc += 1
             busy = [b - 1 for b in busy]
@@ -499,6 +507,10 @@ MEANING = {
     "cut-anti": "a register reuse: another allocation (c2trace regs / scratch), not a source edit as such",
     "cut-output": "a register reuse: another allocation",
     "cut-true": "X does not feed Y: Y computes from another value",
+    "lat0": "the reload Y of X's store gets latency 0 instead of the store's 1: the stored variable is also "
+            "referenced through its address (DagChkMemrefDefs, not DagChkSymDefs; puzzle 1oA5o, cl 13.00.9466: a partial "
+            "aggregate initializer "
+            "`unsigned char r[4] = {0};`, whose tail is a memset of &r[1], gives every r[1..3] reload latency 0)",
     "ns+1": "one more use of X's result inside the region (or X feeding a push)",
     "ns-1": "one use fewer of X's result inside the region",
     "move": "(x64) the statement of X moved to just before (<) / after (>) Y in the source: the DAG is rebuilt "
@@ -626,6 +638,9 @@ def analyse(reg, want, a):
         if e[0] in reg.N and e[1] in reg.N:
             kind = "cut-" + ("memory" if e[3] & MEM else "true" if e[3] & 1 else "anti" if e[3] & 2 else "output")
             edits.append(("cut:%d>%d(%s)" % (L(e[0]), L(e[1]), etype(e[3])), kind, [e], {}))
+            if e[3] & 0x20 and e[2] > 0 and not isinstance(reg, Region17):
+                # a store -> reload edge with latency 0 (a variable also referenced through its address)
+                edits.append(("lat0:%d>%d" % (L(e[0]), L(e[1])), "lat0", [e], {}, [(e[0], e[1], 0, e[3])]))
     combos = [(e,) for e in edits]
     if a.depth >= 2:
         combos += [c for c in itertools.combinations(singles, 2)

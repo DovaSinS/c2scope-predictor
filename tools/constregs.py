@@ -351,16 +351,25 @@ def _fields(ln):
 def analyse17(log):
     """Constant candidates of one traced compile under cl 17.00 (hooks.constfold, in order): [dict(first, last, prio,
     uses=[(op, type word, imm, benefit)], defcost, sum, folded, reg, net)] for the candidates that had uses asked."""
-    cands, cur, pend = [], None, {}
+    # c2 17.00 compiles functions on worker threads: a "# thread N" line says whose events follow, and each thread has
+    # its own current candidate and pending entry (as c2ncol.py reads them); one shared state mixed two functions'
+    # candidates whenever the threads interleaved.
+    cands, curs, pends, t = [], {}, {}, 0      # an unlabelled first block is thread 0 (the tracer labels any other)
     for ln in log.splitlines():
+        if ln.startswith("# thread "):
+            t = int(ln.split()[2])
+            continue
         if ln[:2] not in ("E ", "X ") or "|" not in ln:
             continue
         h, k, pre, post = _fields(ln)
+        pend = pends.setdefault(t, {})
         if h == 0 and k == "E":
-            cur = dict(name=post[0].strip('"'), prio=int(post[-3], 16), first=int(post[-2], 16),
-                       last=int(post[-1], 16), uses=[], defcost=None, sum=None, folded=False, reg=None, net=None)
-            cands.append(cur)
-        elif cur is None:
+            curs[t] = dict(name=post[0].strip('"'), prio=int(post[-3], 16), first=int(post[-2], 16),
+                           last=int(post[-1], 16), uses=[], defcost=None, sum=None, folded=False, reg=None, net=None)
+            cands.append(curs[t])
+            continue
+        cur = curs.get(t)
+        if cur is None:
             continue
         elif h == 1 and k == "E":
             pend[1] = post

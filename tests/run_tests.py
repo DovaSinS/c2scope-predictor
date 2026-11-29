@@ -24,8 +24,8 @@ if ARCH == "ppc":                                   # the Xbox 360 cross c2 (por
 # a build whose register-allocator hooks are not ported (table `lacks` "regs", 13.00.9466: port-1300-9466.md) runs the
 # test groups that need no regs / scratch / rasim trace, through the same filter (the x86 top-level checks need them)
 REGLESS = "regs" in LACKS and ARCH is None
-if REGLESS:
-    X64_TESTS = re.compile(r"^relocmask_tests$")
+if REGLESS:     # the scheduler groups need only the sched hooks (and @Encode@4 for schedwant's listing offsets)
+    X64_TESTS = re.compile(r"^(relocmask_tests|sched_verify_tests|schedwant_tests|schedwant_break_tests)$")
 if (ARCH in ("x64", "ppc") or REGLESS) and __name__ == "__main__":   # _X64_FILTER: the top-level checks below are x86 (Color, RegAssign, x87, 32-bit)
     import ast
     _src = open(__file__).read()
@@ -161,9 +161,14 @@ def script(name, *args):
     return r.stdout + r.stderr
 
 
-out = script("c2sched.py", DATA, "--func", "?nA@@", "--verify", *FLAGS)
-got = tuple(m.group(1) == m.group(2) for m in re.finditer(r"^rule \d.*: (\d+) of (\d+) (?:nodes|picks) match", out, re.M))
-check("sched --verify: height, static priority and selection rules all match", got[-3:] if len(got) >= 3 else got, (True, True, True))
+def sched_verify_tests():
+    out = script("c2sched.py", DATA, "--func", "?nA@@", "--verify", *FLAGS)
+    got = tuple(m.group(1) == m.group(2) for m in re.finditer(r"^rule \d.*: (\d+) of (\d+) (?:nodes|picks) match", out, re.M))
+    check("sched --verify: height, static priority and selection rules all match", got[-3:] if len(got) >= 3 else got,
+          (True, True, True))
+
+
+sched_verify_tests()
 
 FP = os.path.join(HERE, "tests", "data", "fpclasses.c")
 if lacking("sse2"):
@@ -3800,6 +3805,17 @@ def x64_merges_tests():
 
 
 x64_merges_tests()
+
+
+def c2force_x64_tests():
+    """c2force on cl 17.00 x64 (NColor, ticket T32 M3): tests/probes/c2force64.py, which the x86 builds' probe loop only
+    loads (it calls its checks under X64); local (c2force is not shipped: the file is absent from a release)."""
+    f = os.path.join(HERE, "tests", "probes", "c2force64.py")
+    if X64 and os.path.exists(f):
+        exec(compile(open(f).read(), f, "exec"), dict(globals(), __file__=f))
+
+
+c2force_x64_tests()
 
 
 def symkeys17_levers_tests():

@@ -171,15 +171,20 @@ impl<'a> Rp<'a> {
         self.lat_in[x].iter().filter_map(|&(a, lat)| issued[a].map(|c| c + lat)).max()
     }
 
+    /// SchSelectInstrs (13.10.3077 107b529d, 13.00.9466 1075fdc1): a successor's est counts from the issue cycle plus
+    /// the issuing unit's busy counter at the cycle's start, so `eff` holds cyc + max(busy, 0); the issued ops' costs
+    /// are added after the cycle's picks (SchSchedGraph), as schedwant.Region._simulate does.
     fn simulate(&self, idx: &HashMap<i64, usize>) -> Vec<usize> {
         let k = self.nodes.len();
         let mut issued: Vec<Option<i64>> = vec![None; k];
+        let mut eff: Vec<Option<i64>> = vec![None; k];
         let mut out = vec![];
         let mut busy = [0i64; 4];
         let mut cyc = 0i64;
         let dl = Delay::new(self, idx);
         while out.len() < k && cyc < 100000 {
             let mut used = [false; 4];
+            let mut picked: Vec<(usize, i64)> = vec![];
             for _slot in 0..3 {
                 let mut pick = None;
                 for x in self.ready(&issued) {
@@ -194,7 +199,7 @@ impl<'a> Rp<'a> {
                     if !ok {
                         continue;
                     }
-                    let est = self.est_of(x, &issued).unwrap_or(self.nodes[x].est);
+                    let est = self.est_of(x, &eff).unwrap_or(self.nodes[x].est);
                     if est <= cyc + busy[u as usize].max(0) && !dl.delayed(x, &issued) {
                         pick = Some((x, u));
                         break;
@@ -205,8 +210,13 @@ impl<'a> Rp<'a> {
                     None => break,
                 };
                 issued[x] = Some(cyc);
+                eff[x] = Some(cyc + busy[u as usize].max(0));
                 out.push(x);
                 used[u as usize] = true;
+                picked.push((x, u));
+            }
+            for &(x, u) in &picked {
+                // the costs land after the cycle's picks (SchSchedGraph)
                 busy[u as usize] = busy[u as usize].max(0) + self.cost1[x];
             }
             cyc += 1;

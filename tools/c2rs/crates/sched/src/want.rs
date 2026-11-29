@@ -238,6 +238,11 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
         if inn.contains(&e.0) && inn.contains(&e.1) {
             let kind = format!("cut-{}", if e.3 & MEM != 0 { "memory" } else if e.3 & 1 != 0 { "true" } else if e.3 & 2 != 0 { "anti" } else { "output" });
             edits.push(Single { label: format!("cut:{}>{}({})", l(e.0), l(e.1), etype(e.3)), kind, drop: vec![*e], nsd: vec![], extra: vec![] });
+            if e.3 & 0x20 != 0 && e.2 > 0 && !is64 {
+                // a store -> reload edge with latency 0 (schedwant.py `lat0`)
+                edits.push(Single { label: format!("lat0:{}>{}", l(e.0), l(e.1)), kind: "lat0".into(), drop: vec![*e], nsd: vec![],
+                                    extra: vec![(e.0, e.1, 0, e.3)] });
+            }
         }
     }
     let mut combos: Vec<Vec<usize>> = (0..edits.len()).map(|k| vec![k]).collect();

@@ -681,6 +681,32 @@
   "capdef": 16,
   "argarea": true
  },
+ "force": {
+  "reg": {
+   "kind": "ncol",
+   "at": "1006875b",
+   "dpa": "10069570",
+   "func": [
+    "10068680",
+    "10068d50"
+   ],
+   "locs": [
+    "ecx",
+    "eax",
+    "edi",
+    "esi",
+    "ebx",
+    "s14",
+    "s15",
+    "s19"
+   ],
+   "ffo": "100c9120",
+   "covered": "1018f620",
+   "regattrib": "10001a40",
+   "phys": "113f4",
+   "init": "11970"
+  }
+ },
  "regnames": {
   "1": "rax",
   "2": "rcx",

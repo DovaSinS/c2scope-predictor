@@ -67,6 +67,10 @@ model 13,795/13,798 picks (section 9).
      with a memory source +1, with a memory destination +2;
    - plus 6 when a narrow register write feeds a wider read (partial-register stall, `_DAT_10cd9808`);
    - the compare feeding the region's jcc: latency 1 (`SchmdFindCBranchDep`).
+   - a store -> load memory edge made by `DagChkSymDefs` (a named symbol reloaded after its store): latency 1;
+     the same edge made by `DagChkMemrefDefs` (the symbol's address is referenced, e.g. through the memset of a
+     partial initializer `char a[4] = {0}`): latency 0 (13.10.3077 107c387f, 13.00.9466 107bf7c0; puzzle 1oA5o,
+     port-1300-9466.md 9.1; schedwant's `lat0:X>Y`).
    All other edges have latency 0.
    **Memory disambiguation** (`DagChkMemrefDefs`/`Refs`, which call the PAS interference test `ItfPartialInterf`
    / `ItfTotalInterf`) behaves like this **[C, probes s3/s5]**:
@@ -123,6 +127,11 @@ model 13,795/13,798 picks (section 9).
    - Each cycle, walk the list and issue the first node whose unit is free and whose earliest cycle `est` is <=
      `cycle + busy[unit]`; then walk again from the top, up to 3 issues (`_SchmdIssueRate`). Issuing adds the op's
      cost to `busy[unit]`; every cycle subtracts 1; a unit takes one node per cycle and none while `busy >= 3`.
+   - An issue on unit U at cycle C raises each successor's est to `C + max(busy[U], 0) + latency`, with busy as at
+     the start of the cycle: SchSchedGraph adds the cycle's costs after SchSelectInstrs returns (13.10.3077
+     107b529d; 13.00.9466 1075fdc1 / 1075f768). The "any" unit (imul) is unit 0 when every unit's busy is below its
+     limit, with no one-per-cycle test. schedwant's replay follows both since 2026-11-28 (port-1300-9466.md 5:
+     9 580 of 9 694 kept 13.10.3077 regions replayed exactly, 9 395 before).
    - Units (low byte of the table's unit field): 0 = every integer instruction, 2 = x87, 4 = mul/imul ("any free
      unit", then counted on unit 0). So **at most one integer and one x87 instruction per cycle**, which is why
      integer instructions interleave with x87 runs (x87.md rule 15) and never with each other.

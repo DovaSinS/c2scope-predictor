@@ -1190,7 +1190,7 @@ def find_def(text, deco, hs, rw):
         sys.exit("definition of the template function %s not found in the TU" % name)
     m = re.match(r"\?(\w+)((?:@\w+)*)@@(\w)", deco)
     if not m:
-        fn = rw.body_of(text, deco if deco.startswith("?") else deco.lstrip("_").split("@")[0])
+        fn = rw.body_of(text, deco if deco.startswith("?") else deco.lstrip("_@").split("@")[0])   # _f, @f@8 (fastcall)
         return fn, None
     name, quals, kind = m.group(1), [q for q in m.group(2).split("@") if q], m.group(3)
     cls = quals[0] if quals and kind not in "YZ" else None

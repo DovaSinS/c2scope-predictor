@@ -911,5 +911,53 @@
  "regs_ops": {
   "enterload": "26a",
   "last": "249"
+ },
+ "force": {
+  "reg": {
+   "at": "107834a8",
+   "gr": "s8",
+   "best": [
+    "ebx",
+    "s4"
+   ],
+   "regavail": "108a7b18"
+  },
+  "slot": {
+   "at": "10790f31",
+   "nelem": "108a78a0",
+   "num2sym": "108a7898",
+   "lod": "108a7894",
+   "colours": "108a7890",
+   "ncolours": "108a788c",
+   "func": "108a9128",
+   "cap": "3c",
+   "flags": "8c",
+   "alloca": "80",
+   "nohome": "46",
+   "cookie": "50",
+   "gscopy": "0",
+   "overlays": "108ac144"
+  },
+  "sched": {
+   "pick": "107b520c",
+   "region": "107b5357",
+   "ready": "108a8044",
+   "entry": "108a8028",
+   "exit": "108a8024",
+   "lex": "36",
+   "unit": "3a",
+   "fl": "3c"
+  },
+  "scratch": {
+   "at": "10775b1a",
+   "tmp": "edx",
+   "leaf": "s9",
+   "regmap": "108a74f0",
+   "regavail": "108a7b18",
+   "conflicts": "108a73c8",
+   "regsym": "108a97a4",
+   "next": "108a7d0c",
+   "list": "108a9738"
+  }
  }
 }

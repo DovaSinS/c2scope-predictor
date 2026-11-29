@@ -835,6 +835,19 @@ Variants go to `work/tsweep/<template>-<hash of its directory>/vNNN/`, which kee
 4-variant grid: it reproduces the measured trade-off (named local: dst(0xa8) = eax but `this` 83, regdiff 174; the
 draft: ecx, 79, regdiff 7).
 
+## `c2force.py`: force a value's register (an oracle, never a match)
+
+*Not in the c2scope release yet: the tool, its doc (c2force.md) and probes are local for now. The tracer's
+forcing code below ships but does nothing without a `C2FORCE` directive file.*
+
+`tools/c2force.py SRC --func F --force reg:VAR=REG [--asm-vs ORIG.s] [--run DRIVER.c]` compiles with ChoosePhysReg's
+pick overridden for VAR when that is legal (class, reserved, byte, avail set), reports each directive as applied /
+refused (why) / not reached, and with `--asm-vs` says whether the forced listing is the original's: "is register
+choice the only difference?". The DLL side is the `fpoint` config line and the `C2FORCE` directive file. Doc:
+docs/c2/c2force.md. Under `--c2 17.00` the decision point is NColor's (after NColDeterminePhysregAvail returns, the
+`fpoint64` line: the hook's locations and the two c2 functions the DLL calls for c2's own full-cover test); VAR is
+the c2ncol name, REG rax..r15 / xmm0..15, and `--image EXE --va VA` compares with the original's bytes.
+
 ## `rasim`: what-if simulator for Color's priorities (Rust)
 
 ```sh
