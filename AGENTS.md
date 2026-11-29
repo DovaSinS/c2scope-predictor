@@ -88,10 +88,11 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     slot    FUNC VAR OFF            # frame element VAR at OFF, inside the frame c2 already built (x64: OFF pI =
                                     # parameter home I, or a packed local offset)
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
-    corder  FUNC A < B [< ..]       # x86 frame: the colours (slots) of elements A, B in this address order, in the
-                                    # positions they hold (when slot lines are refused overlap / noslot as a group)
-    cwidth  FUNC VAR N              # x86 frame: VAR's colour aligned to N, its size rounded up to N (13.10: a 1-byte
-                                    # colour at +3 of its dword where the original has +0)
+    corder  FUNC A < B [< ..]       # frame: the colours (slots) of elements A, B in this address order, in the
+                                    # positions they hold (when slot lines are refused overlap / noslot as a group;
+                                    # x64: local colours only, a frame size change is refused `frame`)
+    cwidth  FUNC VAR N              # frame: VAR's colour aligned to N, its size rounded up to N (13.10: a 1-byte
+                                    # colour at +3 of its dword where the original has +0; x64: a char's colour)
 
 Workflow:
 

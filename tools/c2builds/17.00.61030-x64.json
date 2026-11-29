@@ -734,7 +734,9 @@
    "ssize": "24",
    "sacode": "30",
    "sfl6": "a",
-   "nnext": "c"
+   "nnext": "c",
+   "colour": "100e1da4",
+   "cthis": "edi"
   }
  },
  "regnames": {

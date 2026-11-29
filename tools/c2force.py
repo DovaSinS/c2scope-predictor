@@ -404,13 +404,15 @@ def report_colours(kdirs, base, ev, echo, fname, dead=None):
     return counts
 
 
-def derive_colours(s, om, fname):
+def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
     """[(fname, kind, rest, note)]: colour directives that put our local colours where the original's are, from the
     original's offset per element (derive_slots' map): a colour's original base is its members' (majority of the
     well-voted ones; a member's place in its colour as ours). cwidth N where our base is the original's plus 1..N-1 and
     the original's is N-aligned for a colour smaller than N (13.10's unaligned 1-byte colour: M&B 0x4b9110); corder for
     the colours whose address order differs (the chain without the ends already in place). Colours whose members
-    disagree, or that share an original base, are left out."""
+    disagree, or that share an original base, are left out. x64 passes widths up to 16 (its cap) and `name`, the
+    directive name of an element (the DLL's stem `x$` for the listing's `x$1`), and up=True: its frame grows upward
+    (allotemp rounds a widened colour's base up, so ours sits 1..N-1 below the original's)."""
     npar = s["fn"].get("nparams") or len(s.get("params") or [])
     cols = [c for c in s["obs"]["cols"] if c["c"] >= npar and c["base"] is not None]
     est, rep = {}, {}
@@ -431,13 +433,21 @@ def derive_colours(s, om, fname):
     out = []
     size = {c["c"]: max(s["elems"][i]["size"] or 0 for i, _ in c["members"]) for c in cols}
     base = {c["c"]: c["base"] for c in cols}
-    for c, b in sorted(est.items()):
-        for n in (2, 4, 8):
-            if size[c] < n and b % n == 0 and base[c] % n and b < base[c] < b + n:
-                nm = c2slots_ename(s, rep[c])
+    cmem = {c["c"]: c["members"] for c in cols}
+    shift = 0                               # up: what the colours widened so far add below the next one
+    for c, b in sorted(est.items(), key=lambda kv: base[kv[0]] if up else kv[0]):
+        ob = base[c]
+        if up:                              # our base once the colours widened below it pushed it up (allotemp's rounding)
+            al = max((1 << (s["elems"][i].get("align") or 1) - 1) for i, _ in cmem[c])
+            ob = -(-(base[c] + shift) // al) * al
+        for n in widths:
+            if size[c] < n and b % n == 0 and ob % n and ((b - n < ob < b) if up else (b < ob < b + n)):
+                nm = (name or c2slots_ename)(s, rep[c])
                 out.append((fname, "cwidth", "%s %d" % (nm, n), "colour %d (%d bytes) at %d, the original's at %d" % (
                     c, size[c], base[c], b)))
-                est[c] = base[c]            # in place once widened: not an order difference
+                if up:
+                    shift = b - base[c]
+                est[c] = b if up else base[c]   # in place once widened: not an order difference
                 break
     dup = collections.Counter(est.values())
     ok = [c for c in est if dup[est[c]] == 1]
@@ -452,7 +462,7 @@ def derive_colours(s, om, fname):
             j += 1
         ch = want[i:len(want) - j]
         if len(ch) >= 2:
-            out.append((fname, "corder", " < ".join(c2slots_ename(s, rep[c]) for c in ch),
+            out.append((fname, "corder", " < ".join((name or c2slots_ename)(s, rep[c]) for c in ch),
                         "colours %s by the original's offsets %s (ours %s)" % (
                             " ".join(map(str, ch)), " ".join(str(est[c]) for c in ch), " ".join(str(base[c]) for c in ch))))
     return out
@@ -876,8 +886,10 @@ def hookchk_more(build):
     old = os.environ.get("C2_BUILD")
     os.environ["C2_BUILD"] = build
     try:
-        if c2trace.c2build.get("arch") == "x64":       # 17.00: the slot point only (StackPacking after CSE)
-            pts = {"slot64": c2trace.force_point("slot")}
+        if c2trace.c2build.get("arch") == "x64":       # 17.00: the slot point (StackPacking after CSE), the colour point
+            sp = c2trace.force_point("slot") or {}
+            pts = {"slot64": c2trace.force_point("slot"),
+                   "colour64": sp.get("colour") and {"at": sp["colour"], "tovl": sp["tovl"]}}
         else:
             q = c2trace.force_point("sched") or {}
             sp = c2trace.force_point("slot") or {}
@@ -917,6 +929,24 @@ def hookchk_more(build):
             while n2 < 5 and k2 < len(ins):
                 if ins[k2].mnemonic in ("ret", "jmp", "call") or ins[k2].mnemonic.startswith("j"):
                     probs.append("slot64: a branch / return within the displaced bytes at %x" % ins[k2].address)
+                n2 += ins[k2].size
+                k2 += 1
+        if kind == "colour64":
+            # ColorStackElements' offset loop, once before its first colour: the overlay list's reset
+            # (`mov [tls+tovl], esi` with esi = 0) within the 3 instructions before, and no branch in the displaced bytes
+            rs = "dword ptr [ebx + 0x%x], esi" % int(fp["tovl"], 16)
+            ok = False
+            for b in range(6, 17):            # a decode from b bytes back that ends at `at` with the reset in it
+                back = list(md.disasm(img[at - b - base:at - base], at - b))
+                if back and back[-1].address + back[-1].size == at and \
+                        any(i.mnemonic == "mov" and i.op_str == rs for i in back[-3:]):
+                    ok = True
+            if not ok:
+                probs.append("colour64: %x does not follow the overlay list's reset (`mov [ebx+%s], esi`)" % (at, fp["tovl"]))
+            k2, n2 = 0, 0
+            while n2 < 5 and k2 < len(ins):
+                if ins[k2].mnemonic in ("ret", "jmp", "call") or ins[k2].mnemonic.startswith("j"):
+                    probs.append("colour64: a branch / return within the displaced bytes at %x" % ins[k2].address)
                 n2 += ins[k2].size
                 k2 += 1
         if kind == "slot" and not any(i.mnemonic == "ret" and i.op_str == "8" for i in ins[:8]):
@@ -1083,23 +1113,26 @@ def force_log64(log):
     return ev, echo
 
 
-def write_force64(path, directives, slots=()):
+def write_force64(path, directives, slots=(), colours=()):
+    """The C2FORCE file: reg lines, then slot lines, then colour lines (the DLL numbers them in that order)."""
     with open(path, "w") as f:
-        f.write("# c2force directives (docs/c2/c2force.md, x64): reg FUNC VAR REG / slot FUNC VAR OFF|pI\n")
+        f.write("# c2force directives (docs/c2/c2force.md, x64): reg FUNC VAR REG / slot FUNC VAR OFF|pI / corder FUNC "
+                "A < B / cwidth FUNC VAR N\n")
         f.writelines("reg %s %s %s\n" % d for d in directives)
         f.writelines("slot %s %s %s\n" % d for d in slots)
+        f.writelines(x + "\n" for x in colour_lines(colours))
 
 
-def compile64(src, cl, keep, directives=None, slots=()):
-    """A traced compile with c2ncol's hooks (every function's NColor run); with directives (reg) or slots, forced.
-    -> (log, obj path)."""
+def compile64(src, cl, keep, directives=None, slots=(), colours=()):
+    """A traced compile with c2ncol's hooks (every function's NColor run); with directives (reg), slots or colours
+    (kdirs: (FUNC, corder|cwidth, rest)), forced. -> (log, obj path)."""
     import c2ncol
     os.makedirs(keep, exist_ok=True)
     old = os.environ.pop("C2FORCE", None)
     try:
-        if directives is not None or slots:
+        if directives is not None or slots or colours:
             path = os.path.join(keep, "c2force.txt")
-            write_force64(path, directives or [], slots)
+            write_force64(path, directives or [], slots, colours)
             os.environ["C2FORCE"] = path
         # c2ncol's kinds: CAND..REWRITE, STATE (small: only its place in the list matters), FN (the function's name)
         hk = list(c2ncol.hooks()) + [c2trace.c2build.hooks("ncol_state", None) % dict(nblk=1, ntup=1, ninfo=1),
@@ -1504,14 +1537,15 @@ def frame_cmp64(want, got):
     return "rehomed", ", ".join(moved) or "unwind bytes differ"
 
 
-def slots_snap64(src, fname, cl, keep, regdirs=()):
-    """slots_snap on the compile forced with regdirs (the registers derived first): its packing, model, listing."""
+def slots_snap64(src, fname, cl, keep, regdirs=(), colours=()):
+    """slots_snap on the compile forced with regdirs (the registers derived first) and colours: its packing, model,
+    listing."""
     old = os.environ.pop("C2FORCE", None)
     try:
-        if regdirs:
+        if regdirs or colours:
             os.makedirs(keep, exist_ok=True)
             path = os.path.join(keep, "c2force-regs.txt")
-            write_force64(path, regdirs)
+            write_force64(path, regdirs, (), colours)
             os.environ["C2FORCE"] = path
         return slots_snap(src, fname, cl, keep)
     finally:
@@ -1558,12 +1592,12 @@ def derive_slots64(s, res, asm, ins):
     return out, oi
 
 
-def search_slots64(src, cl, keep, fname, regdirs, m0, score, ins, max_compiles, say=print):
+def search_slots64(src, cl, keep, fname, regdirs, m0, score, ins, max_compiles, say=print, colours=()):
     """Slot directives from the original on the compile forced with regdirs (the registers first): c2slots' map of
     the original, then by trial as search64 does (all the moves at once, then each alone on top of the kept ones,
     the closest kept while it gets closer). A trial whose frame (unwind data, `sub rsp`) is not the register-forced
     compile's is not counted. -> ([(FUNC, VAR, OFF)], metrics, compiles, notes)."""
-    s, res, asm = slots_snap64(src, fname, cl, os.path.join(keep, "slots"), regdirs)
+    s, res, asm = slots_snap64(src, fname, cl, os.path.join(keep, "slots"), regdirs, colours)
     if s is None:
         return [], m0, 0, ["the packer coloured nothing (parameters only): no slot to move"]
     cand, oi = derive_slots64(s, res, asm, ins)
@@ -1582,7 +1616,7 @@ def search_slots64(src, cl, keep, fname, regdirs, m0, score, ins, max_compiles, 
             if n[0] >= max_compiles:
                 return None
             n[0] += 1
-            log, obj = compile64(src, cl, os.path.join(keep, "stry%d" % n[0]), regdirs, sl)
+            log, obj = compile64(src, cl, os.path.join(keep, "stry%d" % n[0]), regdirs, sl, colours)
             f = obj_func64(obj, fname)
             cache[t] = score(f) if f and (frame_cmp64(ref, frame_sig64(f)) or ("",))[0] != "size" else None
         return cache[t]
@@ -1609,6 +1643,88 @@ def search_slots64(src, cl, keep, fname, regdirs, m0, score, ins, max_compiles, 
         say("# slot search: %s" % " ".join("%s=%s" % (v, o) for _, v, o in cur))
         say(cm)
     return cur, cm, n[0], notes
+
+
+def dllname64(s, i):
+    """The name the x64 DLL matches an element by: the listing's name with a block local's number cut (`x$1` -> the
+    stem `x$`, as fsname names every auto), `@IDX` when another element has that stem."""
+    import c2slots
+    nm = c2slots.ename(s, i)
+    m = re.fullmatch(r"(\w+\$)\d+", nm)
+    if not m:
+        return nm
+    stem = lambda x: (re.fullmatch(r"(\w+\$)\d*", x) or re.fullmatch(r"(.*)", x)).group(1)
+    return m.group(1) if sum(stem(c2slots.ename(s, j)) == m.group(1) for j in s["elems"]) == 1 else "@%d" % i
+
+
+def search_colours64(src, cl, keep, fname, regdirs, sdirs, m0, score, ins, max_compiles, say=print):
+    """Colour directives from the original, after the registers and the slots (docs/c2/c2force.md "x64 colours"):
+    c2slots' map of the original on the register-forced compile, the local colours only (a home is region 1: its
+    own space, never reordered), derive_colours (cwidth up to 16, corder by the original's bases); tried as the
+    others are, all at once then each alone on top of the kept ones, with the slot lines found before and without
+    them (a colour move changes what a packed offset names), and the slots derived again on the best colour-forced
+    compile. A trial whose frame is not the register-only compile's does not count. -> (colour dirs, slot dirs,
+    metrics, compiles, notes)."""
+    import c2slots
+    s, res, asm = slots_snap64(src, fname, cl, os.path.join(keep, "kslots"), regdirs)
+    if s is None:
+        return [], sdirs, m0, 0, ["the packer coloured nothing (parameters only): no colour to move"]
+    om, oi = c2slots.orig_map(s, asm, ins)
+    region = oi.get("region", {})
+    om = {i: v for i, v in om.items() if region.get(i) != 1 and not s["elems"][i].get("param")}
+    cand = [(f, k, r) for f, k, r, note in derive_colours(s, om, fname, (2, 4, 8, 16), dllname64, up=True)]
+    notes = ["%s %s" % (k, r) for _, k, r in cand]
+    if not cand:
+        return [], sdirs, m0, 0, ["no local colour of ours sits elsewhere in the original's order or alignment"]
+    lr, orf = compile64(src, cl, os.path.join(keep, "kref"), regdirs)
+    fr = obj_func64(orf, fname)
+    ref = frame_sig64(fr) if fr else None
+    n, cache = [0], {}
+
+    def trial(kd, sl):
+        t = (tuple(kd), tuple(sl))
+        if t not in cache:
+            if n[0] >= max_compiles:
+                return None
+            n[0] += 1
+            log, obj = compile64(src, cl, os.path.join(keep, "ktry%d" % n[0]), regdirs, sl, kd)
+            f = obj_func64(obj, fname)
+            cache[t] = score(f) if f and (frame_cmp64(ref, frame_sig64(f)) or ("",))[0] != "size" else None
+        return cache[t]
+
+    def k(m):
+        return (m["edits"], m["mapcost"], len(m.get("errors") or []))
+    best = (k(m0), [], list(sdirs), m0)
+    for sl in ([list(sdirs), []] if sdirs else [[]]):
+        cur, cm = [], None
+        while True:
+            rest = [x for x in cand if x not in cur]
+            if not rest:
+                break
+            step = None
+            for kd in [cur + rest] + [cur + [x] for x in rest]:
+                r = trial(kd, sl)
+                if r is not None and (step is None or k(r) < k(step[1])):
+                    step = (kd, r)
+            if step is None or (cm is not None and k(step[1]) >= k(cm)):
+                break
+            cur, cm = step
+            if not cm["edits"] and not cm.get("errors"):
+                break
+        if cm is not None and k(cm) < best[0]:
+            best = (k(cm), cur, sl, cm)
+    kd, sl, cm = best[1], best[2], best[3]
+    if kd:
+        say("# colour search: %s%s" % ("; ".join("%s %s" % (x[1], x[2]) for x in kd),
+                                         " with slots %s" % " ".join("%s=%s" % (v, o) for _, v, o in sl) if sl else ""))
+        say(cm)
+    if kd and (cm["edits"] or cm.get("errors")) and n[0] < max_compiles:   # the slots again, on the colour-forced compile
+        sl2, cm2, n2, notes2 = search_slots64(src, cl, os.path.join(keep, "kslot2"), fname, regdirs, cm, score, ins,
+                                              max_compiles - n[0], say=say, colours=kd)
+        n[0] += n2
+        if sl2 and k(cm2) < k(cm):
+            sl, cm = sl2, cm2
+    return kd, sl, cm, n[0], notes
 
 
 def main64(argv):
@@ -1667,13 +1783,18 @@ def main64(argv):
                                                         "; bytes: %s" % (m["errors"][0] if m["errors"] else "MATCH")
                                                         if "errors" in m else "")
     m0 = score(f0)
-    dirs = [(fname, v, r) for v, r in (parse_force64(x) for x in a.force if not x.startswith("slot:"))]
+    dirs = [(fname, v, r) for v, r in (parse_force64(x) for x in a.force
+                                       if not x.startswith(("slot:", "corder:", "cwidth:")))]
     sdirs = [(fname, v, o) for v, o in (parse_slot64(x) for x in a.force if x.startswith("slot:"))]
+    kdirs = [(fname,) + parse_colour(x) for x in a.force if x.startswith(("corder:", "cwidth:"))]   # x64 colours
     if a.directives:
         dirs += read_directives(a.directives)
-        sdirs += [(f, v, o if o.startswith("p") else str(int(o, 0))) for f, v, o in read_more(a.directives).get("slot", [])]
+        more = read_more(a.directives)
+        sdirs += [(f, v, o if o.startswith("p") else str(int(o, 0))) for f, v, o in more.get("slot", [])]
+        kdirs += [(f[0], "corder", " < ".join(re.split(r" *< *", " ".join(f[1:])))) for f in more.get("corder", [])]
+        kdirs += [(f[0], "cwidth", "%s %s" % (f[1], f[2])) for f in more.get("cwidth", [])]
     derived = None
-    if not dirs and not sdirs and orig is not None:
+    if not dirs and not sdirs and not kdirs and orig is not None:
         say = lambda t: print(t if not isinstance(t, dict) else line("#   ", t))
         derived, ms, n = search64(src, cl, keep, fname, rec0, m0, score, a.max_compiles, say=say)
         print("# directives derived from the original (x64metrics' register map, tried one move at a time, %d "
@@ -1688,30 +1809,51 @@ def main64(argv):
             print("# slot directives derived from the original (c2slots' map of its frame, tried one move at a time on "
                   "the register-forced compile, %d compile(s)): %s" % (
                       n2, " ".join("%s=%s" % (v, o) for _, v, o in sdirs) or "none"))
-        if not dirs and not sdirs:
+            if (ms2["edits"] or ms2.get("errors")) and (c2trace.force_point("slot") or {}).get("colour"):
+                # then the colours (order and width of whole local colours), after the registers and the slots
+                kdirs, sdirs, ms3, n3, knotes = search_colours64(src, cl, keep, fname, dirs, sdirs, ms2, score, ins,
+                                                                  max(a.max_compiles - n - n2, 0), say=say)
+                print("# colour candidates from the original (its base per local colour, from its members): %s" % (
+                    "; ".join(knotes) or "none"))
+                print("# colour directives derived from the original (tried one at a time on the register- and "
+                      "slot-forced compile, %d compile(s)): %s" % (n3, "; ".join("%s %s" % (x[1], x[2]) for x in kdirs)
+                                                                 or "none"))
+        if not dirs and not sdirs and not kdirs:
             print(line("# unforced against the original", m0))
             print("# oracle: no NColor candidate's register move and no slot move brings the code closer (regpairs "
                   "%s): nothing to force" % ({k: v for k, v in m0["regpairs"].items() if k != v} or "{}"))
             print(NOTE)
             return 0
-    if not dirs and not sdirs:
-        sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF, --directives, or --image / "
-                 "--asm-vs to derive)")
+    if not dirs and not sdirs and not kdirs:
+        sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF / corder:A<B / cwidth:VAR=N, "
+                 "--directives, or --image / --asm-vs to derive)")
 
-    def forced(sd, tag):
-        lg, ob = compile64(src, cl, os.path.join(keep, tag), dirs, sd)
-        if "# c2force point" not in lg or "# c2force point -1" in lg or (sd and "# c2force slotpoint -1" in lg):
+    def forced(sd, tag, kd=()):
+        lg, ob = compile64(src, cl, os.path.join(keep, tag), dirs, sd, kd)
+        if "# c2force point" not in lg or "# c2force point -1" in lg or (sd and "# c2force slotpoint -1" in lg) or \
+                (kd and "# c2force colourpoint -1" in lg):
             sys.exit("c2force: the traced c2trace.dll did not set up the decision point (old DLL? run "
                      "`c2trace.py install` under --c2 17.00)")
         return lg, ob, obj_func64(ob, fname)
-    log1, obj1, f1 = forced(sdirs, "forced")
+    log1, obj1, f1 = forced(sdirs, "forced", kdirs)
     frame_note, frame_dead, live = None, set(), list(range(len(sdirs)))    # live: the final compile's slot lines
-    if sdirs and f1:
+    kframe_note, klive = None, bool(kdirs)            # the colour lines in the final compile (all or none)
+    if (sdirs or kdirs) and f1:
         # the frame check: c2 decides the frame after packing (MdmCalculateFrameInfo: which homes are free for the
-        # callee-saved saves, F, the pushes); a slot move must leave it as the register-only compile has it
+        # callee-saved saves, F, the pushes); a slot move or a colour layout must leave it as the register-only
+        # compile has it
         fref = obj_func64(compile64(src, cl, os.path.join(keep, "ref"), dirs)[1] if dirs else obj0, fname)
         want = frame_sig64(fref) if fref else None
         verdict = frame_cmp64(want, frame_sig64(f1)) if want is not None else None
+        if verdict and verdict[0] == "size" and kdirs:
+            # the colour lines first: a new colour order or a wider colour changes the padding allotemp adds, so the
+            # locals' size and with it F (and which saves fit); refused as a whole, the function compiled without them
+            kframe_note = "the frame c2 decided with the colour lines is not the register-only compile's (%s)" % verdict[1]
+            klive = False
+            log1, obj1, f1 = forced(sdirs, "forced-nocolour")
+            verdict = frame_cmp64(want, frame_sig64(f1)) if f1 and want is not None else None
+        if not sdirs:
+            verdict = None
         if verdict and verdict[0] == "rehomed":
             frame_note = ("the saves moved, c2's own follow-up of the homes the packing leaves free (frame size, "
                           "pushes and saved registers unchanged): %s" % verdict[1])
@@ -1735,6 +1877,7 @@ def main64(argv):
                     % os.path.basename(src))
             f.writelines("reg %s %s %s\n" % d for d in dirs)
             f.writelines("slot %s %s %s\n" % d for d in sdirs)
+            f.writelines(x + "\n" for x in colour_lines(kdirs))
         print("# directives written to %s" % a.write_directives)
     rec1 = ncol_rec(log1, fname)
     m1 = score(f1)
@@ -1782,6 +1925,7 @@ def main64(argv):
         counts["refused" if kinds == {"refused"} else "applied"] += 1
         if kinds == {"refused"}:
             dead.add(base + k)
+    kecho = {k: echo.get(len(dirs) + len(live) + k) for k in range(len(kdirs))}   # before the slot lines' renumbering
     if sdirs:
         sev0, sev = slot_log(log1), {}
         for j, k in enumerate(live):            # the final compile's line j is sdirs[k]
@@ -1800,10 +1944,28 @@ def main64(argv):
             frame_note = frame_note if frame_dead else None
         elif f1:
             print("# frame check: unwind data and frame size as the register-only compile has them")
+    if kdirs:
+        kb = len(dirs) + len(live)             # the colour lines' index in the final compile
+        kev0, kev = colour_log(log1), {}
+        for k in range(len(kdirs)):
+            if klive:
+                kev[len(dirs) + len(sdirs) + k] = kev0.get(kb + k, [])
+                echo[len(dirs) + len(sdirs) + k] = kecho[k]
+            else:
+                kev[len(dirs) + len(sdirs) + k] = [dict(what="refused", func=fname, kind=kdirs[k][1],
+                                                        text="frame (" + kframe_note + ")")]
+        counts.update(report_colours(kdirs, len(dirs) + len(sdirs), kev, echo, fname, dead))
+        if not sdirs:
+            sm = slot_moves(os.path.splitext(obj0)[0] + ".asm", os.path.splitext(obj1)[0] + ".asm", fname)
+            print("# listing names that moved (name$ = N, unforced -> forced): %s" % (" ".join(sm) or "none"))
+        if kframe_note:
+            print("# frame check (colours): " + kframe_note + ": refused")
+        elif f1:
+            print("# frame check (colours): unwind data and frame size as the register-only compile has them")
     print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
     if a.write_directives and dead:
         rewrite_directives(a.write_directives, ["reg %s %s %s" % d for d in dirs] +
-                           ["slot %s %s %s" % d for d in sdirs], dead)
+                           ["slot %s %s %s" % d for d in sdirs] + colour_lines(kdirs), dead)
 
     if rec1 is not None:
         b0 = {c["name"]: [r["reg"] for r in c["regions"]] for c in rec0["cands"]}
@@ -1830,12 +1992,13 @@ def main64(argv):
         print(line("# forced against the original", m1))
         exact = m1["edits"] == 0 and not m1.get("errors")
         if exact:
+            kl = klive and any(e["what"] == "applied" for es in colour_log(log1).values() for e in es)
+            what = [x for x, on in (("register", dirs), ("slot", sdirs), ("colour", kl)) if on]
             print("# oracle: with these %s forced the code is the original's%s: %s choice is the only "
                   "difference. Next: the source edit that makes stock c2 choose them (%s)." % (
-                      "registers and slots" if dirs and sdirs else "slots" if sdirs else "registers",
-                      " (bytes equal)" if pe else " (listing equal)",
-                      "register and slot" if dirs and sdirs else "slot" if sdirs else "register",
-                      "realize --from-ncol, ncolsim want; c2trace.py slots --search" if sdirs else
+                      " and ".join(x + "s" for x in what), " (bytes equal)" if pe else " (listing equal)",
+                      " and ".join(what),
+                      "realize --from-ncol, ncolsim want; c2trace.py slots --search" if sdirs or kl else
                       "realize --from-ncol, ncolsim want"))
         else:
             print("# oracle: still %d edits (shape %d) from the original with these choices forced: a difference "

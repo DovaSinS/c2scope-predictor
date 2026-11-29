@@ -36,7 +36,7 @@ def _saves(out):
 def c2force64_tests():
     import tempfile as _tf
     out = _c2force64("--hookchk", "17.00")
-    check("c2force --hookchk 17.00: NColor's decision point (after NColDeterminePhysregAvail, offline)",
+    check("c2force --hookchk 17.00: NColor's, StackPack's and the colour decision points (offline)",
           bool(_re.search(r"^17\.00\s+ok$", out, _re.M)), True)
     src = os.path.join(HERE, "tests", "data", "c2force", "force64.cpp")
     drv = os.path.join(HERE, "tests", "data", "c2force", "driver64.cpp")
@@ -164,6 +164,91 @@ def c2force64_slot_tests():
           bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M)), True)
 
 
+def _colours64(out):
+    """{'corder A < B' / 'cwidth V N': 'applied' / 'same' / 'REFUSED <reason word>' / 'not reached'}."""
+    d = {}
+    for m in _re.finditer(r"^  (corder|cwidth) (.+?)\s+(applied|REFUSED|not reached)\s+(.*)$", out, _re.M):
+        k = "%s %s" % (m.group(1), m.group(2).strip())
+        if m.group(3) == "REFUSED":
+            w = _re.search(r"(?:^|: )(missing|ambiguous|nocolour|param|same|gs|bad|narrower|align|frame)\b", m.group(4))
+            d[k] = "REFUSED " + (w.group(1) if w else "?")
+        else:
+            d[k] = "same" if m.group(4).startswith("already") else m.group(3)
+    return d
+
+
+def _orig64(obj, fn, path):
+    """An object's function as an `--asm-vs` listing (the forced compile as "the original")."""
+    import importlib as _il
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    _x = _il.import_module("x64check")
+    co = _x.Coff(obj)
+    f = next(x for x in co.functions() if x["name"] == fn)
+    sec = co.sections[f["section"]]["data"]
+    nxt = [x["value"] for x in co.functions() if x["section"] == f["section"] and x["value"] > f["value"]]
+    with open(path, "w") as fo:
+        fo.writelines("  %s  %s\n" % r for r in _x.listing(sec[f["value"]:min(nxt) if nxt else len(sec)], 0))
+    return path
+
+
+def c2force64_colour_tests():
+    """Colours on x64: corder / cwidth at ColorStackElements' offset loop (tests/data/c2force/colours64.cpp)."""
+    import tempfile as _tf
+    src = os.path.join(HERE, "tests", "data", "c2force", "colours64.cpp")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "colourdrv64.cpp")
+    eq = lambda o: bool(_re.search(r"^# run colourdrv64\.cpp: unforced rc 0, forced rc 0, outputs EQUAL", o, _re.M))
+    keep = _tf.mkdtemp(prefix="c2force64k_")
+    out = _c2force64(src, "--func", "three64", "--force", "corder:x$<z$<y$", "--force", "corder:n<x$",
+                     "--force", "corder:zz<x$", "--run", drv, "--", "/GS-")
+    check("c2force64 colours three64: x$ < z$ < y$ applied (y and z trade places), n's home refused param, zz missing; "
+          "the program prints the same",
+          (_colours64(out), bool(_re.search(r"^# listing names that moved .*y\$ 48->64 z\$ 64->48", out, _re.M)), eq(out)),
+          ({"corder x$ < z$ < y$": "applied", "corder n < x$": "REFUSED param", "corder zz < x$": "REFUSED missing"},
+           True, True))
+    out = _c2force64(src, "--func", "mixed64", "--force", "corder:y$<x$", "--run", drv, "--keep", os.path.join(keep, "m"),
+                     "--", "/GS-")
+    check("c2force64 colours mixed64: the 32-byte colour below the 16-byte one applied (a new layout); same output",
+          (_colours64(out), bool(_re.search(r"^# listing names that moved .*x\$ 48->80 y\$ 64->48", out, _re.M)), eq(out)),
+          ({"corder y$ < x$": "applied"}, True, True))
+    out = _c2force64(src, "--func", "twoin64", "--force", "corder:x$<y$", "--force", "corder:z$<x$", "--", "/GS-")
+    check("c2force64 colours twoin64: x$ and y$ one colour refused same; z$ < x$ applied",
+          _colours64(out), {"corder x$ < y$": "REFUSED same", "corder z$ < x$": "applied"})
+    out = _c2force64(src, "--func", "onechar64", "--force", "cwidth:c1$=4", "--force", "cwidth:i$=2", "--force",
+                     "cwidth:c2$=3", "--force", "cwidth:c2$=32", "--run", drv, "--keep", os.path.join(keep, "c"), "--", "/GS-")
+    check("c2force64 colours onechar64: c1$'s 1-byte colour cwidth 4 applied (1 -> 4), i$ 2 narrower, 3 bad, 32 above "
+          "the cap 16 align; same output",
+          (_colours64(out), bool(_re.search(r"^# listing names that moved .*c1\$ 33->36 i\$ 36->40", out, _re.M)), eq(out)),
+          ({"cwidth c1$ 4": "applied", "cwidth i$ 2": "REFUSED narrower", "cwidth c2$ 3": "REFUSED bad",
+            "cwidth c2$ 32": "REFUSED align"}, True, True))
+    out = _c2force64(src, "--func", "onechar64", "--force", "cwidth:c1$=16", "--", "/GS-")
+    check("c2force64 colours onechar64: cwidth 16 grows the locals and with them the allocation: refused frame",
+          (_colours64(out), bool(_re.search(r"alloc 56 push - saves - -> alloc 88", out))),
+          ({"cwidth c1$ 16": "REFUSED frame"}, True))
+    out = _c2force64(src, "--func", "inhome64", "--force", "corder:h$<w$", "--force", "cwidth:h$=8", "--", "/GS-")
+    check("c2force64 colours inhome64: h$ lives in a parameter home: corder and cwidth refused param",
+          _colours64(out), {"corder h$ < w$": "REFUSED param", "cwidth h$ 8": "REFUSED param"})
+    out = _c2force64(src, "--func", "gsbufc64", "--force", "cwidth:x$=16", "--", "/GS")
+    check("c2force64 colours gsbufc64 /GS: refused gs", _colours64(out), {"cwidth x$ 16": "REFUSED gs"})
+    # derive: the forced mixed64 / onechar64 as "the original", from the unforced source
+    orig = _orig64(os.path.join(keep, "m", "forced", "colours64.obj"), "mixed64", os.path.join(keep, "orig_mixed64.txt"))
+    wd = os.path.join(keep, "mixed64.c2force")
+    out = _c2force64(src, "--func", "mixed64", "--asm-vs", orig, "--write-directives", wd, "--", "/GS-")
+    m = _re.search(r"^# colour directives derived from the original .*: (.*)$", out, _re.M)
+    check("c2force64 colours --asm-vs: mixed64's corder derived from the forced listing reproduces it (edits 0)",
+          (m and m.group(1), bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M))),
+          ("corder y$ < x$", True))
+    out = _c2force64(src, "--func", "mixed64", "--directives", wd, "--asm-vs", orig, "--", "/GS-")
+    check("c2force64 colours --directives: the written file gives the same forced listing",
+          bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M)), True)
+    orig = _orig64(os.path.join(keep, "c", "forced", "colours64.obj"), "onechar64", os.path.join(keep, "orig_onechar64.txt"))
+    out = _c2force64(src, "--func", "onechar64", "--asm-vs", orig, "--", "/GS-")
+    m = _re.search(r"^# colour directives derived from the original .*: (.*)$", out, _re.M)
+    check("c2force64 colours --asm-vs: onechar64's cwidth derived from the forced listing reproduces it (edits 0)",
+          (m and m.group(1), bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M))),
+          ("cwidth c1$ 4", True))
+
+
 if X64:
     c2force64_tests()
     c2force64_slot_tests()
+    c2force64_colour_tests()

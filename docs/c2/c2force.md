@@ -272,7 +272,7 @@ and `onechar` forced, linked with colourdrv.c and run under wine, print what the
 
 `--hookchk` checks each: >= 5 bytes of whole instructions, the overlay-list store within 2 instructions, no branch
 into the displaced bytes. The point needs the `fslot` globals (colour table, count, elements, FUNC), so it is set up
-with the slot point (`# c2force colourpoint N` in the log). x64 (17.00 StackPack) is not covered.
+with the slot point (`# c2force colourpoint N` in the log). x64 (17.00 StackPack): "x64 colours" below.
 
 **Legality, checked in this order [C].** A corder or cwidth only chooses among layouts c2 itself makes: the colour
 order is the sort's (or the creation order) for some uses and sizes, allotemp places any order of colours without
@@ -725,3 +725,80 @@ the way: 2 `overlap` (an original home where our compile keeps another live loca
 - Spill slots: NColor spills to a temporary (an ordinary element, movable) or into the parameter's own home
   (NColAttemptToReuseParamHome: the parameter's element, refused `param`).
 - The funclets' own frames (EhFuncletStackAlloc), the fresh-stack path (/RTC) and FrameChain builds are not read.
+
+## x64 colours: `corder` / `cwidth` on cl 17.00 StackPack
+
+The x86 directives, same syntax and log lines (`(rsp frame)`), under `--c2 17.00`. On x64 a slot move cannot give a
+different layout of whole local colours either: a 16-byte array colour cannot move into a 4-byte colour's slot, and a
+1-byte colour sits unaligned wherever allotemp puts it (align_base: no rounding for size 1).
+
+```sh
+# the 32-byte colour below the 16-byte one, a char's colour aligned to 4; check the program
+uv run tools/c2force.py --c2 17.00 tests/data/c2force/colours64.cpp --func mixed64 --force 'corder:y$<x$' \
+    --run tests/data/c2force/colourdrv64.cpp -- /GS-
+uv run tools/c2force.py --c2 17.00 tests/data/c2force/colours64.cpp --func onechar64 --force 'cwidth:c1$=4' -- /GS-
+```
+
+**The decision point [C].** ColorStackElements 0x100e1b40: (e) the order (QSortColors when T > 0x80, a cookie or
+GS copies; PartitionSortedColors in FrameChain builds, whose cold path returns to 0x100e1d93), then (f) the offset
+loop at 0x100e1d93: `xor esi, esi; mov [ebx+0x11500], esi` (the overlay list reset; ebx the TLS block),
+`cmp [edi+0x28], esi; jle exit`, then **0x100e1da4** `mov eax, esi; mov [ebp-0x18], esi` (5 bytes, reached once,
+only with at least one colour; the loop's back edge is 0x100e1da9). That is the hook: the sort is final, no colour has
+a base, and the loop then reads each 0x1c-byte record (+8 size, +0x10 the home offset, +0x14 alignment) in index
+order, pushes the overlay nodes in that order and gives the members their base, so a permutation of whole records
+and a wider +0x14 are what every later reader sees (StkStackAlloc, MdmCalculateFrameInfo, MdmInsertEntryExit, the
+overlay queries, force_slot64's node order). 0x100e1d93 itself is taken by c2slots' "sorted" probe, whose displaced
+bytes run to 0x100e1d9a, so the point sits after it. The loop runs c = 0 .. n-1 ascending: a parameter colour gets
+its home (8 + 8i), a local colour `allotemp(size, align)` upward from 0, so address order is index order and colour
+nparams is the lowest local slot. Table: `force.slot.colour` 100e1da4 and `cthis` edi (StackPack) in the 17.00 build
+table; cfg line `fcolour64`; the StackPack / SYM offsets are fslot64's, so the point is set up with the slot point.
+`--hookchk 17.00` checks it follows the overlay reset `mov [ebx+0x11500], esi`, >= 5 bytes of whole instructions
+with no branch in them, and no rel8 / rel32 branch into them.
+
+**Legality [C].** The x86 table (missing, ambiguous, nocolour, same, gs, bad, narrower, align), with x64's spaces:
+
+| reason | x64 check |
+|---|---|
+| `param` | an element of a parameter colour (index < nparams: a parameter, a dummy parameter, or a local that joined a home): homes and local colours are separate spaces, and a home is never reordered or widened |
+| `align` | cwidth N above the cap FUNC+0x4c (16, or the dynamic alignment's requirement), which allotemp would cut it to |
+| `gs` | any colour with a GS level (/GS buffers next to the cookie, which StkAllocateSecurityCookie allotemps above them) |
+| `frame` | the forced compile's frame (per .pdata fragment: allocation, pushes, frame register, the set of saved registers; `sub rsp`) is not the register-only compile's: every colour line of the function refused, compiled again without them (slot lines then get their own frame check) |
+
+A new order or width changes allotemp's padding and so the top of the locals; when that moves F (or the saves that
+fit), the frame check refuses it. Probe `onechar64`: `cwidth c1$ 16` grows the allocation 56 -> 88, refused `frame`.
+
+**Derive (after reg and slot).** With `--image` / `--asm-vs` and no directives, when the registers and slots leave a
+difference: c2slots' map of the original on the register-forced compile, the local colours only (an element the
+original has in a home, region 1, takes no part), derive_colours as on x86 (cwidth N up to 16 where our base is the
+original's plus 1..N-1; corder of the colours whose address order differs). The candidates are tried as the slot
+moves are (all at once, then one at a time on the kept ones), once with the slot lines found before and once without
+them (a colour move changes what a packed offset names); a trial whose frame is not the register-only compile's does
+not count; then the slots are derived again on the best colour-forced compile. Names: the DLL's stem (`x$` for the
+listing's `x$1`), `@IDX` when two elements share a stem. `--write-directives` writes the colour lines after the slot
+lines (their order in the DLL's numbering).
+
+**Validation.** `tests/data/c2force/colours64.cpp` + `colourdrv64.cpp`, 10 checks in tests/probes/c2force64.py:
+`three64` (three 16-byte arrays) `x$ < z$ < y$` applied, `n < x$` param, `zz` missing; `mixed64` `y$ < x$` applied
+(a 32-byte colour below a 16-byte one: x$ 48 -> 80, y$ 64 -> 48); `twoin64` x and y one colour: same; `onechar64`
+(four escaping parameters, so no home is offered) `cwidth c1$ 4` applied (33 -> 36, i$ 36 -> 40), i$ 2 narrower, 3
+bad, 32 align, 16 frame; `inhome64` h$ in n's home: both param; `gsbufc64 /GS` gs; derive: the forced mixed64 and
+onechar64 as "the original" give `corder y$ < x$` / `cwidth c1$ 4` and edits 0, and the written file through
+`--directives` the same; run-time equality under wine for three64, mixed64 and onechar64.
+
+**Real cases.** The 118 x64 lifter rows that registers and slots left unmatched ("x64 slots: real cases" above),
+derived again with colours after the registers and the slots (`--image`, at most 60 forced compiles; batch and per-row
+results in work/, not here): **no colour line derived in any row, so none reaches 0 byte differences through
+colours** (before and after: 0 of 118; no row's forced result changed). The packing itself is why: 56 rows have no
+packed local (parameters only), 61 have at most one local colour (a single frame element at packed offset 0, where
+the original has it too), and the one row with three local colours differs in two elements the original keeps in
+parameter homes, which is a home / slot difference, not a colour order. Those functions have their locals in the
+homes; what keeps the 118 apart is what the slot work found (a register the majority map hides, where a
+callee-saved register is saved, shape), not the colour order or width.
+
+### Limits (x64 colours)
+
+- Only local colours, only orders and widths of the colours c2 made (no colour split or joined, no element moved
+  between colours: that is `slot`); homes, /GS buffers, the cookie, EH objects and over-aligned locals (allotemped
+  after the packer) stay where c2 puts them.
+- A frame change refuses every colour line of the function together.
+
