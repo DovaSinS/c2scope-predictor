@@ -39,6 +39,17 @@ def winpath(p):
     return "Z:" + str(Path(p).resolve()).replace("/", "\\")
 
 
+def sdk_include():
+    """SDK/Include as include directories. A Windows 8 kit's Include keeps its headers in shared/ and um/ (the layout
+    c2stage_vs2012.py flattens into one folder of symlinks): when SDK/Include is such a folder (linked straight to the
+    kit, e.g. on a Windows host where per-file symlinks need extra rights), both subfolders are passed, shared first,
+    in the stage's precedence. Any other SDK/Include is passed as it is."""
+    inc = tc("SDK/Include")
+    if (inc / "um").is_dir() and not (inc / "windows.h").exists():
+        return [p for p in (inc / "shared", inc / "um") if p.is_dir()]
+    return [inc]
+
+
 def convert(args):
     if NATIVE:
         return list(args)
@@ -59,7 +70,7 @@ def env():
         e["PATH"] = winpath(tc("VC/Bin")) + os.pathsep + e.get("PATH", "")
     else:
         e.update(WINEPREFIX=str(PREFIX), WINEDEBUG="-all", WINEPATH=winpath(tc("VC/Bin")))
-    e.update(INCLUDE=";".join(winpath(p) for p in [ROOT / "src" / "include", tc("VC/INCLUDE"), tc("SDK/Include")]),
+    e.update(INCLUDE=";".join(winpath(p) for p in [ROOT / "src" / "include", tc("VC/INCLUDE")] + sdk_include()),
              LIB=";".join(winpath(p) for p in [tc("VC/LIB"), tc("SDK/Lib")]))
     return e
 
