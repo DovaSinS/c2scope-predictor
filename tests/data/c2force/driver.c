@@ -5,6 +5,9 @@ int sum(int *a, int n, int k);
 void bytes(unsigned char *d, const unsigned char *s, int n);
 int across(int x, int y);
 void consts(const int *p, int n);
+struct KZ { int a, b, c; char f; };
+void kzero(struct KZ *p, int n);
+int twowebs(const int *p, int n);
 extern int g2, g3;
 int h(int v) { return v * 7 - 3; }
 
@@ -26,5 +29,11 @@ int main(void)
     }
     for (k = -2; k <= 2; k++) printf("across %d -> %d\n", k, across(k * 11, k + 5));
     for (n = 0; n <= 10; n += 3) { consts(a, n); printf("consts %d -> %d %d %d\n", n, g, g2, g3); }
+    for (n = -1; n <= 1; n++) {
+        struct KZ z = { 5, 6, 7, 8 };
+        kzero(&z, n);
+        printf("kzero %d -> %d %d %d %d\n", n, z.a, z.b, z.c, z.f);
+    }
+    for (n = 0; n <= 10; n += 5) { int r = twowebs(a, n); printf("twowebs %d -> %d g=%d\n", n, r, g); }
     return 0;
 }

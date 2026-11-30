@@ -558,7 +558,8 @@ def symkeys_levers_tests():
     for blk in out.split("#### ")[1:]:
         m = re.match(r"\?(\w+)@@", blk)
         if m:
-            w[m.group(1)] = [re.sub(r"\s+", " ", re.sub(r"key \d+|\$o\d+", "K", ln)).strip() for ln in blk.splitlines()[2:] if ln.strip() and "^" not in ln]
+            w[m.group(1)] = [re.sub(r"\s+", " ", re.sub(r"key \d+|\$o\d+", "K", re.sub(r"^K +\d+ ", "", ln))).strip()
+                             for ln in blk.splitlines()[2:] if ln.strip() and "^" not in ln]   # K: the sort ordinal
     bad = [k for k in ("n02", "n03", "n06", "n07", "n08", "n09", "n10", "n13", "n16", "n19") if w.get(k) != w.get("n00")]
     bad += [k for k in w if k[0] == "p" and w[k] != w.get("p00")]
     bad += [k for k in ("q01", "q02", "q03", "q04") if w.get(k) != w.get("q00")] + [k for k in ("q06", "q07") if w.get(k) != w.get("q05")]
@@ -3486,7 +3487,7 @@ def rules_question_tests():
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "sites",
                         os.path.join(RULES, "R200_memhash.cpp"), "--func", "mh_", "--", "/TP", "/O2"],
                        capture_output=True, text=True, cwd=HERE)
-    hs = re.findall(r"^pass 2 line\s+\d+ OPMUL\s+1st .*\bh([0-9a-f]{4})\n\s+2nd .*\bh([0-9a-f]{4})", r.stdout, re.M)
+    hs = re.findall(r"^(?:K +\d+ )?pass 2 line\s+\d+ OPMUL\s+1st .*\bh([0-9a-f]{4})\n\s+2nd .*\bh([0-9a-f]{4})", r.stdout, re.M)
     new, old = [("4008", "2008"), ("0081", "0059")], [("4008", "2008"), ("007e", "0056")]
     want = {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old,
             "13.00.9044": [("4007", "2007"), ("0077", "004f")]}
@@ -4004,7 +4005,7 @@ def symkeys17_intrin_tests():
                            text=True, cwd=HERE, env=env)
         return r.stdout + r.stderr
     out = sk("sites", "--from", os.path.join(I, "base.json"), "--func", "sse_sort_probe", "--pass", "2")
-    rows = re.findall(r"^pass 2 line +(\d+) OPINTRINSIC 1st (.*?) {t\d+} +SU.*\n +2nd (.*?) {t\d+} ", out, re.M)
+    rows = re.findall(r"^(?:K +\d+ )?pass 2 line +(\d+) OPINTRINSIC 1st (.*?) {t\d+} +SU.*\n +2nd (.*?) {t\d+} ", out, re.M)
     check("symkeys17 intrin: sites names the leaf behind each OPARG temp (9 a/b, x/y sites, the nested select)",
           [(int(l), a.strip(), b.strip()) for l, a, b in rows],
           [(16, "b (key 6)", "a (key 5)"), (17, "b (key 6)", "a (key 5)"), (18, "b (key 6)", "a (key 5)"),

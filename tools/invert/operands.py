@@ -29,7 +29,7 @@ usage: operands.py classify SRC --func F [-- <cl args>]     every pass-2 site of
 import os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SITE = re.compile(r"^pass (\d) line\s+(-?\d+) (OP\w+)\s+1st (.*?)\s+SU(\d+) n(\d+) h([0-9a-f]{4})\s*(.*)$")
+SITE = re.compile(r"^(?:K +\d+ )?pass (\d) line\s+(-?\d+) (OP\w+)\s+1st (.*?)\s+SU(\d+) n(\d+) h([0-9a-f]{4})\s*(.*)$")
 SITE2 = re.compile(r"^\s+2nd (.*?)\s+SU(\d+) n(\d+) h([0-9a-f]{4})\s*(.*)$")
 NAMED = re.compile(r"(?<![\w$])_(\w+?)(?: \(key|\s+key|\+|\b)")
 

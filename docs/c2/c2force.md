@@ -30,9 +30,10 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` / `corder:A<B[<..]` / `cwidth:VAR=N` / `csplit:VAR` / `cjoin:A,B`
 ("Frame elements") / `swap:K` / `fpreg:VAR=st|mem` (repeatable; these two: "x87" below) /
 `sswap:A,B` / `spill:VAR` / `pad:OFF=N` (test only; these three: "Slot pairs, spill, pad" below),
+`unspill:VAR` (a web c2 spilled for a benefit <= 0 kept in a register; "Constants" below),
 `hold:R:L1<L2[<..]` ("Schedule" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
 `headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below),
-`--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,scratch,order,fpreg,spill`; given with `--directives` /
+`--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,unspill,scratch,order,fpreg,spill`; given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
@@ -238,6 +239,61 @@ listing against the original):
 | 0x404140 CD3DEnumeration::Enumerate | 0 / 0 | - | the slice already has the original's instructions aligned (nothing derived) |
 | 0x4f66e0 ConvScreen::open | | | regmap: `k0 ebx:10 ok`: the zero's register agrees on today's slice; the differing values are `this`, `i`, `msg` (mixed votes) |
 | 0x49d7f0 Interp::less | 143 / 64 | 129 / 64 (by hand) | the constant 1 is a web in ours too (`k1`, pop 12 of 12, ebx; the original's `mov esi, 1`), but regmap's final IL names no `=k` register in this function, so nothing was derived. By hand `reg k1 esi` is refused interferes (left holds esi, pop 2); with `reg left edi` too, local takes esi (pop 5): ours colours the constant last, the original before them (a priority difference: its uses or the loop weights, a source question). `left edi` alone: 143 -> 129 |
+
+### `unspill FUNC VAR[#k]`: a web spilled for its benefit kept in a register (M&B F17 request 1, 2026-11-30)
+
+**What turns a constant's web into immediates [C].** Not ChoosePhysReg: a constant web that never reaches it was
+taken out before, by the same rule as any web (section "Spill"): Spillcosts gives it a benefit (+0x40), and a benefit
+<= 0 sends it to SpillObvious (fewer than 2 references) or, at its pop, to SpillOrDefer (deferred once, then
+spilled). A spilled immediate candidate has no home to read: each use keeps its immediate (`mov [esi+0x188], 0`). Its
+regs row is `spill/defer`. The other two ways a constant leaves no register are not this: Color's FoldTooCheapDefs
+folds a too-cheap def (a copy of memory or of a constant whose source nothing kills along the web) back into its uses
+when the def passes CmdTooCheapDef and ComponentKilled, unconditionally under /O2 (`_Speed` skips IsFoldWorthIt: a
+rule there, not a choice); and CmdSubstDef substitutes a def at allocation time (regalloc.md).
+
+**Is keeping it a choice c2 makes legally? Yes, the mirror of `spill` [C].** The benefit is Spillcosts' estimate,
+and a constant web with a positive benefit is coloured and loaded once per range by c2 itself: force.c's probe
+`kzero` stores the zero twice (2 references, benefit 0: spilled, `mov dword ptr [eax], 0` and `mov byte ptr
+[eax+12], 0`), a third store makes it benefit 1 and c2 keeps it in a register unforced (`xor ecx, ecx`). Keeping a
+web in a register is correct code (Color's own path for every web worth one), so nothing is refused; a web for which
+Color then finds no free register is split and spilled by Color, reported `REFUSED ... no register`.
+
+**How.** At the spill point (SpillObvious' look at one web, the same hook and table key `force.spill` on 13.10.3052,
+13.10.3077, 14.00 and 15.00; no new hook), an `unspill` line gives a web named VAR whose benefit is not positive the
+benefit 1, the least positive one: SpillObvious and SpillOrDefer pass it by and its pop goes to ChoosePhysReg, so a
+`reg` line for the same name now reaches it. A web with a positive benefit is left alone (`kept`: `applied ... benefit
+already positive`). VAR is a regs name or a constant's `k<value>`; `VAR#k` the k-th web SpillObvious looks at (as
+`spill VAR#k`, translated from the regs row; a constant's k-names counted per value). Log: `# c2force N unspill FUNC
+VAR gr G web W nrefs R benefit B -> 1`. `spill FUNC k0` now names the constant by value too.
+
+**The report.** A `reg` line on a name whose webs are partly spilled or deferred says so under its `applied` lines:
+`(k0: 16 more web(s) of that name were spilled or deferred (benefit <= 0): no ChoosePhysReg call, so this line does
+not reach them; `unspill k0` ...)`; one whose webs are all spilled is `not reached: k0 has 1 web(s), none coloured
+(spill/defer): no ChoosePhysReg call to force; `unspill k0` keeps a spilled or deferred one`. Before, M&B 0x4f66e0's
+`reg k0 ebx` printed two `already ebx` lines and nothing about the other 16 webs, which read as "no effect".
+
+**Derive (kind `unspill`, after `reg`, in the default set).** Votes on the unforced listing: aligned instructions of
+the same mnemonic and operand kinds (an immediate and a register both count as a value) where ours has an immediate
+V and the original an integer register in the same position vote `k<V>` (read at the register's width: `0xff` against
+`bl` is k-1). A constant with such votes and a spill/defer web in ours is a candidate; each (at most 3, most voted
+first) is tried as `unspill FUNC kV` alone, then with `reg FUNC kV REG` (the voted register), one forced compile
+each, kept when the forced code comes closer. Our relocated addresses read 0 and can vote `k0` falsely; the
+compiles weed them out. Nothing is compiled when no candidate exists.
+
+**Probes** (tests/probes/c2force.py `c2force_unspill_tests`, the same on 13.10.3052, 13.10.3077, 14.00 and 15.00):
+kzero `reg k0 edx` alone not reached with the unspill hint; `unspill k0` + `reg k0 edx`: spill/defer -> edx (`xor
+edx, edx`, the stores from edx / dl), run equal; the derive against the forced kzero writes `unspill _kzero k0`,
+bdiff 0.
+
+**M&B 0x4f66e0 (Rec1208::init_screen = ConvScreen::open) [C].** The premise came from the row's 2026-11-13 note
+("ours has k0=edi and an immediate 0"). Today's source (unchanged since 2026-11-27) already has the original's
+code there: `xor ebx, ebx` after `new NodeA`, `mov byte ptr [esi+392], bl`, the three `mov [esi+0x17c..0x184], ebx`,
+the ten `cmp eax, ebx`; ours uses ebx for the zero at 66 instructions, the original at 68 (the two left are the
+original's `lea ebx, [ebx]` pads). Two of the 18 k0 webs are coloured (pop 178, 6 references; pop 180, 33) and both
+got ebx, which is what `already ebx` said; the 16 spill/defer ones are zeros the original also writes as immediates
+(`mov dword ptr [esp+0x10], 0`). The `unspill` derive finds no candidate there. What is left of the row's 236 / 114
+(192 / 123 with F17's set) is slot numbers, the hoisted `mov [esp+0x28], ebx` store's place, the frame size (0xd8
+against 0xe0) and the x87 tan block (the 2026-11-18 notes), not the zero.
 
 ## Slots (milestone 2): `slot FUNC VAR OFF`
 
@@ -638,7 +694,7 @@ Three knobs, each a choice c2 itself makes between correct alternatives, each ch
 applies. As everywhere here, a forced build is an equivalent, never a match.
 
 ```sh
-# (a) the K-th operand sort of prod the other way round (`symkeys.py events` numbers the sorts; --asm-vs derives it)
+# (a) the K-th operand sort of prod the other way round (`symkeys.py sites` / `events` print K; --asm-vs derives it)
 uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func prod --force swap:5 --run tests/data/c2force/x87drv.c
 # (b) 13.10: keep c on the x87 stack (it pops first; FPCheckColorability decides), or b in memory
 uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func nest3 --force fpreg:c=st --force fpreg:b=mem
@@ -655,7 +711,9 @@ table 10770140 indexed by op - 0x278) sends exactly OPADD, OPMUL, OPAND, OPOR, O
 weight is a heuristic over keys and shapes, so either order of two operands is one c2 makes for another source.
 `swap FUNC K` puts the first two operands of FUNC's K-th sort (0-based, all OptFuncExpr passes, the order of
 symkeys.py's `sort` events) the other way round. Pass 1's order is re-sorted in pass 2, so the swap that counts is
-the pass-2 sort's.
+the pass-2 sort's. `symkeys.py sites`, `symkeys.py events` and opsites (`sites --asm-vs`) print every sort's K as
+`swap` takes it (`K  311 pass 2 line ...`; `symkeys.sort_ordinals`, the numbering the derive uses): read K off the
+row, never count rows (section "Mount & Blade F17" below).
 
 **Where, per build [C].** After the sorted list is stored back (node+0x28) and before OptHashNode hashes the node from
 it, so the node's own weight, the later passes and lowering see the swapped list as if the sort had made it. On 14.00
@@ -1152,6 +1210,142 @@ two-address `add ecx, esi`: the sort's tuple is no instruction, its lowered lea 
 s1081 a copy of the lea's result) folded into the load after the copy is coalesced. Reading that needs the copy chain
 from the sort's lowered lea to the address it ends in, which fold_addresses does not follow; `swap 844` by hand stays
 the lever (18 / 8 -> 16 / 7).
+
+## Mount & Blade F17 (2026-11-30): sort ordinals, and an add materialised before its first use
+
+### `K` in `symkeys.py sites`, `events` and opsites
+
+`swap FUNC K` takes the sort's 0-based ordinal among all of the function's sorts (every OptFuncExpr pass), and no
+listing printed it: F17 found 0x44eb00's four SIB swaps only by anchoring on a derived `swap 311` and counting rows.
+Every listing of sorts now prints it, from one helper (`symkeys.sort_ordinals`, also what the swap derive uses):
+
+```text
+$ symkeys.py sites SRC --func append_skinned --asm-vs 0044eb00.s -- ..     (opsites: one row per pass-2 sort)
+K  263 line   15 OPADD       gone      ours: $o1992 (key 1288), $o1514 (key 1154)
+K  311 line   45 OPADD       swap      ours: $o2048 (key 1308), $o1576 (key 1204)   want: $o1576 (key 1204), ..
+$ symkeys.py sites SRC --func F --pass 2 -- ..                               (every sort, with weights)
+K    5 pass 2 line    2 OPADD      1st [$o26 key 64+0]   SU1 n2 h0076
+$ symkeys.py events SRC --func F -- ..                                       (the event index first, then K)
+    84 sort  K 5 pass 2 line 2 OPADD: [$o26 key 64+0] .. | [$o25 key 65+0] ..
+```
+
+The 0x44eb00 rows F17 swapped by hand print as `K 263`, `K 298`, `K 349`, `K 356` (the slice source s0044eb00.cpp).
+A `swap` row of opsites is `swap FUNC K` as printed. Probe: tests/probes/c2force.py `sib` (the derived swap's K is the
+K `sites` and opsites print for that OPADD).
+
+### `lea p, [a + b]` then `[p + d]`, against `[a + b + d]` then `add a, b`: a source spelling, not a choice
+
+M&B 0x5181c0 (`GameData::weekly_report`, 10 / 6 with every kind derived, its last 5 instructions) and 0x4b5c30
+(`march_time`, the same at 6 sites): the original builds the element pointer with `lea esi, [edx + eax]` and loads
+`[esi + 0x30]`; ours loads `[esi + edx + 0x30]` and adds `add esi, edx` after it (opsites: the sort `gone`).
+
+**What makes ours [C, traced on 13.10.3052; tests/data/c2force/addrfold.cpp `fold`].** Two steps, neither a choice:
+
+1. `Troop* tr = &troops[ids[j]];` with every later use through `tr` reaches Color as `_imul2 t198 <- t189, 1288;
+   add t196 <- t198, t939; mov _tr <- t196`: the add's result is a single-use temp copied into the variable.
+   `SubsumePseudos` (end of Color, before RewriteAsReal; 13.10.3052 10763acb, 14.00 10b0f550) merges that chain: the
+   two-address add's dying source into its destination, and the temp into `tr` (here esi): at RewriteAsReal the code
+   is `imul tr; add tr, t939`, one register. Its tests for a 4-byte value are interference tests (the coloured
+   register's conflict bit, `ItfPartialInterf` over the uses; read in the 14.00 decompile); the register-number test
+   (eax / ecx / edx) applies only to byte values. So c2 merges every such chain it legally can, and with `tr` forced
+   elsewhere (`reg ur#k edx`, 0x4b5c30) the code becomes `add ecx, esi; mov edx, ecx`, not a `lea`: no choice left
+   at that point gives the original's code.
+2. 13.10's Riscify splits the memory operand of the add (`mov edx, [ebx+0x13a00]`), and the scheduler finds the field
+   load ready with only a breakable predecessor, the `add esi, edx` (SchmdDepIsBreakable kind 2, `add r, r2`: 13.10
+   keeps it, 17.00 undoes it, sched17.md 1.6.1); its priority issues the load first, and SchmdBreakDep rewrites
+   `[esi + 0x30]` to `[esi + edx + 0x30]`. That is an issue order, and `order R <add> < <load>` (or `hold`) already
+   keeps the load after the add (addrfold.cpp `fold`: `order 2 7<8` gives `add esi, edx; mov eax, [esi+32]`), but it
+   is still not the original's code, which has no two-address add. 14.00 and 15.00 keep `add esi, [mem]` (no Riscify):
+   nothing to break.
+
+**What makes the original's [C, real compiles on 13.10.3052, 13.10.3077, 14.00, 15.00].** The same address read once
+more as an expression: `if ((troops[ids[j]].flags30 & 0x10) != 0)` with `tr` for the rest (addrfold.cpp `lea`). The
+optimiser numbers `&troops[ids[j]]` once; the value has several uses, so it is a Color web of its own, defined by the
+add itself, and `tr` is a copy of it that is propagated away. The add's destination is then a variable, not a dying
+temp, so the index keeps its own register and the add is a three-address `lea esi, [eax + ecx]` (LoFinalLower), whose
+use `[esi + 32]` follows it. Spellings that give `[a + b + d]`: a pointer local or reference with every use through it,
+`units + u`, the index in a named local, the pointer declared outside the loop. Spellings that give the `lea`: the
+first test through the array expression (`units[u].type_flags`) with the pointer kept for the rest, or no pointer local
+at all (`units[u].x` at every use, when nothing between the uses can change the array's base).
+
+| row | before (F17 file, every kind derived) | the source edit | after |
+|---|---|---|---|
+| 0x5181c0 | 71 / 10 unforced, 10 / 6 forced | game_tick.cpp line 635: `if ((troops[ids[j]].flags30 & 0x10) != 0)` | **0 / 0 unforced**, no directive (aligned bdiff / rdiff: stock c2 gives the original's code) |
+| 0x4b5c30 | 167 / 89 unforced, 65 / 36 forced | party_map.cpp lines 2010, 2012: both type tests `units[u].type_flags` (`ur` kept for `->weight`) | 106 / 59 unforced, the 6 sites the original's `lea edx, [ecx + esi]; mov ecx, [edx + 0x1c8]`; every kind derived again (14 lines, all applied): **4 / 4** forced, what is left the induction pointer's base (`lea ebp, [esp + 0xf0]`, the original's `+ 0xe8`, and its `[ebp - 4]` / `[ebp + 4]` reads: which element the pointer starts at) |
+
+Only the first test changed (2010 alone) gives `cmp byte ptr [ecx + 0x1c8], 0xb` (one use of the type left; 181 / 96):
+the original tests the masked value twice, so both tests have to read it. No directive: a forced build can only make
+choices c2 makes, and neither the IL shape nor SubsumePseudos's merge is one.
+
+## Mount & Blade F17 (2026-11-30), part 2: unspill, mixed-vote webs, a loop's hoisted fields
+
+Three gaps from lane F17 (cl 13.10.3052; aligned bdiff / rdiff of the forced listing against the original). The
+first is `unspill` (section "Constants"); the other two:
+
+### 0x5284a0 MissionBlocker::update_view: the copy `mov esi, eax` is a Color web's register, not RegSimpleAssign's
+
+**What it is [C].** F17's set (7 scratch picks, 2 orders) leaves 27 / 3, all in one stretch:
+
+```text
+ours:  mov ecx, [g_mission]; mov eax, [ecx+92]; test eax, eax; ...; mov ecx, [ecx+28]; mov edx, eax
+       and eax, 0xf; imul eax, eax, 0x5928; shr edx, 4; add eax, [ecx+edx*4]; mov esi, eax
+orig:  mov eax, [g_mission]; mov esi, [eax+92]; test esi, esi; ...; mov edx, [eax+28]; mov ecx, esi
+       and esi, 0xf; imul esi, esi, 0x5928; shr ecx, 4; add esi, [edx+ecx*4]
+```
+
+The `and` / `imul` / `add` chain's destinations (t817 and the temps before it) are `RewriteAsReal or RegSimpleAssign
+without a RegAssign call (a destination that takes its source's register)`: no pick happens there, they inherit the
+register of the value the chain starts from, `player_id`'s load t1211, a Color web. In ours t1211's first web is eax,
+so the chain is eax and the result needs `mov esi, eax` into `a` (esi); in the original that web is esi, so the
+chain ends in esi and the copy is coalesced away. The choice is ChoosePhysReg's for `t1211#1`: **`reg t1211#1 esi`
+on F17's set: 27 / 3 -> 4 / 1** (`#2` and `#4` are refused interferes, g_mission holds esi there; `#3` is worse, 77 /
+11). RegSimpleAssign's destination rule itself is no choice (a two-address destination takes its source's register;
+`scratch` forces the picks RegAssign does make), so no new directive.
+
+**Why the derive missed it, and the fix.** t1211 has four webs (eax eax eax ecx); only the first differs, so its votes
+were `eax->esi:4` against more agreeing ones: `skip t1211: mixed votes` and no line. The constants' web search (k0#k
+per colouring) now runs for every value with mixed votes that has colourings (at most 3 values: one wanted register
+before several, then the most differing votes; 6 compiles each): `# t1211 web search: 4 colouring(s) (eax eax eax
+ecx), the differing votes want esi:4` -> `reg ... t1211#1 esi (bdiff 4 rdiff 1)`. A skip of an inheriting temp now
+names the web it inherits from: `skip t817 -> esi: ...; it takes its register from t1211, a Color web: a reg line for
+that one moves it` (the chain followed through the final IL, up to 6 steps). Probe: force.c `twowebs` (i's two webs,
+the second forced to edx as the original): `skip i: mixed votes`, the search writes `reg _twowebs i#2 edx`, bdiff 0
+(13.10.3052, 13.10.3077, 14.00, 15.00).
+
+**Round 1 from nothing** (`--asm-vs`, every kind, the module as F17 had it): `reg t1211#1 esi` and one order chain,
+**52 / 6 -> 4 / 1** (F17's three rounds without it: 27 / 3). **Left (4 / 1):** `mov esi, [g_mission]` before the
+`je` that ends its block in ours, after it (in the successor) in the original: the derived `order 123 5 < 6 < 4`
+is refused not-ready on a control edge (`cut:4>6 control`): the load is in the branch's block in ours, so no issue
+order moves it past the branch (a cross-block placement before allocation, the "cannot force" table's row).
+
+### 0x40dc50 vector<vector4>::_Insert_n: `_Tmp`'s +8 / +12 loaded before the fill loop
+
+**What decides it [C].** The original's two loads before the loop (`mov edx, [ebp-0x68]; mov esi, [ebp-0x6c]`) are
+the enterloads of register webs for `_Tmp`'s fields z and w, live across the loop; x and y have no register and go
+through ebx in the loop. `_Tmp`'s address is passed to calls (`lea ecx, [_Tmp]` twice, both sides), so its fields are
+*aliased* candidates (regalloc.md 7: EnumerateSymbols puts an address-taken local's fields in `_GrgBvAliasedCands`).
+Globregs makes webs for those only over a loop where nothing kills them: GrgAvoidLousyLoadsInLoops (14.00 10b57c60,
+read; the block sets' meanings [I]) takes, per loop, the aliased candidates in its blocks' +0x34 sets minus those in
+their +0x2c / +0x30 sets (referenced, minus killed) and adds them to the +0x34 set of the loop's +0x14 block (the
+landing pad), so Enterloads puts the load there. In ours `_Tmp`'s
+fields (s305, s306, s308, s309) have no web at all: they are memory operands at Color's entry (`il --at
+@FoldTooCheapDefs@8`), no regs row, no spill/defer. So the difference is made in Globregs, before every Color
+choice: there is no web to give a register, to unspill or to keep from folding, and **no c2force directive reaches
+it** (and none should: which candidates get lifetimes is the kill analysis, not a heuristic).
+
+**What the source changes (tried, the module copied, stock 13.10.3052).** A small reproduction (`_Tmp = val`, its
+address passed to a call inside a try, then a call, a copy_backward loop and the fill loop) gives exactly the
+original's pattern (edx = +12, esi = +8, ebx for +0 / +4), so the loop shape and the EH frame are not the cause.
+In the M&B function, deleting `_Mylast = ucopy_in(_Oldend - _Count, _Oldend, _Mylast, this->_Alval);` from the third
+arm (not a fix, a probe) makes two of the fields registers across the loop (two webs of 1 reference, prio 28; the
+loads move before it): the `_Uninit_copy` call is what kills them in ours, while the original has the same call and the same code up
+to the loop. No spelling tried hoists: `std::fill` (an out-of-line call, 114 / 24), `std::copy_backward` (175 / 50),
+`const T v = v0;` in fill_range (105 / 10, the loads still in the loop), `_ITER_BASE(_Where)` instead of `where` at
+the fill (110 / 10) or everywhere (110 / 10), an index loop (296 / 55). The lead left is why that call kills `_Tmp`'s
+fields in ours and not in the original: a points-at difference of what the call can reach (the allocator reference
+`this->_Alval`, `_Mylast`'s store), for `calleesum.py` / `c2trace.py il --diff` around `@Globregs@4`.
+
+**4b2c00 (`spill this#k`, every k worse):** not looked at further; nothing in the two items above bears on it.
 
 ## Flow: cross-block placement after allocation (M&B papercut 3, 2026-11-30)
 

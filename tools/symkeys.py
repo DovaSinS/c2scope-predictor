@@ -1350,6 +1350,8 @@ def print_tmps(f, a):
 
 def print_events(f):
     print("#### %s" % f.name)
+    print("# the first column is the event index (add:CLASS@#E); a sort's `K` is its ordinal as `swap FUNC K` takes it")
+    ordk = sort_ordinals(f)
     for i, e in enumerate(f.events):
         if e[0] == "alloc":
             s = e[1]
@@ -1357,7 +1359,7 @@ def print_events(f):
         elif e[0] == "free":
             print("%6d free  %-5s key %5d" % (i, e[2] or "-", e[1]))
         elif e[0] == "sort":
-            print("%6d sort  pass %d line %d %s: %s" % (i, e[1], e[3], e[2], " | ".join(opdesc(o) for o in e[4])))
+            print("%6d sort  K %d pass %d line %d %s: %s" % (i, ordk[i], e[1], e[3], e[2], " | ".join(opdesc(o) for o in e[4])))
         elif e[0] == "pool":
             print("%6d block %d..%d" % (i, e[1], e[1] + 31))
         elif e[0] in ("inl+", "spl+"):
@@ -1472,6 +1474,12 @@ def prov(f, o, src=None):
     return out
 
 
+def sort_ordinals(f):
+    """{event index: K} for f's operand sorts: K is the number `swap FUNC K` (c2force) takes, the sort's 0-based
+    ordinal among all of the function's sorts, every OptFuncExpr pass counted (the DLL counts them the same way)."""
+    return {i: k for k, i in enumerate(i for i, e in enumerate(f.events) if e[0] == "sort")}
+
+
 def print_sites(f, a):
     lo, hi = (0, 1 << 30)
     if a.line:
@@ -1484,16 +1492,18 @@ def print_sites(f, a):
         src = None
     print("#### %s: commutative operand sorts (OptLeftWeightTree), first operand = evaluated first / loaded" % f.name)
     print(line_note(f))
-    for e in f.events:
+    print("# K = the sort's ordinal as `swap FUNC K` takes it (c2force; every pass counted, 0-based)")
+    ordk = sort_ordinals(f)
+    for i, e in enumerate(f.events):
         if e[0] != "sort" or not lo <= e[3] <= hi or (a.pass_ and e[1] != a.pass_):
             continue
         ops = e[4]
         if a.leaves and not all(o["kind"] in (1, 2, 6) for o in ops):
             continue
         tie = len(ops) > 1 and ops[0]["w"] == ops[1]["w"]
-        print("pass %d line %4d %-10s 1st %s" % (e[1], e[3], e[2], opdesc(ops[0]) if ops else "-"))
+        print("K %4d pass %d line %4d %-10s 1st %s" % (ordk[i], e[1], e[3], e[2], opdesc(ops[0]) if ops else "-"))
         for k, o in enumerate(ops[1:]):
-            print("%31s %s %s%s" % ("", ("2nd", "3rd", "4th", "5th")[min(k, 3)], opdesc(o) if o["w"] is not None else
+            print("%38s %s %s%s" % ("", ("2nd", "3rd", "4th", "5th")[min(k, 3)], opdesc(o) if o["w"] is not None else
                                     "%s (5th or later: not logged)" % LEAFKIND.get(o["kind"], "kind%d" % o["kind"]),
                                     "   (tie: source order)" if tie and k == 0 else ""))
         shown = set()
@@ -1501,7 +1511,7 @@ def print_sites(f, a):
             for t in prov(f, o, src):
                 if t not in shown:
                     shown.add(t)
-                    print("%31s ^ %s" % ("", t))
+                    print("%38s ^ %s" % ("", t))
     print_orders(f, a, lo, hi)
 
 

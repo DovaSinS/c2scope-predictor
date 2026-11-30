@@ -896,7 +896,7 @@ static void fload(void) {
         if (!strcmp(kw, "scratch")) { fcload(line, nfdir); nfdir++; continue; }  /* scratch picks */
         if (!strcmp(kw, "swap")) { fwload(line, nfdir); nfdir++; continue; }  /* operand swaps (T35 M3a) */
         if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
-        if (!strcmp(kw, "spill")) { fbload(line, nfdir); nfdir++; continue; }  /* keep a value in memory */
+        if (!strcmp(kw, "spill") || !strcmp(kw, "unspill")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register */
         if (!strcmp(kw, "tailmerge") || !strcmp(kw, "codemotion") || !strcmp(kw, "blockmove") || !strcmp(kw, "headmerge")
             || !strcmp(kw, "ftail") || !strcmp(kw, "crossjump") || !strcmp(kw, "flowlog")) {
             flload(line, nfdir); nfdir++; continue;          /* cross-block placement */
@@ -2287,42 +2287,60 @@ static void force_fpreg(Regs *r, DWORD *stk) {
  * every later step is c2's own for a web not worth a register. Memory is always a correct place for a value (every
  * spilled web has its home), so nothing is refused here; c2force reports from the forced compile's regs rows whether
  * every piece ended in memory. The point is SpillObvious' `mov edx, [gr+0x24]` (nrefs), gr in a register. The cfg:
- *     fsp <hook id> <web loc> */
+ *     fsp <hook id> <web loc>
+ * `unspill FUNC VAR` (docs/c2/c2force.md "Constants": unspill) is the other way round: a web whose benefit is not
+ * positive gets FBKEEP (1), the least positive benefit, so neither SpillObvious nor the pop's SpillOrDefer takes it
+ * and Color colours it like any web worth a register (ChoosePhysReg, or splits when no register is free). A
+ * constant's web (an immediate candidate) kept so is loaded once per range (`xor ebx, ebx`) and read by its uses
+ * instead of their immediates. A web whose benefit is already positive is left alone (logged `kept`). VAR also
+ * matches a constant's k<value> name (fgrkname), as `reg` does. */
 #define MAXFB 512
 #define FBBEN (-0x1000000)
-typedef struct { int n; char func[256]; char var[80]; int nth; int seen; } FBDir;   /* nth: VAR#k, the k-th sighting */
+#define FBKEEP 1
+typedef struct { int n; char func[256]; char var[80]; int nth; int seen; int keep; } FBDir;   /* nth: VAR#k, the k-th
+                                                                                  * sighting; keep: an unspill line */
 static FBDir fbdir[MAXFB]; static int nfbdir;
 static int FBHOOKID = -1, FBHOOK = -1;
 static FLoc fbweb;
-static void fbload(char *line, int n) {           /* spill FUNC VAR */
-    char fn[256], var[80], *h; FBDir *d;
+static void fbload(char *line, int n) {           /* spill FUNC VAR, unspill FUNC VAR */
+    char kw[16], fn[256], var[80], *h; FBDir *d;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
         if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
-    if (nfbdir >= MAXFB || sscanf(line, "spill %255s %79s", fn, var) != 2) { out("# c2force %d bad\n", n); return; }
+    if (nfbdir >= MAXFB || sscanf(line, "%15s %255s %79s", kw, fn, var) != 3) { out("# c2force %d bad\n", n); return; }
     d = &fbdir[nfbdir++];
     memset(d, 0, sizeof *d);
     d->n = n; strcpy(d->func, fn);
+    d->keep = !strcmp(kw, "unspill");
     h = strchr(var, '#');                       /* VAR#k: only the k-th web named VAR that SpillObvious looks at */
     if (h) { *h = 0; d->nth = atoi(h + 1); }
     strcpy(d->var, var);
-    out("# c2force %d directive spill %s %s %d\n", n, d->func, d->var, d->nth);
+    out("# c2force %d directive %s %s %s %d\n", n, d->keep ? "unspill" : "spill", d->func, d->var, d->nth);
 }
 static void force_spill(Regs *r, DWORD *stk) {
-    char fn[1024], nm[80]; int i, done = 0; DWORD gr; int be;
+    char fn[1024], nm[80], knm[40]; int i, done = 0, isk; DWORD gr; int be;
     if (!nfbdir || !fcurname(fn, sizeof fn)) return;
     gr = *flocp(&fbweb, r, stk);
     if (!gr) return;
     fgrname(gr, nm, sizeof nm);
+    isk = fgrkname(gr, knm, sizeof knm);        /* a constant's web answers to imm<key> and k<value>, as for reg */
     for (i = 0; i < nfbdir; i++) {
         FBDir *d = &fbdir[i];
-        if (strcmp(d->var, nm) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        const char *lv;
+        if ((strcmp(d->var, nm) && !(isk && !strcmp(d->var, knm))) ||
+            !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        lv = isk && !strcmp(d->var, knm) ? knm : nm;   /* logged under the name the directive gave */
         d->seen++;                              /* every directive of the name counts the sighting, applied or not */
         if (done || (d->nth && d->nth != d->seen)) continue;
         done = 1;
         be = (int)rd(gr + 0x40);
-        *(DWORD *)(gr + 0x40) = (DWORD)FBBEN;
-        out("# c2force %d spill %s %s gr %x web %x nrefs %d benefit %d -> %d\n", d->n, fn, nm, gr, rd(gr + 0x1c),
-            (int)rd(gr + 0x24), be, FBBEN);
+        if (d->keep && be > 0) {
+            out("# c2force %d unspill %s %s gr %x web %x nrefs %d benefit %d kept\n", d->n, fn, lv, gr,
+                rd(gr + 0x1c), (int)rd(gr + 0x24), be);
+            continue;
+        }
+        *(DWORD *)(gr + 0x40) = (DWORD)(d->keep ? FBKEEP : FBBEN);
+        out("# c2force %d %s %s %s gr %x web %x nrefs %d benefit %d -> %d\n", d->n, d->keep ? "unspill" : "spill", fn,
+            lv, gr, rd(gr + 0x1c), (int)rd(gr + 0x24), be, d->keep ? FBKEEP : FBBEN);
     }
 }
 

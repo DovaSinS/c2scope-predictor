@@ -417,12 +417,12 @@ def c2force_x87_tests():
         return
     src = os.path.join(HERE, "tests", "data", "c2force", "x87.c")
     drv = os.path.join(HERE, "tests", "data", "c2force", "x87drv.c")
-    def sorts(func):                     # [(ordinal, pass, opcode, operands)] from symkeys.py events
+    def sorts(func):                     # [(K, pass, opcode, operands)] from symkeys.py events (K as swap takes it)
         r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "events", src, "--func", func],
                     capture_output=True, text=True, cwd=HERE)
         out = []
-        for m in _re.finditer(r"^\s+\d+ sort  pass (\d) line \d+ (\w+): (.*)$", r.stdout, _re.M):
-            out.append((len(out), int(m.group(1)), m.group(2), m.group(3).count(" | ") + 1))
+        for m in _re.finditer(r"^\s+\d+ sort  K (\d+) pass (\d) line \d+ (\w+): (.*)$", r.stdout, _re.M):
+            out.append((int(m.group(1)), int(m.group(2)), m.group(3), m.group(4).count(" | ") + 1))
         return out
     mul = [k for k, p, op, n in sorts("prod") if p == 2 and op == "OPMUL"]
     import tempfile as _tf
@@ -535,19 +535,19 @@ def c2force_sib_tests():
     into an address (`[base + index]`) is no instruction of its own; opsites reads its order off the SIB pair, so the
     derive emits the swap that turns the forced compile back into the original's (the forced sib as the original)."""
     if lacking("regs") or X64 or ARCH:
-        skip("c2force sib (1 check)", lacking("regs") or "x86 only")
+        skip("c2force sib (2 checks)", lacking("regs") or "x86 only")
         return
     if not (_c2b.get("force", {}).get("swap") if _c2b.table() is not None else True):
-        skip("c2force sib (1 check)", "no swap decision point in this build's table (force.swap)")
+        skip("c2force sib (2 checks)", "no swap decision point in this build's table (force.swap)")
         return
     src = os.path.join(HERE, "tests", "data", "c2force", "sib.c")
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "events", src, "--func", "sib"],
                 capture_output=True, text=True, cwd=HERE)
-    ss = [(m.group(1), m.group(2), m.group(3)) for m in
-          _re.finditer(r"^\s+\d+ sort  pass (\d) line \d+ (\w+): (.*)$", r.stdout, _re.M)]
-    k = [i for i, (p, op, ops) in enumerate(ss) if p == "2" and op == "OPADD" and "iconst" not in ops]
+    ss = [(int(m.group(1)), m.group(2), m.group(3), m.group(4)) for m in
+          _re.finditer(r"^\s+\d+ sort  K (\d+) pass (\d) line \d+ (\w+): (.*)$", r.stdout, _re.M)]
+    k = [i for i, p, op, ops in ss if p == "2" and op == "OPADD" and "iconst" not in ops]
     if not k:
-        skip("c2force sib (1 check)", "no pass-2 OPADD of the two loads in this build")
+        skip("c2force sib (2 checks)", "no pass-2 OPADD of the two loads in this build")
         return
     import tempfile as _tf, capstone as _cs, coff as _coff
     keep = _tf.mkdtemp(prefix="c2force_sib_")
@@ -566,9 +566,61 @@ def c2force_sib_tests():
           "derived swap reproduces the forced code (bdiff 0)",
           (_re.findall(r"^#   swap \S+ (\d+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
           ([str(k[-1])], True))
+    # M&B F17: `sites` and opsites (symkeys.py sites --asm-vs) print K exactly as `swap FUNC K` takes it
+    sym = os.path.join(HERE, "tools", "symkeys.py")
+    r1 = _sp.run([_sys.executable, sym, "sites", src, "--func", "sib", "--pass", "2"], capture_output=True, text=True, cwd=HERE)
+    r2 = _sp.run([_sys.executable, sym, "sites", src, "--func", "sib", "--asm-vs", orig], capture_output=True, text=True,
+                 cwd=HERE)
+    check("symkeys sites / opsites: the sib OPADD of the two loads prints the derived swap's K (as `swap FUNC K` "
+          "takes it) in both",
+          (str(k[-1]) in _re.findall(r"^K +(\d+) pass 2 line +\d+ OPADD ", r1.stdout, _re.M),
+           _re.findall(r"^K +(\d+) line +\d+ OPADD ", r2.stdout, _re.M)[-1:]), (True, [str(k[-1])]))
 
 
 c2force_sib_tests()
+
+
+def _ins(listing, proc):
+    """[(mnemonic, operands)] of one PROC of a /FAsc listing."""
+    m = _re.search(_re.escape(proc) + r"\s+PROC\b(.*?)" + _re.escape(proc) + r"\s+ENDP", listing, _re.S)
+    body = m.group(1) if m else ""
+    return [(m.group(1), m.group(2).strip()) for m in _re.finditer(r"\t (\w+)\t ([^;\n]*)", body)]
+
+
+def c2force_addrfold_tests():
+    """M&B F17 (docs/c2/c2force.md "Mount & Blade F17"): `mov eax, [esi+edx+32]; add esi, edx` is the 13.10 scheduler's
+    dependence break of a two-address add (an issue order: `order` keeps the use after the add), and the original's
+    `lea esi, [eax+ecx]; mov eax, [esi+32]` is a source spelling (the address also read as an expression), not a
+    choice. tests/data/c2force/addrfold.cpp; 13.10 only (14.00 / 15.00 keep `add esi, [mem]`: nothing to break)."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force addrfold (2 checks)", lacking("regs") or "x86 only")
+        return
+    if not BUILD.startswith("13.10"):
+        skip("c2force addrfold (2 checks)", "13.10 only: Riscify's load split and the break of `add r, r2`")
+        return
+    import tempfile as _tf
+    src = os.path.join(HERE, "tests", "data", "c2force", "addrfold.cpp")
+    keep = _tf.mkdtemp(prefix="c2force_addrfold_")
+    out = _c2force(src, "--func", "?fold@@YAXPAUG@@PAHH@Z", "--force", "order:2:7<8", "--keep", keep)
+    rd = lambda d: open(os.path.join(keep, d, "addrfold.asm")).read() if os.path.isfile(os.path.join(keep, d, "addrfold.asm")) else ""
+    base, forced = _ins(rd("base"), "?fold@@YAXPAUG@@PAHH@Z"), _ins(rd("forced"), "?fold@@YAXPAUG@@PAHH@Z")
+    def pair(ins, a, b):
+        return any(ins[k] == a and ins[k + 1] == b for k in range(len(ins) - 1))
+    check("c2force addrfold fold: the field load issued before `add esi, edx` reads [esi+edx+32] (SchmdBreakDep); "
+          "`order 2 7<8` keeps it after the add, as `[esi+32]`",
+          (pair(base, ("mov", "eax, DWORD PTR [esi+edx+32]"), ("add", "esi, edx")),
+           bool(_re.search(r"^  order r2\s+7<8\s+applied", out, _re.M)),
+           pair(forced, ("add", "esi, edx"), ("mov", "eax, DWORD PTR [esi+32]"))), (True, True, True))
+    keep2 = _tf.mkdtemp(prefix="c2force_addrfold_")
+    _c2force(src, "--func", "?lea@@YAXPAUG@@PAHH@Z", "--force", "flowlog:", "--keep", keep2)
+    lea = _ins(open(os.path.join(keep2, "base", "addrfold.asm")).read()
+               if os.path.isfile(os.path.join(keep2, "base", "addrfold.asm")) else "", "?lea@@YAXPAUG@@PAHH@Z")
+    check("c2force addrfold lea: the field read through the array expression gives the original's "
+          "`lea esi, [eax+ecx]; mov eax, [esi+32]` (stock c2, no directive)",
+          pair(lea, ("lea", "esi, DWORD PTR [eax+ecx]"), ("mov", "eax, DWORD PTR [esi+32]")), True)
+
+
+c2force_addrfold_tests()
 
 
 def _spills(out):
@@ -625,6 +677,52 @@ def c2force_spill_tests():
 
 
 c2force_spill_tests()
+
+
+def c2force_unspill_tests():
+    """`unspill FUNC VAR` (docs/c2/c2force.md "Constants": unspill; tests/data/c2force/force.c, driver.c): kzero's
+    zero (two stores, benefit 0: spilled, each store an immediate) kept in a register by Color's own path for a web
+    worth one; the derive of unspill, and of a value whose votes are mixed over its colourings (twowebs i#2, the
+    web search of M&B 0x5284a0's t1211#1)."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force unspill (4 checks)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("spill") if _c2b.table() is not None else True):
+        skip("c2force unspill (4 checks)", "no spill decision point in this build's table (force.spill)")
+        return
+    import tempfile as _tf
+    src = os.path.join(HERE, "tests", "data", "c2force", "force.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "driver.c")
+    out = _c2force(src, "--func", "kzero", "--force", "reg:k0=edx")
+    out2 = _c2force(src, "--func", "kzero", "--force", "unspill:k0", "--force", "reg:k0=edx", "--run", drv)
+    check("c2force unspill kzero: reg k0 edx alone not reached (its one web spilled; the reason names unspill); with "
+          "unspill k0 the web takes a register (spill/defer -> edx, `xor`, the stores from it), reg applied; run equal",
+          (bool(_re.search(r"^  reg k0 +edx +not reached: k0 has 1 web\(s\), none coloured \(spill/defer\).*`unspill "
+                           r"k0`", out, _re.M)),
+           bool(_re.search(r"^  unspill k0 +applied .*unforced: spill/defer; forced: edx$", out2, _re.M)), _dirs(out2),
+           bool(_re.search(r"outputs EQUAL", out2))),
+          (True, True, {"k0=edx": "applied"}, True))
+    k = _tf.mkdtemp(prefix="c2force_unspill_")
+    _c2force(src, "--func", "kzero", "--force", "unspill:k0", "--keep", k)
+    orig = _orig_listing(os.path.join(k, "forced", "force.obj"), "_kzero", os.path.join(k, "orig_kzero.s"))
+    out = _c2force(src, "--func", "kzero", "--asm-vs", orig, "--derive", "unspill")
+    check("c2force unspill --asm-vs: the derive finds `unspill _kzero k0` against the forced kzero (bdiff 0)",
+          (bool(_re.search(r"^#   unspill _kzero k0   \(bdiff 0 rdiff 0\)$", out, _re.M)),
+           bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), (True, True))
+    k = _tf.mkdtemp(prefix="c2force_webs_")
+    out = _c2force(src, "--func", "twowebs", "--force", "reg:i#2=edx", "--keep", k, "--run", drv)
+    check("c2force twowebs: reg i#2 edx moves the second loop's i only; run equal",
+          (_dirs(out), bool(_re.search(r"outputs EQUAL", out))), ({"i#2=edx": "applied"}, True))
+    orig = _orig_listing(os.path.join(k, "forced", "force.obj"), "_twowebs", os.path.join(k, "orig_twowebs.s"))
+    out = _c2force(src, "--func", "twowebs", "--asm-vs", orig, "--derive", "reg")
+    check("c2force twowebs --asm-vs: i's votes are mixed (its first web agrees), the web search finds i#2 edx "
+          "(bdiff 0)",
+          (bool(_re.search(r"^#   skip i: mixed votes", out, _re.M)),
+           bool(_re.search(r"^#   reg _twowebs i#2 edx   \(bdiff 0 rdiff 0\)$", out, _re.M)),
+           bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), (True, True, True))
+
+
+c2force_unspill_tests()
 
 
 def c2force_pad_tests():

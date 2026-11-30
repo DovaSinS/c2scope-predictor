@@ -47,3 +47,27 @@ void consts(const int *p, int n)
         g2 += p[i];
     }
 }
+
+/* the zero stored twice: an immediate candidate with 2 references and benefit 0, so SpillObvious spills it and each
+   store takes the immediate; `unspill FUNC k0` keeps it in a register (`xor ecx, ecx`, the stores from ecx / cl) */
+struct KZ { int a, b, c; char f; };
+void kzero(struct KZ *p, int n)
+{
+    p->a = 0;
+    p->f = 0;
+    p->c = n;
+}
+
+/* i has two webs (two loops with a call between): the first loop's (#1, pop 1) and the second's (#2); moving only
+   the second leaves i's votes mixed, so the derive searches its colourings */
+int twowebs(const int *p, int n)
+{
+    int i, s = 0;
+    for (i = 0; i < n; i++)
+        s += p[i] * 3;
+    s = h(s);
+    for (i = 0; i < n; i++)
+        s ^= p[i] + i;
+    g = s;
+    return s;
+}

@@ -39,7 +39,7 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 | A variable missing from the `regs` table | its "not in the table" line (volatile, address-taken, propagated away, spilled, left without a register) | the phase named there |
 | eax/ecx/edx a step off in many later switch cases | `c2trace.py scratch --phase orig.s` (phase per case, first divergence) | its scan: the one inserted/removed pick that re-aligns most cases |
 | x87 compares: `fxch`, the other operand loaded first, an inverted branch; a float stored and reloaded where the original keeps it on the stack | `icount.py` (its `flags:` line names a missing `/fp:fast`) | `rwsweep --families cmp` (`b > a`, `!(a >= b)` for `a < b`) |
-| x87 operand order, commutative operand order | `symkeys.py sites` | `symkeys.py levers` for natural edits that move a key; `levers --site L:A>B ...` for several sites at once |
+| x87 operand order, commutative operand order | `symkeys.py sites` (each row's `K` is `swap FUNC K`'s number) | `symkeys.py levers` for natural edits that move a key; `levers --site L:A>B ...` for several sites at once |
 | A load reused in a register where the original reloads it (or the reverse), `op [m], y` against load/op/store | `loadcse.py` (each read: reused or reloaded and the rule; each store: RMW formed or why not) | docs/c2/loadcse.md §4 constructs; `rwsweep --families unalias` |
 | Instruction order (loads, stores, cmp placement) | `c2sched.py` (scheduler decisions) | `c2trace.py il --diff` between passes |
 | Instruction order inside one scheduling region (a load issued after a store, a reload first) | `schedwant.py SRC --func F --asm-vs orig.s` (the original's order per region, replayed; the DAG changes that give it: `unalias:X`, `alias:X`, `cut:X>Y`, `ns:X+1`) | `unalias` of a copy's loads: copy from the parameters, not an address-taken local (Spore 00598db0); `alias` of a store: a non-literal index or a member's inlined constructor pins earlier stores (sched.md rule 4a) |
@@ -97,13 +97,17 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     spill   FUNC VAR[#k]            # x86: VAR stays in memory (every use reads its home): Color's own path for a
                                     # value not worth a register; a value the original keeps in a register only part
                                     # of the time is a split, which this does not choose
+    unspill FUNC VAR[#k]            # x86: the other way: a web Color spilled or deferred for a benefit <= 0 (regs
+                                    # `spill/defer`; a constant's: each use an immediate) gets the least positive
+                                    # benefit and is coloured (`unspill FUNC k0`: the zero loaded once, `xor ebx, ebx`)
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
                                     # (x87 nodes too: c2's FP stack order and SchmdBadForFPSch are re-checked)
     hold    FUNC R L1 < L2 [< ..]   # x86: `order` that also holds back: while an earlier node is not ready, a later
                                     # one waits and c2 issues another ready node (a real DAG edge is still refused)
     swap    FUNC K                  # x86: the K-th commutative operand sort (OptLeftWeightTree; add, mul, and, or,
                                     # xor, ==, !=, x87 too) the other way round; a float chain of 3+ is refused `assoc`;
-                                    # an add folded into an address: which register is the SIB base
+                                    # an add folded into an address: which register is the SIB base. K is printed on
+                                    # every row of `symkeys.py sites` / `events` and opsites (`K 311 ...`)
     fpreg   FUNC VAR[#k] st|mem     # 13.10: FPColor keeps the float value VAR on the x87 stack (st, if c2's own
                                     # colourability test passes) or drops it to memory (mem); a struct local's
                                     # field is VAR+OFF (`t+4`: its regs row is an unnamed local<key>); #k as for reg
@@ -158,7 +162,15 @@ Workflow:
    - two webs of one name (two scopes, a split): `reg VAR REG` moves them all, `VAR#k` one; the derive writes `#k`
      itself, a hand-written line needs it (M&B 0x4c25e0 `reg a#2 edx`: aligned 21 -> 10). Constants: `k0` is every
      web of the zero (`imm0` every constant); when the zero's webs want different registers, the derive tries
-     `k0#k REG` per colouring (`# k0 web search`; M&B 0x5261e0 `reg k0#1 ebx`: aligned 2052 -> 1781);
+     `k0#k REG` per colouring (`# k0 web search`; M&B 0x5261e0 `reg k0#1 ebx`: aligned 2052 -> 1781). Any other
+     value whose votes are mixed (`skip t1211: mixed votes`) gets the same search (`# t1211 web search`; M&B
+     0x5284a0 `reg t1211#1 esi`: aligned 52 -> 4 in round 1);
+   - `skip tN -> REG: not a Color web: RewriteAsReal or RegSimpleAssign ... (a destination that takes its source's
+     register)`: no directive picks that register; the line names the source it inherits from (`it takes its
+     register from t1211, a Color web`), whose `reg` line moves the whole chain;
+   - the original keeps a constant in a register where ours has the immediate (`mov byte [esi+0x188], bl` against
+     `, 0`) and the regs row is `spill/defer`: `unspill FUNC k0` (kind `unspill`, derived); a `reg k0` line reaches
+     only the coloured webs and says how many others were spilled;
    - the original has one frame element more or fewer (frame 4 bytes larger with two elements apart that share in
      ours, or the reverse): `csplit` / `cjoin` (kind `colour`: `# colour membership search`). A `cjoin` refused
      `conflict` or `size` means the original's liveness or sizes differ (a source question: slotwant);
@@ -190,11 +202,13 @@ yours, and none of them is guaranteed to find one):
 | an instruction in another basic block decided before allocation: a test range analysis folds, a value hoisted or sunk across a branch, loop strength reduction (two induction pointers or one), jump threading, the early tail duplication, the block order (DFS successor order) | `c2trace.py il --diff` for the pass that moved it; rules in docs/c2/layout.md, il_fg.md sections 1-6. The post-allocation choices are forceable: `tailmerge`, `codemotion`, `blockmove`, `headmerge`, `ftail`, `crossjump` (c2force.md "Flow"; `c2trace.py merges` says why a pair merged or not) |
 | x87 reversed forms (`fsub` / `fsubr`, `fdiv` / `fdivr`, an inverted compare: c2 never chooses between them), `fpreg` on 14.00 / 15.00 | the source's operand order and temporaries (docs/c2/x87.md); x87 issue order, commutative operand order and 13.10 stack-or-memory are forceable (`order`, `swap`, `fpreg`) |
 | which operand a two-address op overwrites (`x = x op y` is `op x, y` whatever the sort); a SIB order the derive cannot read: a scaled index (`[p + i*4]`: codegen's), an address of three or more registers' sum, a line whose folded adds and addresses do not pair, an add whose result reaches the address through a copy (M&B 0x4caa40 `swap 844`: give it by hand; an add folded straight into its address is `swap`, derived) | the source's operand order (`a + b` vs `b + a`, `x ^= y` vs `y ^= x`) |
+| an add materialised before its first use (`lea esi, [edx+eax]; mov eax, [esi+0x30]`) against folded into it (`mov eax, [esi+edx+0x30]; add esi, edx`, 13.10; opsites says `gone`): the pointer is a single-use temp copied into a local (SubsumePseudos merges it into the index's register, legality tests only), then the scheduler breaks the add's dependence (`order` keeps the use after the add, but the add stays two-address) | the source: read the address once more as an expression (`if ((troops[ids[j]].flags30 & 0x10) != 0)` with the pointer kept for the rest), so the optimiser numbers it as a value of its own that the add defines directly (`lea`). M&B 0x5181c0: 0 / 0 with that one edit; c2force.md "Mount & Blade F17" |
 | a store the original keeps and ours drops as dead, or the reverse (c2force never adds or removes an instruction) | `realize.py edit SRC --func F keep:VAR[@LINE] --asm-vs orig.s`: names the pass that removed it (GdfRemoveDeadStores, a copy propagation, or code generation) and compiles opt.md section 6's constructs (an address-taken local before a later call, a destructible local still in scope, a store through a pointer in its own block, volatile, a later use); docs/c2/realize.md 2.11. The reverse (ours keeps one): the same rules, usually an address that escapes in ours and not in the original (callee summaries: `calleesum.py`) |
 | an alignment pad (`npad`) one side has before a loop label | `c2trace.py loopheads SRC --func F --orig orig.s` (C2FORCE=directives for the forced build): OFFSET (the original's head lies where the rule does not pad: the code before the loop differs) or FLAG (the original's label had no loop-head flag), with the flag's history; `--search` respells the loop. docs/c2/layout.md 6a, 6a.1. `pad` only tests a frame reading, never a code pad |
 | copy-propagated base registers | `c2trace.py il --diff` between passes; often a named local vs a re-read |
 | 13.10's Riscify registers | `rasim` / `realize --from-rasim auto` |
 | a frame element c2 never made (an extra temp, a dead store's slot) or a different conflict set: `cjoin` refused `conflict` / `size`, a slot that needs bytes no colour has (`noslot`); elements c2 made and only coloured differently are `csplit` / `cjoin`, the order or width of whole colours `corder` / `cwidth`; `pad` only tests whether unnamed bytes explain it, never as an equivalent | `slotwant.py ... --want` (scope, share and size levers) |
+| an address-taken struct's fields loaded before a loop in the original and inside it in ours (no regs row, no `spill/defer`: Globregs made no web, because a call or store kills the aliased fields over the loop in ours; M&B 0x40dc50 `_Tmp`) | `c2trace.py il --at @FoldTooCheapDefs@8` (memory operands at Color's entry = no web); find what kills them (calls reaching the struct's address, `calleesum.py`); c2force.md "Mount & Blade F17" |
 | a value the original keeps in a register in one stretch and in memory in another (a split, not a spill) | `regs` / `rasim want` for the split points (register pressure, calls in the range) |
 | x64: partial register covers; where c2 puts a callee-saved save in the homes (it follows which homes the locals and parameter uses leave free; a slot move that changes the frame's size or saved set is refused `frame`) | `realize --c2 17.00 --from-ncol`; for saves, the locals and parameter uses that decide which homes are free |
 

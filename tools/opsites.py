@@ -1062,23 +1062,26 @@ def report(f, recs, specs, listing, orig, symkeys, out=sys.stdout, show_all=True
     w("# %d pass-2 sorts: %d same, %d swap (wanted orders: %d --site specs); not read: %s\n" % (
         len(recs), cnt["same"], cnt["swap"], len(specs),
         ", ".join("%d %s" % (n, k) for k, n in cnt.most_common() if k not in ("same", "swap")) or "none"))
+    w("# K = the sort's ordinal as `swap FUNC K` takes it (c2force; every pass counted, 0-based): a `swap` row is "
+      "`swap %s K`\n" % f.name)
+    ordk = symkeys.sort_ordinals(f)
     for r in recs:
         if not show_all and r["status"] not in ("same", "swap"):
             continue
         e = r["e"]
         names = [symkeys.opname(o) for o in e[4]]
-        w("line %4d %-11s %-9s ours: %s" % (e[3], e[2], r["status"], ", ".join(names)))
+        w("K %4s line %4d %-11s %-9s ours: %s" % (ordk.get(r["idx"], "?"), e[3], e[2], r["status"], ", ".join(names)))
         if r["want"] is not None:
             w("   want: %s" % ", ".join(names[i] for i in r["want"] + [j for j in range(len(names)) if j not in r["want"]]))
         w("\n")
         if r["ours"] is not None:
-            w("%27s ours %s\n" % ("", "+0x%x %s" % (oaddr[r["ours"]["k"]], r["ours"]["text"])))
+            w("%34s ours %s\n" % ("", "+0x%x %s" % (oaddr[r["ours"]["k"]], r["ours"]["text"])))
         if r["theirs"] is not None:
             tk = r["theirs"]["k"]
             ta = taddr[tk] if tk < len(taddr) else "#%d" % tk
-            w("%27s orig %s\n" % ("", "%s %s" % (("0x%x" % ta) if isinstance(ta, int) else ta, r["theirs"]["text"])))
+            w("%34s orig %s\n" % ("", "%s %s" % (("0x%x" % ta) if isinstance(ta, int) else ta, r["theirs"]["text"])))
         if r["why"] and r["status"] not in ("same", "swap"):
-            w("%27s (%s)\n" % ("", r["why"].strip()))
+            w("%34s (%s)\n" % ("", r["why"].strip()))
 
 
 # ------------------------------------------------------------------------------------------------- tracing

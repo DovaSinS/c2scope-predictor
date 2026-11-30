@@ -87,7 +87,8 @@ equal SU and count (two loads, two field views, two `(double)` conversions of lo
 | member at `d != 0` before AddrModes: `[t+0]` with `t = p + d` (one definition) | the weight of `OPADD(p, d)`: `h(p) + 2·d + (0x2a5 - 0x274 = 0x31)` (13.10: `+ 0x2e`), SU 1, count 2 |
 | conversion / negation of x | `hash(x) + opcode - 0x274` |
 
-`symkeys.py sites --line L --pass 2` prints each sort with both operands, their keys and weights.
+`symkeys.py sites --line L --pass 2` prints each sort with both operands, their keys and weights, after its `K`: the
+sort's ordinal as c2force's `swap FUNC K` takes it (every pass counted; `events` and opsites print it too).
 
 The `+ 0x31` once given here for `[base + d]` was the OPADD constant of the address temporary, not the leaf's: the code
 (`OptHashNode` case 2, 0x10bb6798) adds the leaf's own opcode minus 0x274, which is 8 for OPBASED, and the R200 /

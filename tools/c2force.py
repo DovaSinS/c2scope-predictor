@@ -26,7 +26,8 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
 --directives FILE   more directives, the C2FORCE format: `reg FUNC VAR REG` (FUNC as c2 names it: `_f` / `?f@@..`),
                     `slot`, `corder FUNC A < B`, `cwidth FUNC VAR N`, `csplit FUNC VAR`, `cjoin FUNC A B`,
                     `scratch`, `order`, `hold` (an order chain that
-                    holds a later node back while an earlier one is not ready), and the cross-block placements
+                    holds a later node back while an earlier one is not ready), `spill` / `unspill` (a web kept in
+                    memory / one c2 spilled for its benefit kept in a register), and the cross-block placements
                     `tailmerge FUNC L<a>,L<b>[#k] on|off`, `codemotion FUNC L<a>[#k] on|off`, `blockmove` / `headmerge`
                     / `ftail` / `crossjump FUNC L<a>[#k] off`, `flowlog FUNC` (docs/c2/c2force.md "Flow"; `--force
                     KIND:SITE=on|off`, `--force flowlog:`; `--derive ...,flow` tries the flips one at a time)
@@ -61,7 +62,7 @@ def read_directives(path):
             continue
         f = ln.split()
         if f[0] in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg",
-                    "spill", "pad") + FLOW_KINDS + ("flowlog",):   # read_more
+                    "spill", "unspill", "pad") + FLOW_KINDS + ("flowlog",):   # read_more
             continue
         if f[0] != "reg" or len(f) != 4:
             sys.exit("c2force: %s: %r: want `reg FUNC VAR REG`, `slot FUNC VAR OFF`, `corder FUNC A < B`, `cwidth FUNC "
@@ -190,14 +191,24 @@ def not_reached(fn, var):
     if nth and col and int(nth) > len(col):
         return "%s has %d colourings, not %s" % (base, len(col), nth)
     if rows and not col:
-        return "%s has %d web(s), none coloured (%s): no ChoosePhysReg call to force" % (
-            base, len(rows), ", ".join(sorted({r.get('out') or '?' for r in rows})))
+        return "%s has %d web(s), none coloured (%s): no ChoosePhysReg call to force%s" % (
+            base, len(rows), ", ".join(sorted({r.get('out') or '?' for r in rows})),
+            "; `unspill %s` keeps a spilled or deferred one (section \"Constants\")" % var
+            if any(r.get("out") == "spill/defer" for r in rows) else "")
     if not rows:
         miss = {m[0]: m for m in (c2regs.missing(fn) or [])}
         if base in miss:
             return "%s has no web: %s" % (base, miss[base][2])
         return "no web named %s in %s (regs rows: %s)" % (base, fn["name"], " ".join(r["name"] for r in fn["rows"][:24]))
     return "not seen in the forced compile (an earlier forced choice changed the splits?)"
+
+
+def spilled_webs(fn, var):
+    """The number of VAR's webs (a whole name; 0 for VAR#k) that SpillObvious or SpillOrDefer kept out of
+    ChoosePhysReg (regs rows `spill/defer`): a reg line names them but cannot reach them."""
+    if fn is None or "#" in var:
+        return 0
+    return sum(1 for r in fn["rows"] if named(r, var) and r.get("out") == "spill/defer")
 
 
 def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
@@ -209,9 +220,11 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
     srcs, final = regmap.sources(log, func, len(c2scratch.HOOKS))
     if not final:
         sys.exit("c2force: regmap found no final IL for %r (compile error?)\n%s" % (func, out[-500:]))
+    FINAL[:] = final
     asm = os.path.join(d, os.path.splitext(os.path.basename(src))[0] + ".asm")
     have, votes, where, agree, order, notes = regmap.analyse(final, asm, asm_func, tsweep.orig_instrs(asm_vs))
     out = []
+    WSEG.clear()
     for key in sorted(have, key=lambda v: -sum(have[v].values())):
         var, cls = key
         if cls not in ("int", "xmm") or not votes[key]:
@@ -226,6 +239,8 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
         else:
             out.append((regmap.regs_name(var), None, "mixed votes (%s): not derived" % " ".join(
                 "%s->%s:%d" % (a, b, c) for (a, b), c in bad.most_common(3)), None))
+            if cls == "int":                # the registers the differing votes want: the web search's candidates
+                WSEG[regmap.regs_name(var)] = collections.Counter({to: n for (_fr, to), n in bad.items()})
     KSEG.clear()                    # a constant with mixed votes: the votes of each stretch from one load to the next
     mixed = {v for v, r, _n, _f in out if r is None and KNAME.fullmatch(v)}
     if mixed:
@@ -243,17 +258,52 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
 
 KNAME = re.compile(r"k-?\d+")
 KSEG = {}       # {k<value>: [(stretch, our register, the original's, votes)]}: regmap_wants' stretches of a mixed constant
+WSEG = {}       # {regs name: Counter(the original's register: votes)}: the differing votes of a value with mixed votes
+FINAL = []      # regmap_wants' final IL (the reg derive's compile)
 
 
-def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, cap=8):
+def inherits(final, var, colour, depth=6):
+    """[IL names] of the chain a temp's register comes from: a destination that takes its source's register
+    (RewriteAsReal / RegSimpleAssign with no RegAssign call: `add eax=t817 <- eax=t81 ...`) followed source by source
+    to the first value in `colour` (a Color web, the one a `reg` line moves), at most `depth` steps. M&B 0x5284a0:
+    t817 (the result of `&agents[id]`'s and / imul / add chain) is eax because t1211 (the id) is; `reg t1211#1 esi`
+    puts the whole chain, and the copy into `a`, in esi."""
+    import regmap
+    chain, cur = [], var
+    for _ in range(depth):
+        nxt = None
+        for ln in final:
+            if not ln.startswith("I ") or "|" not in ln:
+                continue
+            dst, sep, src_ = ln.split("|", 1)[1].partition("<-")
+            if not sep:
+                continue
+            ds = [(r, v) for r, v in regmap.OPREG.findall(dst) if v == cur]
+            if not ds:
+                continue
+            ss = [v for r, v in regmap.OPREG.findall(src_) if regmap.wide(r) == regmap.wide(ds[0][0]) and v != cur]
+            if ss:
+                nxt = ss[0]
+                break
+        if nxt is None or nxt in chain:
+            break
+        chain.append(nxt)
+        if regmap.regs_name(nxt) in colour:
+            return chain
+        cur = nxt
+    return []
+
+
+def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, cap=8, want=None):
     """[(fname, VAR#k, REG)] for a constant whose votes are mixed because two of its webs (each a ChoosePhysReg
     colouring `VAR#k`, in pop order) want different registers (M&B 0x5261e0: the zero in esi up to one reload, in ebx
     after it). regmap cannot tell which colouring covers which stretch (both are `edi=k0` in the final IL), so this is a
     greedy search: each colouring k with each register a stretch of it wants (KSEG), on top of `given` (whole directive
     lines) and the lines kept so far, kept when the forced code comes closer (bdiff, then rdiff); at most `cap` trials."""
-    want = collections.Counter()
-    for _s, _fr, to, n in KSEG.get(var, ()):
-        want[to] += n
+    if want is None:
+        want = collections.Counter()
+        for _s, _fr, to, n in KSEG.get(var, ()):
+            want[to] += n
     cols = colourings(fn, var)
     if not want or not cols:
         return []
@@ -262,14 +312,14 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
 
     def score(lines):
         dirs = [tuple(x.split()[1:4]) for x in lines if x.startswith("reg ")]
-        _, asm, _ = compile_one(src, cl, os.path.join(keep, "k%s%d" % (var, len(tried))), func, dirs,
+        _, asm, _ = compile_one(src, cl, os.path.join(keep, "k%s%d" % (re.sub(r"\W", "_", var), len(tried))), func, dirs,
                                 [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
         return tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
     best = score(list(given))
-    say("# %s web search: %d colouring(s) (%s), stretches want %s; with the other lines bdiff %d rdiff %d" % (
-        var, len(cols), " ".join(r["out"] for r in cols), " ".join("%s:%d" % x for x in want.most_common()),
-        best[0], best[1]))
+    say("# %s web search: %d colouring(s) (%s), %s want %s; with the other lines bdiff %d rdiff %d" % (
+        var, len(cols), " ".join(r["out"] for r in cols), "stretches" if var in KSEG else "the differing votes",
+        " ".join("%s:%d" % x for x in want.most_common()), best[0], best[1]))
     for k in range(1, len(cols) + 1):
         for reg, _n in want.most_common():
             if len(tried) >= cap:
@@ -277,12 +327,13 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
             if reg == cols[k - 1]["out"]:
                 continue
             tried.append((k, reg))
-            line = "reg %s %s#%d %s" % (fname, var, k, reg)
+            nm = var if len(cols) == 1 else "%s#%d" % (var, k)
+            line = "reg %s %s %s" % (fname, nm, reg)
             sc = score(list(given) + ["reg %s %s %s" % d for d in kept] + [line])
             if sc < best:
-                kept.append((fname, "%s#%d" % (var, k), reg))
+                kept.append((fname, nm, reg))
                 best = sc
-                say("#   reg %s %s#%d %s   (bdiff %d rdiff %d)" % (fname, var, k, reg, sc[0], sc[1]))
+                say("#   reg %s %s %s   (bdiff %d rdiff %d)" % (fname, nm, reg, sc[0], sc[1]))
                 break
     return kept
 
@@ -468,7 +519,7 @@ def read_more(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         f = ln.split()
         if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap",
-                                 "fpreg", "spill", "pad") + FLOW_KINDS + ("flowlog",):
+                                 "fpreg", "spill", "unspill", "pad") + FLOW_KINDS + ("flowlog",):
             continue
         out[f[0]].append(f[1:])
     for f in out["swap"]:
@@ -481,9 +532,10 @@ def read_more(path):
         if len(f) != 3 or not re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|\d+)", f[1]) or not re.fullmatch(r"\d+", f[2]):
             sys.exit("c2force: %s: %r: want `pad FUNC OFF N` (test only: a hole of N bytes below offset OFF)" % (
                 path, " ".join(["pad"] + f)))
-    for f in out["spill"]:
-        if len(f) != 2:
-            sys.exit("c2force: %s: %r: want `spill FUNC VAR[#k]`" % (path, " ".join(["spill"] + f)))
+    for kw in ("spill", "unspill"):
+        for f in out[kw]:
+            if len(f) != 2:
+                sys.exit("c2force: %s: %r: want `%s FUNC VAR[#k]`" % (path, " ".join([kw] + f), kw))
     for f in out["fpreg"]:
         if len(f) != 3 or f[2] not in ("st", "mem"):
             sys.exit("c2force: %s: %r: want `fpreg FUNC VAR[#k] st|mem`" % (path, " ".join(["fpreg"] + f)))
@@ -1142,17 +1194,19 @@ def forced_bdiff(src, cl, keep, func, lines, orig, fname):
 
 
 def swap_lines(xdirs):
-    """The T35 kinds' lines and spill's: (FUNC, K) a swap, (FUNC, VAR, st|mem) an fpreg, (FUNC, VAR, "spill")."""
-    return ["swap %s %d" % d if len(d) == 2 else "spill %s %s" % d[:2] if d[2] == "spill" else "fpreg %s %s %s" % d
-            for d in xdirs]
+    """The T35 kinds' lines and spill's: (FUNC, K) a swap, (FUNC, VAR, st|mem) an fpreg, (FUNC, VAR, "spill") /
+    (FUNC, VAR, "unspill")."""
+    return ["swap %s %d" % d if len(d) == 2 else "%s %s %s" % (d[2], d[0], d[1]) if is_spill(d) else
+            "fpreg %s %s %s" % d for d in xdirs]
 
 
 def is_fpreg(d):
-    return len(d) == 3 and d[2] != "spill"
+    return len(d) == 3 and d[2] not in ("spill", "unspill")
 
 
 def is_spill(d):
-    return len(d) == 3 and d[2] == "spill"
+    """A spill or an unspill line (both act at SpillObvious' look at a web: section "Spill", "Constants")."""
+    return len(d) == 3 and d[2] in ("spill", "unspill")
 
 
 def forced_score(src, cl, keep, func, fname, orig, dirs, sdirs, cdirs, odirs, kdirs=(), xdirs=()):
@@ -1764,7 +1818,7 @@ def derive_swaps(src, cl, keep, fname, asm_vs):
     if not bf or not bf.get("listing"):
         return [], collections.Counter({"no listing": 1})
     recs = opsites.analyse(f, bf, tsweep.orig_instrs(asm_vs), symkeys)
-    ordinal = {i: k for k, (i, e) in enumerate((i, e) for i, e in enumerate(f.events) if e[0] == "sort")}
+    ordinal = symkeys.sort_ordinals(f)          # the K `symkeys.py sites` and opsites print
     out, cnt = [], collections.Counter(r["status"] for r in recs)
     for r in recs:
         if r["status"] != "swap":
@@ -1789,15 +1843,15 @@ def parse_fpreg(text):
 # benefit below any load cost as SpillObvious looks at it, so Color's own path for a web not worth a register spills
 # it (SpillObvious, or SpillOrDefer after one deferral; a multi-block web with enterloads is cut into one-block pieces
 # first, which the same rule spills).
-BLINE = re.compile(r"^# c2force (\d+) spill (\S+) (\S+) gr ([0-9a-f]+) web ([0-9a-f]+) nrefs (-?\d+) benefit (-?\d+) "
-                   r"-> (-?\d+)$")
+BLINE = re.compile(r"^# c2force (\d+) (spill|unspill) (\S+) (\S+) gr ([0-9a-f]+) web ([0-9a-f]+) nrefs (-?\d+) "
+                   r"benefit (-?\d+) (?:-> (-?\d+)|kept)$")
 
 
-def parse_spill(text):
-    """spill:VAR -> VAR."""
-    m = re.fullmatch(r"spill:([^=\s]+)", text)
+def parse_spill(text, kw="spill"):
+    """spill:VAR (unspill:VAR) -> VAR."""
+    m = re.fullmatch(kw + r":([^=\s]+)", text)
     if not m:
-        sys.exit("c2force: --force %r: want spill:VAR (VAR a `regs` row name)" % text)
+        sys.exit("c2force: --force %r: want %s:VAR (VAR a `regs` row name, k<value> for a constant)" % (text, kw))
     return m.group(1)
 
 
@@ -1806,8 +1860,8 @@ def spill_log(log):
     for ln in log.splitlines():
         m = BLINE.match(ln)
         if m:
-            ev[int(m.group(1))].append(dict(web=int(m.group(5), 16), gr=int(m.group(4), 16), nrefs=int(m.group(6)),
-                                            ben=int(m.group(7))))
+            ev[int(m.group(1))].append(dict(kind=m.group(2), web=int(m.group(6), 16), gr=int(m.group(5), 16),
+                                            nrefs=int(m.group(7)), ben=int(m.group(8)), kept=m.group(9) is None))
     return ev
 
 
@@ -1819,7 +1873,7 @@ def _spill_fates(fn, var, grs=None):
     """The `-> reg` column of every row of var (its pieces in pop order), from a regs report. VAR#k: the k-th row
     only; with grs (the webs a forced compile's log names) the rows of those webs."""
     var, _, k = var.partition("#")
-    rows = [r for r in (fn or {}).get("rows", []) if r["name"] == var and r.get("cls") in (0, None)]
+    rows = [r for r in (fn or {}).get("rows", []) if named(r, var) and r.get("cls") in (0, None)]
     if grs is not None:
         rows = [r for r in rows if r.get("gr") in grs]
     elif k:
@@ -1934,9 +1988,92 @@ def derive_spill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, say=pr
     return [(fname, x, "spill") for x in kept]
 
 
+IMMOP = re.compile(r"^-?(?:0x[0-9a-f]+|\d+)$")
+NARROW = {"al": 8, "bl": 8, "cl": 8, "dl": 8, "ah": 8, "bh": 8, "ch": 8, "dh": 8, "ax": 16, "bx": 16, "cx": 16,
+          "dx": 16, "si": 16, "di": 16, "bp": 16}
+
+
+def unspill_votes(asm, asm_func, asm_vs):
+    """{k<value>: Counter(the original's register)}: aligned instructions (same mnemonic, operands of the same kind
+    where an immediate and a register both count as a value) where we have an immediate and the original, in the same
+    position, an integer register: the original keeps that constant in a register there (`mov byte [esi+0x188], 0`
+    against `mov byte [esi+0x188], bl`). The value is read at the register's width (`0xff` against `bl` is k-1).
+    A relocated address reads 0 in our object; the search's compiles weed such a vote out."""
+    import regmap
+    lst = tsweep.listing_cs_offsets(asm, asm_func)
+    offs = sorted(lst)
+    ours = [regmap.norm((lst[o].split()[0], lst[o].split(None, 1)[1] if " " in lst[o] else "")) for o in offs]
+    orig = [regmap.norm(x) for x in tsweep.orig_instrs(asm_vs)]
+
+    def ops(x):
+        return [o.strip() for o in x[1].split(",")] if x[1].strip() else []
+
+    def key(x):
+        return (x[0],) + tuple("M" if "[" in o else "V" for o in ops(x))
+    a, b = [key(x) for x in ours], [key(x) for x in orig]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    votes = collections.defaultdict(collections.Counter)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag not in ("equal", "replace") or i2 - i1 != j2 - j1:
+            continue
+        for i, j in zip(range(i1, i2), range(j1, j2)):
+            if a[i] != b[j]:
+                continue
+            for x, y in zip(ops(ours[i]), ops(orig[j])):
+                if not (IMMOP.match(x) and regmap.REG.fullmatch(y) and regmap.rclass(regmap.wide(y)) == "int"):
+                    continue
+                v, w = int(x, 0), NARROW.get(y, 32)
+                v &= (1 << w) - 1
+                v = v - (1 << w) if v >= 1 << (w - 1) else v
+                votes["k%d" % v][regmap.wide(y)] += 1
+    return votes
+
+
+def derive_unspill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, asm0, say=print, cap=3):
+    """[(fname, k<value>, "unspill") and (fname, k<value>, REG) reg tuples]: a search over the constants the original
+    keeps in a register where we have an immediate (unspill_votes, on the unforced listing asm0) and whose webs
+    SpillObvious or SpillOrDefer left without one (regs rows spill/defer): `unspill FUNC kV` alone, then with `reg FUNC
+    kV REG` (the register the votes want), each one forced compile on top of `given` and the lines kept so far, kept
+    when the forced code comes closer (bdiff, then rdiff). At most `cap` constants, the most voted first."""
+    orig = tsweep.orig_instrs(asm_vs)
+    tried, kept = [], []
+
+    def score(lines):
+        dirs = [tuple(x.split()[1:4]) for x in lines if x.startswith("reg ")]
+        _, asm, _ = compile_one(src, cl, os.path.join(keep, "u%d" % len(tried)), func, dirs,
+                                [x for x in lines if not x.startswith("reg ")])
+        L = tsweep.listing_instrs(asm, fname)
+        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), asm
+    v = unspill_votes(asm0, asm_func, asm_vs)
+    spilled = {c2regs.kname(r) for r in fn.get("rows", []) if r.get("out") == "spill/defer" and c2regs.kname(r)}
+    cand = sorted((k for k in v if k in spilled), key=lambda k: (-sum(v[k].values()), k))
+    if not cand:
+        return []
+    best, _ = score(list(given))
+    say("# unspill search: %d constant(s) the original keeps in a register where we have an immediate, with a web "
+        "spilled or deferred in ours (%s); with the other kinds bdiff %d rdiff %d" % (
+            len(cand), " ".join("%s:%s" % (k, ",".join("%s:%d" % x for x in v[k].most_common())) for k in cand[:cap])
+            or "-", best[0], best[1]))
+    out = []
+    for k in cand[:cap]:
+        reg = v[k].most_common(1)[0][0]
+        for extra in (["unspill %s %s" % (fname, k)], ["unspill %s %s" % (fname, k), "reg %s %s %s" % (fname, k, reg)]):
+            tried.append(k)
+            sc, _ = score(list(given) + kept + extra)
+            if sc < best:
+                best = sc
+                kept += extra
+                out.append((fname, k, "unspill"))
+                if len(extra) > 1:
+                    out.append((fname, k, reg))
+                say("#   %s   (bdiff %d rdiff %d)" % ("; ".join(extra), sc[0], sc[1]))
+                break
+    return out
+
+
 def report_spill(k, d, base, bev, echo, dead, fn0, fn1, counts):
     f, var, _ = d
-    head = "  spill %-17s" % var
+    head = "  %s %-17s" % (d[2], var)
     if echo.get(base + k) in ("unsupported", "bad"):
         print(head + " BAD directive (the DLL could not read it)")
         counts["bad"] += 1
@@ -1958,6 +2095,27 @@ def report_spill(k, d, base, bev, echo, dead, fn0, fn1, counts):
         return
     pieces = ", ".join("web %x nrefs %d benefit %d" % (e["web"], e["nrefs"], e["ben"]) for e in es)
     inreg = [x for x in now if _in_reg(x)]
+    if d[2] == "unspill":
+        head = "  unspill %-15s" % var
+        if all(e["kept"] for e in es):
+            print(head + " applied  (%s): benefit already positive, not spilled unforced (the compiler's own "
+                         "choice): %s" % (pieces, ", ".join(now) or "-"))
+            counts["applied"] += 1
+        elif now and len(inreg) == len(now):
+            print(head + " applied  (%s; forced to benefit 1): in a register; unforced: %s; forced: %s" % (
+                pieces, ", ".join(was) or "-", ", ".join(now)))
+            counts["applied"] += 1
+        elif inreg:
+            print(head + " PARTLY   (%s; forced to benefit 1): %d of %d web(s) got a register; unforced: %s; forced: "
+                         "%s" % (pieces, len(inreg), len(now), ", ".join(was) or "-", ", ".join(now)))
+            counts["partly"] += 1
+            PARTLY[base + k] = None
+        else:
+            print(head + " REFUSED  (%s; forced to benefit 1): no register: Color found none free over the web's range "
+                         "(uncolourable, its pieces spilled); forced: %s" % (pieces, ", ".join(now) or "-"))
+            counts["refused"] += 1
+            dead.add(base + k)
+        return
     if not any(_in_reg(x) for x in was):
         print(head + " applied  (%s): already in memory unforced (the compiler's own choice)" % pieces)
         counts["applied"] += 1
@@ -2044,17 +2202,26 @@ def spill_ordinals(fn):
     web is the last `so` event of its GLOBREG and web number. As for fpreg, exact for one #k line of a name."""
     out, seen = {}, collections.Counter()
     so = [d for d in (fn or {}).get("dec") or [] if d.get("t") == "so"]
-    nth, idx = collections.Counter(), {}
+    rows = [r for r in (fn or {}).get("rows", []) if r.get("cls") in (0, None)]
+    kn = {r.get("gr"): c2regs.kname(r) for r in rows if c2regs.kname(r)}   # a constant's k<value> (its GLOBREG's)
+    nth, idx, kidx = collections.Counter(), {}, {}
     for d in so:
         nth[d.get("name")] += 1
         idx[(d["gr"], d["num"])] = nth[d.get("name")]
-    for r in (fn or {}).get("rows", []):
-        if r.get("cls") not in (0, None):
-            continue
+        if kn.get(d["gr"]):                  # the DLL counts a constant's sightings under k<value> too
+            nth[kn[d["gr"]]] += 1
+            kidx[(d["gr"], d["num"])] = nth[kn[d["gr"]]]
+    for r in rows:
         seen[r["name"]] += 1
         j = idx.get((r.get("gr"), r.get("id")))
         if j is not None:
             out[(r["name"], seen[r["name"]])] = j
+        k = c2regs.kname(r)
+        if k:
+            seen[k] += 1
+            j = kidx.get((r.get("gr"), r.get("id")))
+            if j is not None:
+                out[(k, seen[k])] = j
     return out
 
 
@@ -2063,10 +2230,10 @@ def dll_line(x):
     becomes the insert number of that row's web (fp_ordinals); a k with no row becomes 9999 (never reached; the
     report says why)."""
     f = x.split()
-    if len(f) == 3 and f[0] == "spill" and "#" in f[2]:
+    if len(f) == 3 and f[0] in ("spill", "unspill") and "#" in f[2]:
         v, _, k = f[2].partition("#")
         if k.isdigit():
-            return "spill %s %s#%d" % (f[1], v, SPK.get((v, int(k)), 9999))
+            return "%s %s %s#%d" % (f[0], f[1], v, SPK.get((v, int(k)), 9999))
     if len(f) == 4 and f[0] == "fpreg" and "#" in f[2]:
         v, _, k = f[2].partition("#")
         if k.isdigit():
@@ -3655,12 +3822,12 @@ def main(argv):
 
     explicit = bool(a.force or a.directives)
     # a second round (--derive with directives): each kind is derived on a compile that has the given ones forced
-    derive = set((a.derive or "swap,reg,slot,colour,scratch,order,fpreg,spill").split(",")) if a.asm_vs and (not explicit or a.derive) else set()
+    derive = set((a.derive or "swap,reg,slot,colour,unspill,scratch,order,fpreg,spill").split(",")) if a.asm_vs and (not explicit or a.derive) else set()
     if "swap" in derive and not c2trace.force_point("swap"):
         derive.discard("swap")
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
-                                                                  "swap:", "fpreg:", "spill:", "pad:", "sswap:", "csplit:",
-                                                                  "cjoin:", "flowlog:") + tuple(k + ":" for k in FLOW_KINDS))]
+                                                                  "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:",
+                                                                  "csplit:", "cjoin:", "flowlog:") + tuple(k + ":" for k in FLOW_KINDS))]
     # cross-block placement (docs/c2/c2force.md "Flow"): whole lines, applied to every compile of the run (C2FORCE_MORE)
     ldirs = [parse_flow(x, fname) for x in a.force if x.split(":")[0] in FLOW_KINDS]
     ldirs += ["flowlog %s" % fname for x in a.force if x.startswith("flowlog:")]
@@ -3673,6 +3840,7 @@ def main(argv):
     xdirs = [(fname, parse_swap(x)) for x in a.force if x.startswith("swap:")]           # operand swaps (T35 M3a)
     xdirs += [(fname,) + parse_fpreg(x) for x in a.force if x.startswith("fpreg:")]      # x87 stack / memory (M3b)
     xdirs += [(fname, parse_spill(x), "spill") for x in a.force if x.startswith("spill:")]   # keep a value in memory
+    xdirs += [(fname, parse_spill(x, "unspill"), "unspill") for x in a.force if x.startswith("unspill:")]   # register
     pdirs = [(fname,) + parse_pad(x) + (None,) for x in a.force if x.startswith("pad:")]    # test only: a hole
     wdirs = [(fname,) + tuple(x[6:].split(",")) for x in a.force if x.startswith("sswap:")]  # two elements trade slots
     if any(len(w) != 3 for w in wdirs):
@@ -3685,6 +3853,7 @@ def main(argv):
         xdirs += [(f[0], int(f[1])) for f in more.get("swap", [])]
         xdirs += [(f[0], f[1], f[2]) for f in more.get("fpreg", [])]
         xdirs += [(f[0], f[1], "spill") for f in more.get("spill", [])]
+        xdirs += [(f[0], f[1], "unspill") for f in more.get("unspill", [])]
         pdirs += [(f[0], int(f[1], 0), int(f[2]), None) for f in more.get("pad", [])]
         wdirs += [tuple(f) for f in more.get("sswap", [])]
         ldirs += ["%s %s" % (k, " ".join(f)) for k in FLOW_KINDS + ("flowlog",) for f in more.get(k, [])]
@@ -3814,11 +3983,40 @@ def main(argv):
             else:
                 why = note if not reg else "not a Color web: %s" % (
                     srcs.get(var) or srcs.get("_" + var) or not_reached(fn0, var)).replace("%s", var)
+                if reg and "takes its source's register" in why:
+                    ch = inherits(FINAL, var, colour)
+                    if ch:
+                        why += "; it takes its register from %s, a Color web: a `reg` line for that one moves it" % (
+                            " <- ".join(ch))
                 print("#   skip %s%s: %s" % (var, " -> " + reg if reg else "", why))
         for var in [v for v, r, _n, _f in derived if r is None and v in KSEG and v not in given and v in colour]:
             for d in derive_kwebs(src, cl, os.path.join(keep, "kweb"), a.func, fname, a.asm_vs, fn0,
                                   ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
                                   colour_lines(kdirs) + swap_lines(xdirs), var):
+                dirs.append(d)
+                der["reg"].append(d)
+        # any other value with mixed votes (M&B 0x5284a0: t1211's four webs agree on eax except the first, which the
+        # original has in esi; the whole name's vote is a minority, so nothing was derived): the same search over its
+        # colourings, at most 3 values (one wanted register before several, then the most differing votes), 6
+        # compiles each
+        wv = sorted((v for v, r, _n, _f in derived if r is None and v in WSEG and v not in KSEG and v not in given and
+                     colourings(fn0, v)), key=lambda v: (len(WSEG[v]) > 1, -sum(WSEG[v].values()), v))
+        for var in wv[:3]:
+            for d in derive_kwebs(src, cl, os.path.join(keep, "web_" + re.sub(r"\W", "_", var)), a.func, fname,
+                                  a.asm_vs, fn0, ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs]
+                                  + colour_lines(kdirs) + swap_lines(xdirs), var, cap=6, want=WSEG[var]):
+                dirs.append(d)
+                der["reg"].append(d)
+    if "unspill" in derive and c2trace.force_point("spill"):   # after the registers: a kept web takes one
+        have = {d[1] for d in xdirs if is_spill(d)}
+        for d in derive_unspill(src, cl, os.path.join(keep, "unspill"), a.func, fname, a.asm_vs, asm_func, fn0,
+                                ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
+                                colour_lines(kdirs) + swap_lines(xdirs), asm0):
+            if d[2] == "unspill":
+                if d[1] not in have:
+                    xdirs.append(d)
+                    der["swap"].append(d)
+            else:
                 dirs.append(d)
                 der["reg"].append(d)
     if "scratch" in derive:                       # on a compile with the registers and slots above forced
@@ -3976,6 +4174,12 @@ def main(argv):
                     why = "interferes: " + holder(fn1, e)
                 print(head + " REFUSED  web %x (colouring #%d): kept %s; %s; avail %s" % (
                     e["web"], e["nth"], e["had"], why, ",".join(e["avail"])))
+        sd = spilled_webs(fn0 if f == fname else None, v)
+        # M&B 0x4f66e0: "already ebx" was read as covering every k0 web (16 more were spilled or deferred)
+        if sd and not any(d[2] == "unspill" and d[1] == v for d in xdirs if is_spill(d)):
+            print("      (%s: %d more web(s) of that name %s spilled or deferred (benefit <= 0): no ChoosePhysReg call, "
+                  "so this line does not reach %s; `unspill %s` gives such a web the least positive benefit)" % (
+                      v, sd, "was" if sd == 1 else "were", "it" if sd == 1 else "them", v))
         kinds = {e["what"] for e in es}
         counts["refused" if kinds == {"refused"} else "applied"] += 1
         if kinds == {"refused"}:
