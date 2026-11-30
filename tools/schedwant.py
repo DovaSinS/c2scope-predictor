@@ -479,11 +479,36 @@ def want_from_listing(reg, offmap, ours, orig, amap, near=8, loose=False):
                 take(t, min(js, key=lambda j: abs(j - dj[t])))
     if len(match) < 2:
         return None
+    # the instruction count of the region's stretch of our listing against the original's stretch the alignment
+    # pairs it with (between the nearest anchors at or outside its ends): a count that differs is an instruction one
+    # side has and the other not (M&B 0x43bdb0: a dead `fst` our cl drops), which no issue order explains
+    # (reg.window, printed before the perturbation search). The matched nodes' own span is not used: a node matched
+    # `near` instructions away (a jmp paired with a later one) stretches it.
+    p0, p1 = min(pos.values()), max(pos.values())
+    k0 = bisect.bisect_right(anchors, p0) - 1
+    k1 = bisect.bisect_left(anchors, p1)
+    reg.window = None
+    if k0 >= 0 and k1 < len(anchors) and p0 - anchors[k0] <= 4 and anchors[k1] - p1 <= 4:
+        a0, a1 = anchors[k0], anchors[k1]
+        reg.window = (a1 - a0 + 1, amap[a1] - amap[a0] + 1)
     slots = [k for k, t in enumerate(reg.order) if t in match]
     order = list(reg.order)
     for k, t in zip(slots, sorted(match, key=lambda t: match[t])):
         order[k] = t
     return order, min(match.values()), len(match)
+
+
+def window_note(reg):
+    """'region has N fewer/more instructions than the original's window (check icount)' when the stretch of our
+    listing a region's matched nodes span holds another number of instructions than the original's stretch they
+    matched (want_from_listing's reg.window), else None. The perturbation search can only reorder: with a count
+    that differs it finds nothing, whatever it says about statement order."""
+    w = getattr(reg, "window", None)
+    if not w or w[0] == w[1]:
+        return None
+    d = w[1] - w[0]
+    return "region has %d %s instruction%s than the original's window (ours %d, the original's %d, between the " \
+           "aligned instructions at its ends; check icount)" % (abs(d), "fewer" if d > 0 else "more", "s" if abs(d) > 1 else "", w[0], w[1])
 
 
 def prefix(a, b):
@@ -1156,6 +1181,8 @@ def main(argv):
                 stats["differ"] += 1
                 print("-- region %d (%d instrs; original window at line %d, %d of %d instructions matched %s)" % (
                     k, len(reg.N), s + 1, sc, len(reg.N), how))
+                if how == "through our listing" and window_note(reg):
+                    print("   " + window_note(reg))
             if a.want_lex:
                 print("-- region %d (%d instrs)" % (k, len(reg.N)))
             for t in sorted(reg.N, key=lambda t: reg.N[t]["lex"]):

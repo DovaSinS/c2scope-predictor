@@ -158,11 +158,31 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
             continue
         if len(bad) == 1 and sum(bad.values()) >= agree[key]:
             (fr, to), = bad
-            out.append((regmap.regs_name(var), to, "" if len(mine) == 1 else "only where it has %s" % fr))
+            out.append((regmap.regs_name(var), to, "" if len(mine) == 1 else "only where it has %s" % fr, fr))
         else:
             out.append((regmap.regs_name(var), None, "mixed votes (%s): not derived" % " ".join(
-                "%s->%s:%d" % (a, b, c) for (a, b), c in bad.most_common(3))))
+                "%s->%s:%d" % (a, b, c) for (a, b), c in bad.most_common(3)), None))
     return out, srcs
+
+
+def colourings(fn, name):
+    """The rows of fn's regs report that reach ChoosePhysReg for webs named `name`, in pop order: the k-th is what a
+    directive `name#k` forces (the DLL counts every colouring of that name; spilled, deferred and uncolourable rows
+    and x87 stack rows never reach it)."""
+    return [r for r in (fn or {}).get("rows", []) if r["name"] == name and r.get("out") and
+            r["out"] not in ("spill/defer", "uncolourable") and not r["out"].startswith("x87")]
+
+
+def reg_targets(fn, name, fr):
+    """The directive names for moving `name` off register `fr`: `name` when one web of that name is coloured, else
+    `name#k` for each colouring k that got fr (M&B 0x4c25e0: two webs named `a`; `reg a edx` hit both and gave aligned
+    21, `reg a#2 edx` 10). -> ([VAR or VAR#k], note)."""
+    cols = colourings(fn, name)
+    if len(cols) <= 1:
+        return [name], ""
+    ks = [k + 1 for k, r in enumerate(cols) if fr is None or r["out"] == fr]
+    return ["%s#%d" % (name, k) for k in ks], "%d webs named %s coloured (%s): the %s with %s" % (
+        len(cols), name, " ".join(r["out"] for r in cols), "#" + ",#".join(map(str, ks)) if ks else "none", fr)
 
 
 def run_check(driver, objs, keep, cl):
@@ -231,6 +251,57 @@ def show_diff(ours, orig, n=40):
             y = b[j1 + k] if j1 + k < j2 else ""
             print("    %4s  %-44s | %s" % (i1 + k if x else "", x[:44], y))
             shown += 1
+
+
+def pad_diffs(ours, orig):
+    """The alignment pads one listing has and the other not (or of another length). Both sides are aligned on their
+    instruction keys with the pads taken out (tsweep._key: npad, `lea r, [r]`, `nop`, `mov edi, edi` are pads); a
+    pad sits before the next real instruction, and is a difference unless the other side has a pad of the same size
+    before the instruction aligned with that one. -> ([(our offset, our pad bytes, the original's pad bytes)], the
+    number of other differing stretches; those past the last match on one side only are not counted: our EH
+    funclets, the original's range running into its neighbour). M&B 0x40dc50: forced aligned 8 from one `npad 1`
+    before a loop's tail label the original does not have."""
+    pad = ("npad", ())
+
+    def strip(keys, at):
+        real, pads, run = [], {}, None
+        for k, key in enumerate(keys):
+            if key == pad:
+                run = (run or (k, 0))
+                run = (run[0], run[1] + ((at[k + 1] - at[k]) if at and k + 1 < len(at) else 1))
+                continue
+            if run:
+                pads[len(real)] = run
+                run = None
+            real.append((k, key))
+        if run:
+            pads[len(real)] = run
+        return real, pads
+    at_a = list(getattr(ours, "addrs", None) or [])
+    at_b = list(getattr(orig, "addrs", None) or [])
+    ka = [tsweep._key(x) for x in tsweep.cs_text(ours)]
+    kb = [tsweep._key(x) for x in orig]
+    ra, pa = strip(ka, at_a if len(at_a) == len(ka) else None)
+    rb, pb = strip(kb, at_b if len(at_b) == len(kb) else None)
+    sm = difflib.SequenceMatcher(None, [x[1] for x in ra], [x[1] for x in rb], autojunk=False)
+    amap, other = {}, 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            amap.update({i1 + d: j1 + d for d in range(i2 - i1)})
+        elif not ((i1 >= len(ra) or j1 >= len(rb)) and (i1 == i2 or j1 == j2)):
+            other += 1
+    back = {j: i for i, j in amap.items()}
+    off = lambda k: (at_a[min(k, len(at_a) - 1)] - at_a[0]) if len(at_a) == len(ka) and at_a else k
+    out = []
+    for i, (k, n) in sorted(pa.items()):           # a pad of ours: at its own offset
+        j = amap.get(i, len(rb) if i >= len(ra) else None)
+        if j is not None and (pb.get(j) or (0, 0))[1] != n:
+            out.append((off(k), n, (pb.get(j) or (0, 0))[1]))
+    for j, (k, n) in sorted(pb.items()):           # one only the original has: where ours would have it
+        i = back.get(j)
+        if i is not None and i not in pa:
+            out.append((off(ra[i][0]), 0, n))
+    return sorted(out), other
 
 
 # ---------------------------------------------------------------------------------- slots (T32 M2)
@@ -340,7 +411,7 @@ def derive_slots(s, res, asm, asm_vs, model=True):
         oi["frames"] = (None, None)
     out, agree = [], 0
     for i, (o, n, t) in sorted(om.items(), key=lambda kv: kv[1][0]):
-        nm = c2slots.ename(s, i)
+        nm = c2slots_ename(s, i)
         L = s["listing"].get(i) or {}
         if (model and res["offs"].get(i) == o) or L.get("loff") == o:
             agree += 1
@@ -441,6 +512,10 @@ def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
     base = {c["c"]: c["base"] for c in cols}
     cmem = {c["c"]: c["members"] for c in cols}
     shift = 0                               # up: what the colours widened so far add below the next one
+    # the DLL refuses a width above the function's alignment cap (FUNC+cap, else the default: 4 on x86) `align`, as
+    # allotemp would cut it to the cap: no such line is derived (M&B 0x52b5c0 `_this$ 8`, 0x4b5c30 `_total$ 8`)
+    cap = s["fn"].get("cap") or s["fn"].get("capdef") or 4
+    skipped = []
     for c, b in sorted(est.items(), key=lambda kv: base[kv[0]] if up else kv[0]):
         ob = base[c]
         if up:                              # our base once the colours widened below it pushed it up (allotemp's rounding)
@@ -449,6 +524,11 @@ def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
         for n in widths:
             if size[c] < n and b % n == 0 and ob % n and ((b - n < ob < b) if up else (b < ob < b + n)):
                 nm = (name or c2slots_ename)(s, rep[c])
+                if n > cap:
+                    skipped.append("%s %d: not derived, %d is above the function's alignment cap %d (colour %d at %d, "
+                                   "the original's at %d)" % (nm, n, n, cap, c, base[c], b))
+                    est[c] = base[c]            # not an order difference either
+                    break
                 out.append((fname, "cwidth", "%s %d" % (nm, n), "colour %d (%d bytes) at %d, the original's at %d" % (
                     c, size[c], base[c], b)))
                 if up:
@@ -471,12 +551,30 @@ def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
             out.append((fname, "corder", " < ".join((name or c2slots_ename)(s, rep[c]) for c in ch),
                         "colours %s by the original's offsets %s (ours %s)" % (
                             " ".join(map(str, ch)), " ".join(str(est[c]) for c in ch), " ".join(str(base[c]) for c in ch))))
+    out += [(fname, "skip", "cwidth " + x, "") for x in skipped]
     return out
 
 
+def fsmatch(want, nm):
+    """The DLL's element-name test (c2trace.py fsmatch): the exact listing name, or (no '$' in want, or a '$' only
+    at its end) its stem: x, _x and _x$ all name _x$815."""
+    if want == nm:
+        return True
+    if "$" in want and not (want.endswith("$") and want.index("$") == len(want) - 1 and not want.startswith("$")):
+        return False
+    a = (want[1:] if want.startswith("_") else want).split("$")[0]
+    b = nm[1:] if nm.startswith("_") else nm
+    return b.split("$")[0] == a and b[len(a):len(a) + 1] == "$"
+
+
 def c2slots_ename(s, i):
+    """The name a derived slot / colour line gives element i: its listing name, or `@IDX` when that name would
+    match another element as well (the DLL refuses such a line `ambiguous`; two elements printed alike)."""
     import c2slots
-    return c2slots.ename(s, i)
+    nm = c2slots.ename(s, i)
+    if sum(fsmatch(nm, c2slots.ename(s, j)) for j in s["elems"]) > 1:
+        return "@%d" % i
+    return nm
 
 
 def report_slots(sdirs, base, ev, echo, s0, fname, dead=None):
@@ -717,7 +815,7 @@ def sched_regions(src, cl, keep, fname, asm_vs=None, asm_func=None, lines=()):
                 how = "by instruction keys"
             if w is not None:
                 want = [reg.N[t]["lex"] for t in w[0]]
-        out.append((k, texts, lexo, want, how))
+        out.append((k, texts, lexo, want, how, (reg, w[0] if asm_vs and w is not None else None)))
     return out
 
 
@@ -725,7 +823,7 @@ def derive_orders(regions, fname):
     """[(fname, region, chain)] for every region whose wanted order differs from the traced one; the chain is the
     wanted order without its unchanged prefix and suffix (the nodes in place at either end need no constraint)."""
     out = []
-    for k, texts, lexo, want, how in regions:
+    for k, texts, lexo, want, how, _dag in regions:
         if not want or want == lexo:
             continue
         i = 0
@@ -740,10 +838,14 @@ def derive_orders(regions, fname):
     return out
 
 
-def report_orders(odirs, base, ev, echo, picks, fname, dead=None):
+def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
     """One line per order directive (index base + k) and its pairs; -> Counter of outcomes (`dead` as report_slots;
-    a chain only some of whose pairs hold is kept)."""
+    a chain only some of whose pairs hold is kept). `dags` ({region: (schedwant Region, the original's order)}, from
+    the derive's sched_regions compile): a chain with a pair refused not-ready also gets schedwant's --dagdiff of its
+    region, the edges of ours that block the original's order (memory edges first) and whether cutting them gives it
+    (M&B: about half the rows' order lines were refused not-ready, and the next step was always that run)."""
     dead = set() if dead is None else dead
+    dags = dags or {}
     counts = collections.Counter()
     for k, (f, r, ch) in enumerate(odirs):
         head = "  order r%-3d %-22s" % (r, "<".join(map(str, ch)))
@@ -781,6 +883,15 @@ def report_orders(odirs, base, ev, echo, picks, fname, dead=None):
                 " ".join(map(str, got))))
             for x in bad:
                 print("      refused %s" % x)
+            if f == fname and any(": not-ready" in x for x in bad):
+                d = dags.get(r)
+                if d is None or d[1] is None:
+                    print("      (dagdiff: region %d not placed in the original; `schedwant.py ... --dagdiff --region %d`)"
+                          % (r, r))
+                else:
+                    import schedwant
+                    print("      dagdiff of region %d (schedwant --dagdiff: our DAG against the original's order):" % r)
+                    schedwant.dagdiff(d[0], d[1], say=lambda x: print("     " + x))
             counts["refused" if len(bad) == len(ch) - 1 else "partly"] += 1
             if len(bad) == len(ch) - 1:
                 dead.add(base + k)
@@ -1817,7 +1928,7 @@ def derive_slots64(s, res, asm, ins):
         oh = region.get(i) == 1
         if oh == (i in home) and res["offs"].get(i) == o:
             continue
-        nm = c2slots.ename(s, i)
+        nm = dllname64(s, i)        # the DLL's name: the stem `x$` (or @IDX), never the listing's block-local `x$1`
         if oh and (o < 8 or (o - 8) % 8):
             out.append((nm, None, "the original's %d is no home of ours (%d of %d votes)" % (o, n, t)))
         elif not oh and o < 0:
@@ -1908,7 +2019,7 @@ def search_colours64(src, cl, keep, fname, regdirs, sdirs, m0, score, ins, max_c
     om, oi = c2slots.orig_map(s, asm, ins)
     region = oi.get("region", {})
     om = {i: v for i, v in om.items() if region.get(i) != 1 and not s["elems"][i].get("param")}
-    cand = [(f, k, r) for f, k, r, note in derive_colours(s, om, fname, (2, 4, 8, 16), dllname64, up=True)]
+    cand = [(f, k, r) for f, k, r, note in derive_colours(s, om, fname, (2, 4, 8, 16), dllname64, up=True) if k != "skip"]
     notes = ["%s %s" % (k, r) for _, k, r in cand]
     if not cand:
         return [], sdirs, m0, 0, ["no local colour of ours sits elsewhere in the original's order or alignment"]
@@ -2254,6 +2365,10 @@ def main64(argv):
 
 
 def main(argv):
+    try:                        # one line at a time even into a file or pipe: a derive runs 3..25 minutes (M&B 0x5213d0)
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
     if argv[:1] == ["--hookchk"]:
         bad = 0
         for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00"]:
@@ -2370,6 +2485,9 @@ def main(argv):
             if dk:
                 print("# colour directives derived from %s (the original's base per local colour, from its members)" %
                       a.asm_vs)
+            for d in [d for d in dk if d[1] == "skip"]:
+                print("#   skip %s" % d[2])
+            dk = [d for d in dk if d[1] != "skip"]
             for f, k, rest, note in dk:
                 kdirs.append((f, k, rest))
                 der["colour"].append(kdirs[-1])
@@ -2400,17 +2518,25 @@ def main(argv):
         derived, srcs = regmap_wants(src, a.func, a.asm_vs, asm_func, cl, keep)
         colour = {r["name"] for r in fn0["rows"]}
         print("# directives derived from %s (regmap: the original's register per value)" % a.asm_vs)
-        given = {d[1] for d in dirs}                   # a second round keeps the given directive for a value
-        for var, reg, note in derived:
+        given = {d[1].partition("#")[0] for d in dirs}  # a second round keeps the given directive for a value
+        for var, reg, note, fr in derived:
+            m = re.fullmatch(r"k(\d+)", var)
+            if m and var not in colour and "imm" + m.group(1) in colour:
+                var = "imm" + m.group(1)               # a constant: the IL's k<N> is regs' (and the DLL's) imm<N>
             if var in given:
                 continue
             if reg and var in colour:
-                dirs.append((fname, var, reg))
-                der["reg"].append(dirs[-1])
-                print("#   reg %s %s %s%s" % (fname, var, reg, ("   (" + note + ")") if note else ""))
+                names, why = reg_targets(fn0, var, fr)
+                if not names:
+                    print("#   skip %s -> %s: %s" % (var, reg, why))
+                for nm in names:
+                    dirs.append((fname, nm, reg))
+                    der["reg"].append(dirs[-1])
+                    print("#   reg %s %s %s%s" % (fname, nm, reg, ("   (" + "; ".join(x for x in (note, why) if x) + ")")
+                                                   if note or why else ""))
             else:
                 why = note if not reg else "not a Color web: %s" % (
-                    srcs.get(var) or srcs.get("_" + var) or "no regs row").replace("%s", var)
+                    srcs.get(var) or srcs.get("_" + var) or not_reached(fn0, var)).replace("%s", var)
                 print("#   skip %s%s: %s" % (var, " -> " + reg if reg else "", why))
     if "scratch" in derive:                       # on a compile with the registers and slots above forced
         if not c2trace.force_point("scratch"):
@@ -2427,6 +2553,7 @@ def main(argv):
             cdirs.append((f, t, r))
             der["scratch"].append(cdirs[-1])
             print("#   scratch %s %s %s   (%s)" % (f, t, r, note))
+    dags = {}
     if "order" in derive:                         # on a compile with the registers, slots, scratch picks forced
         if not c2trace.force_point("sched"):
             sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" %
@@ -2435,6 +2562,7 @@ def main(argv):
                               ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
                               ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) + colour_lines(kdirs) +
                               swap_lines(xdirs))
+        dags = {x[0]: x[5] for x in regs_}           # for the report: dagdiff of a region refused not-ready
         dd = derive_orders(regs_, fname)
         nl = sum(1 for x in regs_ if x[3] is None)
         print("# order directives derived from %s (schedwant: the original's issue order per region; %d regions, %d "
@@ -2544,7 +2672,7 @@ def main(argv):
         if "# c2force schedpoint" not in log1 or "# c2force schedpoint -1" in log1:
             sys.exit("c2force: the traced c2trace.dll did not set up the schedule points (old DLL? `c2trace.py install`)")
         oev, picks = order_log(log1)
-        counts.update(report_orders(odirs, len(dirs) + len(sdirs) + len(cdirs), oev, echo, picks, fname, dead))
+        counts.update(report_orders(odirs, len(dirs) + len(sdirs) + len(cdirs), oev, echo, picks, fname, dead, dags))
     if kdirs:                                       # colour order / width: after the order lines
         if "# c2force colourpoint" not in log1 or "# c2force colourpoint -1" in log1:
             sys.exit("c2force: the traced c2trace.dll did not set up the colour point (old DLL? `c2trace.py install`)")
@@ -2605,6 +2733,14 @@ def main(argv):
                     f.writelines(x + "\n" for x in short)
                 print("# minimized: %d -> %d directive(s), written to %s" % (len(lines), len(short), a.write_directives))
         else:
+            pads, other = pad_diffs(L1, orig)
+            for off, na, nb in pads:
+                print("# pad/alignment difference at +0x%x: ours %s, the original %s" % (
+                    off, "%d byte(s) of padding" % na if na else "no pad", "%d byte(s)" % nb if nb else "none"))
+            if pads and not other:
+                print("# oracle: the forced code is the original's but for the padding above (bdiff %d counts it and "
+                      "the offsets it moves): an alignment difference (a loop or label alignment; docs/c2/layout.md), "
+                      "not one of these choices" % b1_)
             print("# oracle: still %d from the original with the %s forced: there is a difference besides "
                   "these choices (or a choice not forced / refused). Where the forced listing differs:" % (b1_, what))
             show_diff(L1, orig)

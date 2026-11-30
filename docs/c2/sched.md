@@ -195,7 +195,12 @@ store-to-store edges with the region's other pointer stores: rule 4a's spellings
 0x00598db0: the original issues the row pointer load before the copy's two loads; `unalias` of both loads is the
 answer, and the copy from the parameters (`k2.instanceID = a0; ..; row = k2`, not from the address-taken `key`) is a
 byte match. When no perturbation helps, the pre-schedule order differs (an operand sort, statement order, or for
-reloads the allocator's insertion order; equal priorities fall back to it).
+reloads the allocator's insertion order; equal priorities fall back to it), or the region has another instruction
+count than the original's: before the search schedwant prints `region has N fewer/more instructions than the
+original's window (ours A, the original's B, between the aligned instructions at its ends; check icount)` when the
+stretch of our listing between the instructions aligned at the region's ends holds another number of instructions
+than the original's stretch (M&B 0x43bdb0 region 23: 1 fewer, the original's dead `fst [esp+0x3c]` that our cl
+drops). No reordering gives such a region the original's code; icount names the instruction.
 
 Since 2026-11-22 the region is placed through our listing (each tuple's offset at @Encode@4, matched to the
 original around where the two listings align), the replay runs cycle by cycle with the unit / busy / est model of

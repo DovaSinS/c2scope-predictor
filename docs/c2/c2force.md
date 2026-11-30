@@ -85,7 +85,11 @@ reg  ?f@@YAHH@Z   k#2   ebx       # #k: only VAR's k-th colouring (a split value
 
 VAR is the `regs` row name: the symbol's name without one leading `_`, else `t<key>` (temp), `local<key>`,
 `param<key>`, `imm<key>` (c2regs.parse; the DLL computes the same name from the GLOBREG's symbol). REG is
-eax..edi or xmm0..xmm7. The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
+eax..edi or xmm0..xmm7. **`VAR` alone hits every web of that name; `VAR#k` picks one** (the k-th ChoosePhysReg call
+for that name, in pop order: the k-th row of `regs` with a register in its `->` column). Two webs share a name more
+often than it seems: a variable declared in two scopes, a split variable's pieces, and every constant (`imm0`: the
+regs rows of all constant candidates carry key 0). M&B 0x4c25e0 has two webs named `a`: `reg a edx` moves both
+(aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10). The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
 file's text.
 
 Each sighting is a comment line in the trace log (the event parsers skip `#` lines):
@@ -172,7 +176,7 @@ scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spor
   15.00 (the stack mapping); a regmap WANTS row for such a value is listed as skipped with its phase.
 - `--asm-vs` without directives takes regmap's single-register WANTS rows and does not iterate: a forced choice can
   move other values (00700ff0), and a second round (regmap on the forced compile) is not run.
-- Directives are keyed by name; a name shared by several webs applies to each (use `#k`).
+- Directives are keyed by name; a name shared by several webs applies to each (use `#k`; the derive does, below).
 - Forcing changes only the choice: priorities, splits and spills were decided before, so a forced compile can be a
   state no stock compile reaches (correct code, as the run checks show, but not proof of a source).
 
@@ -362,7 +366,37 @@ the original (`orig_map`: the original's offset per element, in our coordinates;
 picks from c2scratch (`orig_regs`: the original's register at each pick's aligned instruction), and issue orders from
 schedwant (the original's order per region, placed through our listing; the chain is the wanted order without the
 unchanged ends). It prints every derived directive (the file to keep beside the source) and scores the forced
-listing against the original.
+listing against the original. Its output is line-buffered, so a run redirected to a file shows each phase as it
+ends (an M&B derive takes 3 to 25 minutes). Where the time goes on a large unit: the swap derive (opsites' bundle,
+first) traces every function of the unit, since the pass-2 operand sorts and the function's entry event are logged
+before the DLL's function filter names the function; on M&B 0x4caa40 (poly_mesh_edge_face_ops.cpp) that compile
+and its 100 MB log are 479 of 721 s, on 0x4daa10 514 of 631 s. A row without commutative-operand differences can
+leave it out: `--derive reg,slot,colour,scratch,order,fpreg`. Repeated forced compiles of one directive set are
+ccache hits (a second derive of a row takes seconds).
+
+**Names the derive writes, and what its report says.**
+
+- `reg VAR#k REG` when the regs report has more than one coloured web named VAR: one line per colouring k that has
+  the register the original's code moves VAR from (the note says `2 webs named a coloured (edi ecx): the #2 with
+  ecx`); `reg VAR REG` only for a name with one coloured web. Slot and colour lines use `@IDX` for an element whose
+  listing name would also match another element (the DLL refuses an ambiguous name); scratch lines are `tN#k` for a
+  temp picked more than once.
+- A constant: regmap's IL name `k<N>` is the regs row (and DLL) name `imm<N>`, so the line is derived as `reg imm0
+  REG` and the forced compile reports c2's own verdict (M&B 0x4daa10: `REFUSED ... byte`, the zero is a byte web,
+  stored through NodeA(char)'s f188) instead of `skip k0 ... no regs row`. A value with no coloured web says why
+  (`imm0 has 5 web(s), none coloured (spill/defer)`), as a not-reached line does.
+- `#   skip cwidth VAR N: not derived, N is above the function's alignment cap C`: the DLL would refuse it `align`
+  (M&B 0x52b5c0 `_this$ 8`, 0x4b5c30 `_total$ 8`; the cap is FUNC's, 4 when it is 0).
+- An order chain with a pair refused `not-ready` is followed by schedwant's `--dagdiff` of that region (from the
+  derive's own sched compile, no extra compile): `DAG diff: N edges of ours, ..., K block it (memory: M)`, one
+  `BLOCKS cut:X>Y` line per edge (memory edges first) with both nodes' text, and whether cutting them gives the
+  original's order. The `cut:X>Y` names are schedwant's levers (sched.md "The DAG diff").
+- `# pad/alignment difference at +0xOFF: ours N byte(s) of padding, the original none` (or the other way round, or
+  two lengths) for each alignment pad (npad, `lea r, [r]`, `nop`) one side has before an instruction the other side
+  has without it, from an alignment of both listings with the pads taken out. When the pads are the only difference
+  left, `# oracle: the forced code is the original's but for the padding above`: a loop or label alignment
+  (layout.md), which no directive changes. M&B 0x40dc50: `npad 1` at +0x2cf, before the loop's tail label, is the 1
+  byte of its aligned 8.
 
 **Derived kinds that make it worse are left out.** Before the forced compile, the derived directives are checked
 against leaving each kind out, downstream first (order, scratch, slot, reg: leaving out a later kind never
@@ -824,7 +858,10 @@ original's, c2slots traces the register-forced compile and `orig_map` reads the 
 homes 8 + 8i, locals packed = key + body depth - A; its info now carries each element's region, so a home and a packed
 8 are told apart); every element the original has elsewhere with a majority of the votes becomes a candidate (`pI`
 for a home, the packed offset for a local; a split vote, an original home that is none of ours, or a negative packed
-offset is printed and not derived). The candidates are tried as the register search tries its moves: all at once,
+offset is printed and not derived). A candidate is named as the DLL matches it (dllname64: the stem `x$` for the
+listing's block local `x$1`, `@IDX` for a shared stem; before 2026-11-29 the listing's `x$1` was passed and refused
+`missing`, so a block local's move was never kept: a probe with one, `x$1` from p2 to p3, edits 5 -> 0;
+slots64.cpp has no block local). The candidates are tried as the register search tries its moves: all at once,
 then each alone on top of the ones kept, the closest kept while it gets closer; a trial whose frame differs in size
 (above) does not count. The budget is what `--max-compiles` leaves after the registers. `--write-directives` writes
 the reg and slot lines; the dropped ones stay as comments.

@@ -83,7 +83,8 @@ original. Results so far: Spore (15.00) 15 functions, the x64 game (17.00) 57, M
 
 Directives (`C2FORCE` file; `--force KIND:...` on the command line):
 
-    reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name; #k: k-th piece)
+    reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name). VAR alone
+                                    # hits every web of that name; #k picks one (the k-th coloured web or piece)
     scratch FUNC tN[#k] REG [keep]  # x86 RegAssign's eax/ecx/edx pick for temp tN (keep: leave the rotation cursor)
     slot    FUNC VAR OFF            # frame element VAR at OFF, inside the frame c2 already built (x64: OFF pI =
                                     # parameter home I, or a packed local offset)
@@ -118,8 +119,11 @@ Workflow:
    - drop the registers: `--derive scratch,order` (Spore 00957710 went from 30 to 103 differing bytes with them);
    - the report's `# WARNING: the derived <kind> directive(s) made the forced code worse` names lines it left out
      (scored by bdiff / rdiff, aligned measures); a mislocated order chain is the usual one;
-   - an `order` refused `not-ready`: `schedwant.py ... --dagdiff` lists the edges of the region that block the
-     original's order (memory edges first) and says whether cutting them gives it;
+   - an `order` refused `not-ready`: the report prints that region's `schedwant --dagdiff` under the chain (the
+     edges that block the original's order, `cut:X>Y`, memory edges first, and whether cutting them gives it);
+   - two webs of one name (two scopes, a split, every constant is `imm0`): `reg VAR REG` moves them all, `VAR#k` one;
+     the derive writes `#k` itself, a hand-written line needs it (M&B 0x4c25e0 `reg a#2 edx`: aligned 21 -> 10);
+   - `# pad/alignment difference at +X`: a loop or label pad one side has (npad); no directive changes it;
    - write directives by hand from `c2sched.py --log K/sched/c2trace.log --all` (region, lex, temps) and
      `c2trace.py scratch`; the derive misses pairs that no chain names (Spore 00bff010 needed `order 0 12 < 13` added).
 5. Try to remove each directive with a real source edit before recording: `schedwant` levers for `order` (a store

@@ -1205,7 +1205,7 @@ def main(argv):
     if a.log:
         if a.raw:
             ap.error("--raw needs a compile (SRC)")
-        rc, out, log = 0, "", open(a.log, errors="replace").read()
+        rc, out, log = 0, "", regs_log(a.log, hooks_)
     else:
         img, hooks, rc, out, log = c2trace.run_trace(a.src, hooks_, a.cl, keep=a.keep)
     if a.pieces and c2trace.c2build.name() != c2trace.c2build.DEFAULT and "# gdump 1" not in log[:4096]:
@@ -1242,6 +1242,74 @@ def main(argv):
         for fn in funcs:
             print(blocks(fn, int(lo), int(hi or lo), a.npass or 1))
     return rc
+
+
+def _cfg_hooks(cfg):
+    """[(rva, e specs, x specs)] per hook number of a c2trace.cfg."""
+    out, cur = [], None
+    for ln in open(cfg, errors="replace"):
+        f = ln.split()
+        if not f:
+            continue
+        if f[0] == "hook" and len(f) >= 3:
+            cur = (int(f[2], 16), [], [])
+            while len(out) <= int(f[1]):
+                out.append(None)
+            out[int(f[1])] = cur
+        elif f[0] in ("e", "x") and cur is not None and len(f) == 2:
+            cur[1 if f[0] == "e" else 2].append(f[1])
+        elif f[0] not in ("i", "e", "x"):
+            cur = None
+    return out
+
+
+def regs_log(path, hooks):
+    """A kept c2trace.log read as a `regs` compile's log: the event lines' hook numbers renumbered to `hooks`' (the
+    HOOKS of this run), from the c2trace.cfg beside the log, and the events of other hooks left out. A log kept by
+    another tool (c2force's regmap / scratch / sched compiles, which put c2scratch's hooks first) numbers its hooks
+    otherwise, and parse read the wrong events (a TypeError in _bits, a ValueError on unpack). A hook matches when
+    it sits at the same address with the same entry and exit specs; the function hook (0) also when its specs are a
+    prefix of ours (regmap's Color hook names the function only). No cfg beside the log: read as it is."""
+    log = open(path, errors="replace").read()
+    cfg = os.path.join(os.path.dirname(os.path.abspath(path)), "c2trace.cfg")
+    if not os.path.exists(cfg):
+        return log
+    theirs = _cfg_hooks(cfg)
+    img = c2trace.Image("c2")
+    ours = []
+    for h in hooks:
+        try:
+            p = c2trace.parse_hook(img, h)
+            ours.append((p["va"] - img.base, p["e"], p["x"]))
+        except SystemExit:
+            ours.append(None)
+    remap = {}
+    for k, t in enumerate(theirs):
+        if t is None:
+            continue
+        for j, o in enumerate(ours):
+            if o is not None and o[0] == t[0] and (o[1:] == t[1:] or (j == 0 and o[1][:len(t[1])] == t[1])):
+                remap[k] = j
+                break
+    if all(remap.get(k) == k for k in range(len(ours))) and len(theirs) == len(ours):
+        return log
+    if 0 not in remap.values():
+        sys.exit("c2regs: %s: none of its hooks is regs' function hook (Color's entry): not a register-allocation "
+                 "trace (%s)" % (path, cfg))
+    out = []
+    for ln in log.splitlines(True):
+        if ln[:2] in ("E ", "X ") and "|" in ln:
+            f = ln.split(None, 4)
+            if len(f) >= 4 and f[3].isdigit():
+                j = remap.get(int(f[3]))
+                if j is None:
+                    continue
+                f[3] = str(j)
+                ln = " ".join(f[:4]) + (" " + f[4] if len(f) > 4 else "\n")
+        out.append(ln)
+    sys.stderr.write("c2regs: %s: %d of its %d hooks are regs hooks (renumbered from %s)\n" % (
+        path, len(remap), sum(t is not None for t in theirs), os.path.basename(cfg)))
+    return "".join(out)
 
 
 def _add_x87(a, funcs):

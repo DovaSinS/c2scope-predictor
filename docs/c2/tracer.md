@@ -1768,7 +1768,11 @@ With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run 
   c2regs.parse as a whole 9.0 s -> 5.2 s (its own loop is the rest).
 - `c2trace.py regs --log KEEP/c2trace.log [--func F] [--pieces] --export PATH [--export-only]` reads a kept log (an
   earlier `regs --keep DIR` with the same build and `--pieces`) instead of compiling: the report and the snapshots as
-  before, without the x87 key (that needs a second compile). With `--export-only` and the build, it runs
+  before, without the x87 key (that needs a second compile). A log another tool kept (c2force's `regmap/`,
+  `scratch/`: c2scratch's hooks first, regs' after them) is read through the c2trace.cfg beside it: each of its
+  hooks that sits where a regs hook does, with the same specs, is renumbered to that hook, the other hooks' events
+  are left out (before, such a log crashed parse: a TypeError in `_bits`, a ValueError on unpack). The Rust path
+  (`--export-only` with c2scope built) reads the log as it is. With `--export-only` and the build, it runs
   `c2scope trace regs LOG --export PATH --c2 BUILD [--func F] [--pieces]`: c2regs.parse and c2regs.export in Rust,
   the same files byte for byte (`json.dump(indent=0)` text, key order and all) and the same `# exported` lines.
 - `tests/trace_rs_diff.py` checks both on every kept log under work/ (a log is a regs log when its c2trace.cfg lists
