@@ -119,6 +119,11 @@ def c2force_slot_tests():
     check("c2force slots swap: a and b (live together) swap slots as one layout, run equal; a alone refused overlap",
           (_slots(out), bool(_re.search(r"outputs EQUAL", out)), _slots(one)),
           ({"a=-4": "applied", "b=-8": "applied"}, True, {"a=-4": "REFUSED overlap"}))
+    out = _c2force(src, "--func", "swap", "--force", "sswap:a,b", "--run", drv)
+    m = _re.search(r"^# sswap a b: slot (\S+) (-?\d+), slot (\S+) (-?\d+)$", out, _re.M)
+    check("c2force slots sswap a,b: the pair as two slot lines (each at the other's offset), both applied, run equal",
+          (bool(m) and m.group(2) != m.group(4), bool(_re.search(r"^# 2 applied$", out, _re.M)),
+           bool(_re.search(r"outputs EQUAL", out))), (True, True, True))
 
 
 c2force_slot_tests()
@@ -424,3 +429,82 @@ def c2force_x87_tests():
 
 
 c2force_x87_tests()
+
+
+def _spills(out):
+    """{VAR: 'applied' / 'same' / 'PARTLY' / 'not reached'} from c2force's spill lines."""
+    d = {}
+    for m in _re.finditer(r"^  spill (\S+)\s+(applied|PARTLY|not reached)(.*)$", out, _re.M):
+        d[m.group(1)] = "same" if "already in memory" in m.group(3) else m.group(2)
+    return d
+
+
+def c2force_spill_tests():
+    """`spill FUNC VAR` (docs/c2/c2force.md "Spill"; tests/data/c2force/spill.c, spilldrv.c): a value Color would give
+    a register kept in memory by c2's own path for a web not worth one (all four builds); applied cases run equal."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force spill (3 checks)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("spill") if _c2b.table() is not None else True):
+        skip("c2force spill (3 checks)", "no spill decision point in this build's table (force.spill)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "spill.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "spilldrv.c")
+    out = _c2force(src, "--func", "walk", "--force", "spill:p", "--force", "spill:zz", "--run", drv)
+    check("c2force spill walk: p (a callee-saved register across the calls) in memory, every use reads its home; zz "
+          "not reached; run equal",
+          (_spills(out), bool(_re.search(r"^  spill p .*forced: spill/defer", out, _re.M)),
+           bool(_re.search(r"outputs EQUAL", out))),
+          ({"p": "applied", "zz": "not reached"}, True, True))
+    out = _c2force(src, "--func", "span", "--force", "spill:lo", "--force", "spill:hi", "--run", drv)
+    check("c2force spill span: lo and hi (one loop, no call) in memory; run equal",
+          (_spills(out), bool(_re.search(r"outputs EQUAL", out))), ({"lo": "applied", "hi": "applied"}, True))
+    import tempfile as _tf
+    k = _tf.mkdtemp(prefix="c2force_spill_")
+    _c2force(src, "--func", "walk", "--force", "spill:p", "--keep", k)
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    import capstone as _cs, coff as _coff
+    secs, syms, _ = _coff.parse_coff(os.path.join(k, "forced", "spill.obj"))
+    si, off = syms["_walk"]
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
+    orig = os.path.join(k, "orig_walk.s")
+    with open(orig, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    out = _c2force(src, "--func", "walk", "--asm-vs", orig, "--derive", "spill")
+    check("c2force spill --asm-vs: the derive finds p against the forced walk (bdiff 0)",
+          (_re.findall(r"^#   spill \S+ (\S+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
+          (["p"], True))
+
+
+c2force_spill_tests()
+
+
+def c2force_pad_tests():
+    """`pad FUNC OFF N`, TEST ONLY (docs/c2/c2force.md "pad"): a hole of N bytes below OFF, never an equivalent: the
+    report counts it as `test-only pad`, prints the PAD note instead of the oracle line, and exits 3."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force pad (2 checks)", lacking("regs") or "x86 only")
+        return
+    if not ((_c2b.get("force", {}).get("slot") or {}).get("colour") if _c2b.table() is not None else True):
+        skip("c2force pad (2 checks)", "no colour decision point in this build's table (force.slot.colour)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "colours.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "colourdrv.c")
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "three", "--force",
+                 "pad:-8=4", "--run", drv], capture_output=True, text=True, cwd=HERE)
+    out = r.stdout + r.stderr
+    check("c2force pad three: 4 bytes below c (-8): b -12 -> -16, the hole is test-only (rc 3, PAD note, counted "
+          "`test-only pad`), run equal",
+          (r.returncode, _moved(out), "PAD (TEST ONLY)" in out, bool(_re.search(r"^# 1 test-only pad$", out, _re.M)),
+           bool(_re.search(r"outputs EQUAL", out))), (3, "_b$ -12->-16", True, True, True))
+    out = _c2force(src, "--func", "three", "--force", "pad:-8=4", "--", "/Oy-")
+    out2 = _c2force(src, "--func", "three", "--force", "pad:-200=4")
+    check("c2force pad three /Oy- (EBP frame): the colour at -8 (c) grows at its bottom, a -12 -> -16; OFF below every "
+          "colour refused noboundary", (_moved(out), bool(_re.search(r"^  pad -200 +4 +REFUSED  noboundary", out2, _re.M))),
+          ("_a$ -12->-16", True))
+
+
+c2force_pad_tests()

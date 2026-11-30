@@ -699,6 +699,10 @@
    "nparams": "51255af4",
    "step": "ebp-20"
   },
+  "spill": {
+   "at": "51063b42",
+   "web": "eax"
+  },
   "swap": {
    "at": "51103977",
    "tup": "ebx",

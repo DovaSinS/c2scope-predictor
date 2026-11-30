@@ -100,6 +100,9 @@ FORCE14["sched"] = {"pick": "10c72378", "region": "10c720f6", "ready": "10d0fb78
 # the node is), before `call OptHashNode`; 14.00 joins the unsorted path there, so `pre` (the sort path's `push
 # comparator`) marks a sort: 10bb6637 / 10bb6628 (node in ebp).
 FORCE14["swap"] = {"at": "10bb6637", "tup": "ebp", "pre": "10bb6628", "fpcls": "5000"}
+# c2force spill: SpillObvious' look at one web (`mov edx, [gr+0x24]; cmp edx, 2`, gr in `web`), after Spillcosts
+# computed its benefit and before the nrefs test. 14.00: 10b115b2.
+FORCE14["spill"] = {"at": "10b115b2", "web": "eax"}
 # c2force scratch picks: RegAssign's preference test (regalloc.md 6.3), `tmp` / `leaf` where the temp's SYM and the
 # operand leaf are there; the globals force_scratch reads. 14.00: 10bda895 (`mov eax, [ebp+0x30]`).
 FORCE14["scratch"] = {"at": "10bda895", "tmp": "ebp", "leaf": "s10", "regmap": "10d0fd10", "regavail": "10d0f9f0",
@@ -836,6 +839,7 @@ static void fcload(char *line, int n);        /* c2force scratch picks, below */
 static void fkload(char *line, int n);        /* c2force colour order / width, below */
 static void fwload(char *line, int n);        /* c2force operand swaps (T35 M3a), below */
 static void ffload(char *line, int n);        /* c2force x87 stack or memory (T35 M3b), below */
+static void fbload(char *line, int n);        /* c2force spill, below */
 static void fload(void) {
     char path[MAX_PATH], line[512], fn[256], var[80], rg[16], kw[16];
     FILE *fp;
@@ -847,11 +851,12 @@ static void fload(void) {
         FDir *d;
         if (sscanf(line, "%15s", kw) != 1 || kw[0] == '#') continue;
         if (!strcmp(kw, "slot")) { fsload(line, nfdir); nfdir++; continue; }   /* T32 M2 */
-        if (!strcmp(kw, "corder") || !strcmp(kw, "cwidth")) { fkload(line, nfdir); nfdir++; continue; }   /* colours */
+        if (!strcmp(kw, "corder") || !strcmp(kw, "cwidth") || !strcmp(kw, "pad")) { fkload(line, nfdir); nfdir++; continue; }   /* colours; pad: test only */
         if (!strcmp(kw, "order")) { foload(line, nfdir); nfdir++; continue; }  /* T32 M4 */
         if (!strcmp(kw, "scratch")) { fcload(line, nfdir); nfdir++; continue; }  /* scratch picks */
         if (!strcmp(kw, "swap")) { fwload(line, nfdir); nfdir++; continue; }  /* operand swaps (T35 M3a) */
         if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
+        if (!strcmp(kw, "spill")) { fbload(line, nfdir); nfdir++; continue; }  /* keep a value in memory */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
         h = c && c > line ? c : NULL;             /* '#k' after VAR is not a comment: a comment starts after a blank */
         while (h && !(h > line && (h[-1] == ' ' || h[-1] == '\t'))) h = strchr(h + 1, '#');
@@ -1356,9 +1361,14 @@ static void force_slot(Regs *r, DWORD *stk) {
  *           cap, FUNC+cap or 4, which allotemp would cut it to), param, gs.
  * Both only choose among layouts c2 itself makes (the colour order is the sort's or the creation order; allotemp
  * places any order of colours without overlap; a wider alignment is always valid): the frame size can change by the
- * padding allotemp adds, which the report shows. */
+ * padding allotemp adds, which the report shows.
+ *   pad (TEST ONLY, never an equivalent): VAR's colour is N bytes larger (+8), so allotemp gives it N more bytes: a
+ *           hole of N bytes no element uses, at the colour's top in an ESP frame (its members sit at the base) and
+ *           at its bottom in an EBP frame (members at the top), and every colour allocated after it N bytes further
+ *           from the frame base. A hole is not one of c2's choices; it tests a reading of the original's frame
+ *           ("two bytes nothing names") in one compile. Refused: param, gs, bad (N outside 1..256), x64. */
 #define MAXFK 32
-typedef struct { int n, kind, nv, seen; char func[256]; char var[8][96]; long w; } FKDir;     /* kind 0 corder, 1 cwidth */
+typedef struct { int n, kind, nv, seen; char func[256]; char var[8][96]; long w; } FKDir;     /* kind 0 corder, 1 cwidth, 2 pad */
 static FKDir fkdir[MAXFK]; static int nfkdir;
 static int FKHOOKID = -1, FKHOOK = -1; static DWORD FK_NPAR; static FLoc fkstep;   /* the offset loop's step */
 /* x64 (cl 17.00 StackPack, `fcolour64 <id> <this loc>`): ColorStackElements 100e1da4, the offset loop's first
@@ -1377,14 +1387,14 @@ static void fkload(char *line, int n) {
     if (nfkdir >= MAXFK || sscanf(line, "%15s %255s %511[^\n]", kw, fn, rest) != 3) { out("# c2force %d bad\n", n); return; }
     d = &fkdir[nfkdir];
     memset(d, 0, sizeof *d);
-    d->n = n; strcpy(d->func, fn); d->kind = !strcmp(kw, "cwidth");
+    d->n = n; strcpy(d->func, fn); d->kind = !strcmp(kw, "cwidth") ? 1 : !strcmp(kw, "pad") ? 2 : 0;
     for (p = strtok(rest, " \t<"); p && d->nv < 8; p = strtok(NULL, " \t<")) {
         if (d->kind && d->nv == 1) { char *e; d->w = strtol(p, &e, 0); if (*e) { out("# c2force %d bad\n", n); return; } d->nv++; continue; }
         strncpy(d->var[d->nv++], p, 95);
     }
     if (d->kind ? d->nv != 2 : d->nv < 2) { out("# c2force %d bad\n", n); return; }
     nfkdir++;
-    if (d->kind) out("# c2force %d directive cwidth %s %s %ld\n", n, d->func, d->var[0], d->w);
+    if (d->kind) out("# c2force %d directive %s %s %s %ld\n", n, d->kind == 2 ? "pad" : "cwidth", d->func, d->var[0], d->w);
     else out("# c2force %d directive corder %s %s ..%s\n", n, d->func, d->var[0], d->var[d->nv - 1]);
 }
 static int fkcolour(const char *var, int nel, DWORD n2s, DWORD col, int ncol, char *why, int max) {
@@ -1424,6 +1434,21 @@ static void force_colours(Regs *r, DWORD *stk) {
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         d->seen++;
         why[0] = 0;
+        if (d->kind == 2) {                                     /* pad VAR N (test only) */
+            long sz;
+            int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
+            if (c < 0) { out("# c2force %d refused %s pad %s: %s\n", d->n, fn, d->var[0], why); continue; }
+            sz = (long)rd(col + 0x1c * c + 8);
+            if (FK64) _snprintf(why, sizeof why, "x64 (pad is built for the x86 packer only)");
+            else if (c < npar) _snprintf(why, sizeof why, "param (colour %d is a parameter's home)", c);
+            else if (gs) _snprintf(why, sizeof why, "gs (the function has /GS buffers)");
+            else if (d->w <= 0 || d->w > 256) _snprintf(why, sizeof why, "bad (%ld bytes: want 1..256)", d->w);
+            if (why[0]) { out("# c2force %d refused %s pad %s colour %d size %ld: %s\n", d->n, fn, d->var[0], c, sz, why); continue; }
+            *(DWORD *)(col + 0x1c * c + 8) = (DWORD)(sz + d->w);
+            out("# c2force %d applied %s pad %s colour %d size %ld -> %ld (%s frame; test only)\n", d->n, fn, d->var[0], c,
+                sz, sz + d->w, ebpf ? "ebp" : "esp");
+            continue;
+        }
         if (d->kind == 1) {                                     /* cwidth VAR N */
             long a, cap, sz;
             int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
@@ -1967,6 +1992,50 @@ static void force_fpreg(Regs *r, DWORD *stk) {
     }
 }
 
+/* c2force spill (docs/c2/c2force.md "Spill"): keep a named value in memory. Color (regalloc.md 3.5, 3.6) gives a web
+ * no register when its benefit (+0x40, Spillcosts' weighted savings) is not positive: SpillObvious spills a web of
+ * fewer than 2 references at once, and the pop sends any other one to SpillOrDefer, which defers it, then spills it
+ * (Spill: every reference reads the home) or, for a web over several blocks with enterloads, cuts it into one-block
+ * pieces, which Spillcosts / SpillObvious see as new webs and the same rule spills. The directive `spill FUNC VAR`
+ * sets the benefit of every web named VAR (its pieces too) as SpillObvious looks at it, right after Spillcosts
+ * computed it, to FBBEN: below any load cost, so RestrictToReg's pin test (load cost + benefit > 0) fails too, and
+ * every later step is c2's own for a web not worth a register. Memory is always a correct place for a value (every
+ * spilled web has its home), so nothing is refused here; c2force reports from the forced compile's regs rows whether
+ * every piece ended in memory. The point is SpillObvious' `mov edx, [gr+0x24]` (nrefs), gr in a register. The cfg:
+ *     fsp <hook id> <web loc> */
+#define MAXFB 64
+#define FBBEN (-0x1000000)
+typedef struct { int n; char func[256]; char var[80]; } FBDir;
+static FBDir fbdir[MAXFB]; static int nfbdir;
+static int FBHOOKID = -1, FBHOOK = -1;
+static FLoc fbweb;
+static void fbload(char *line, int n) {           /* spill FUNC VAR */
+    char fn[256], var[80], *h; FBDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    if (nfbdir >= MAXFB || sscanf(line, "spill %255s %79s", fn, var) != 2) { out("# c2force %d bad\n", n); return; }
+    d = &fbdir[nfbdir++];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn); strcpy(d->var, var);
+    out("# c2force %d directive spill %s %s\n", n, d->func, d->var);
+}
+static void force_spill(Regs *r, DWORD *stk) {
+    char fn[1024], nm[80]; int i; DWORD gr; int be;
+    if (!nfbdir || !fcurname(fn, sizeof fn)) return;
+    gr = *flocp(&fbweb, r, stk);
+    if (!gr) return;
+    fgrname(gr, nm, sizeof nm);
+    for (i = 0; i < nfbdir; i++) {
+        FBDir *d = &fbdir[i];
+        if (strcmp(d->var, nm) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        be = (int)rd(gr + 0x40);
+        *(DWORD *)(gr + 0x40) = (DWORD)FBBEN;
+        out("# c2force %d spill %s %s gr %x web %x nrefs %d benefit %d -> %d\n", d->n, fn, nm, gr, rd(gr + 0x1c),
+            (int)rd(gr + 0x24), be, FBBEN);
+        break;
+    }
+}
+
 /* c2force scratch picks (ticket T32, docs/c2/c2force.md "Scratch"): RegAssign's register for a named tmpreg (regalloc.md
  * section 6), as an oracle. Directive `scratch FUNC tN[#k] REG [keep]`: temp tN (SYM+0x1c; #k: its k-th pick) gets REG.
  * The point is RegAssign's preference test (after the preference is derived, before the cursor is read): REG becomes
@@ -2082,6 +2151,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
     if (i == FWPRE) { fwmark = 1; return; }
     if (i == FFHOOK) { force_fpreg(r, stk); return; }  /* c2force x87 stack or memory (T35 M3b) */
+    if (i == FBHOOK) { force_spill(r, stk); if (!h->ne && !h->exitp) return; }  /* c2force spill (a traced probe there logs too) */
     for (k = 0; k < MAXDEPTH; k++)    /* this thread's frames abandoned by longjmp */
         if (frames[k].tid == tid && frames[k].esp <= esp0) { frames[k].tid = 0; tdep[me]--; }
     depth = tdep[me];
@@ -2297,6 +2367,9 @@ static void install(BYTE *base) {
         } else if (!strcmp(a, "ffp")) {            /* c2force x87 stack or memory (T35 M3b) */
             char l1[32];
             if (!(sscanf(line, "ffp %d %31s", &FFHOOKID, l1) == 2 && floc(l1, &ffweb))) FFHOOKID = -1;
+        } else if (!strcmp(a, "fsp")) {            /* c2force spill: SpillObvious' look at one web */
+            char l1[32];
+            if (!(sscanf(line, "fsp %d %31s", &FBHOOKID, l1) == 2 && floc(l1, &fbweb))) FBHOOKID = -1;
         } else if (!strcmp(a, "fsched2")) {        /* c2force schedule, x87 picks (T35 M3c): SchmdBadForFPSch, units */
             unsigned long v[4], bz; char lu[32], l1[32], l2[32]; int kind;
             if (sscanf(line, "fsched2 %lx %d %lx %lx %31s %lx %31s %31s", &v[0], &kind, &v[1], &v[2], lu, &bz, l1, l2) == 8) {
@@ -2368,6 +2441,10 @@ static void install(BYTE *base) {
     if (FFHOOKID >= 0) {                                /* c2force x87 stack or memory (T35 M3b) */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FFHOOKID) FFHOOK = i;
         out("# c2force fppoint %d\n", FFHOOK);
+    }
+    if (FBHOOKID >= 0) {                                /* c2force spill */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FBHOOKID) FBHOOK = i;
+        out("# c2force spillpoint %d\n", FBHOOK);
     }
     if (FWHOOKID >= 0) {                                /* c2force operand swaps (T35 M3a) */
         for (i = 0; i < nhooks; i++) { if (hooks[i].id == FWHOOKID) FWHOOK = i; if (hooks[i].id == FWPREID) FWPRE = i; }
@@ -2836,6 +2913,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None):
                 f.write("fcolour %d %s %s\n" % (k, h["fcolour"]["nparams"], h["fcolour"]["step"]))
             if h.get("ffp"):                    # c2force x87 stack or memory (T35 M3b): where the web is
                 f.write("ffp %d %s\n" % (k, h["ffp"]["web"]))
+            if h.get("fsp"):                    # c2force spill: where SpillObvious holds the web
+                f.write("fsp %d %s\n" % (k, h["fsp"]["web"]))
             if h.get("fswap"):                  # c2force operand swaps (T35 M3a): where the sorted node is
                 f.write("fswap %d %s %d %s\n" % (k, h["fswap"]["tup"], k + 1 if h["fswap"].get("pre") else -1,
                                                 h["fswap"].get("fpcls", "4000")))
@@ -2994,6 +3073,18 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
             xh = parse_hook(img, xp["at"])
             xh["ffp"] = xp
             fhooks = fhooks + [xh]
+        bp = force_point("spill")       # spill: SpillObvious' look at one web, after Spillcosts gave its benefit
+        if bp:
+            same = [h for h in hooks if h.get("va") == int(bp["at"], 16)]
+            if same:                    # a traced probe at the point itself (regs' SpillObvious event): it does both
+                same[0]["fsp"] = bp     # (the DLL forces first, then logs the event)
+            elif [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(bp["at"], 16)) < 7]:
+                print("c2force: the spill point %s overlaps a traced hook; spill directives are off in this compile"
+                      % bp["at"], file=sys.stderr)
+            else:
+                bh = parse_hook(img, bp["at"])
+                bh["fsp"] = bp
+                fhooks = fhooks + [bh]
         wp = force_point("swap")        # T35 M3a: the operand sort's return (OptLeftWeightTree)
         if wp:
             lo = int(wp["at"], 16)

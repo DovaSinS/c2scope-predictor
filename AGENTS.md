@@ -87,7 +87,12 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # hits every web of that name; #k picks one (the k-th coloured web or piece)
     scratch FUNC tN[#k] REG [keep]  # x86 RegAssign's eax/ecx/edx pick for temp tN (keep: leave the rotation cursor)
     slot    FUNC VAR OFF            # frame element VAR at OFF, inside the frame c2 already built (x64: OFF pI =
-                                    # parameter home I, or a packed local offset)
+                                    # parameter home I, or a packed local offset); all slot lines of a function are
+                                    # one layout, so two live elements can trade slots
+    sswap   FUNC A B                # x86: A and B trade slots (the two slot lines, checked as one layout)
+    spill   FUNC VAR                # x86: VAR stays in memory (every use reads its home): Color's own path for a
+                                    # value not worth a register; a value the original keeps in a register only part
+                                    # of the time is a split, which this does not choose
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
                                     # (x87 nodes too: c2's FP stack order and SchmdBadForFPSch are re-checked)
     swap    FUNC K                  # x86: the K-th commutative operand sort (OptLeftWeightTree; add, mul, and, or,
@@ -99,6 +104,8 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # x64: local colours only, a frame size change is refused `frame`)
     cwidth  FUNC VAR N              # frame: VAR's colour aligned to N, its size rounded up to N (13.10: a 1-byte
                                     # colour at +3 of its dword where the original has +0; x64: a char's colour)
+    pad     FUNC OFF N              # TEST ONLY: an N-byte hole below frame offset OFF, to test a reading of the
+                                    # original's frame. Never an equivalent: counted `test-only pad`, exit status 3
 
 Workflow:
 
@@ -119,6 +126,10 @@ Workflow:
    - drop the registers: `--derive scratch,order` (Spore 00957710 went from 30 to 103 differing bytes with them);
    - the report's `# WARNING: the derived <kind> directive(s) made the forced code worse` names lines it left out
      (scored by bdiff / rdiff, aligned measures); a mislocated order chain is the usual one;
+   - slot lines each refused `overlap` by the element in the wanted slot: the derive adds that element's partner
+     line (the two trade slots, `(pair: ...)`); by hand, `sswap FUNC A B`;
+   - the original keeps a value in memory where ours has a register (`mov ecx, [esp+N]` against `mov ecx, edi`):
+     the derive searches `spill` lines (kind `spill`, last);
    - an `order` refused `not-ready`: the report prints that region's `schedwant --dagdiff` under the chain (the
      edges that block the original's order, `cut:X>Y`, memory edges first, and whether cutting them gives it);
    - two webs of one name (two scopes, a split, every constant is `imm0`): `reg VAR REG` moves them all, `VAR#k` one;
@@ -148,7 +159,8 @@ yours, and none of them is guaranteed to find one):
 | SIB base/index order, which operand a two-address op overwrites | the source's operand order (`a + b` vs `b + a`, `x ^= y` vs `y ^= x`) |
 | copy-propagated base registers | `c2trace.py il --diff` between passes; often a named local vs a re-read |
 | 13.10's Riscify registers | `rasim` / `realize --from-rasim auto` |
-| a slot that needs a new colour or another frame size (`noslot`; a different order or width of whole colours is `corder` / `cwidth`) | `slotwant.py ... --want` (scope, share and size levers) |
+| a slot that needs a new colour or another frame size (`noslot`; a different order or width of whole colours is `corder` / `cwidth`; `pad` only tests whether unnamed bytes explain it, never as an equivalent) | `slotwant.py ... --want` (scope, share and size levers) |
+| a value the original keeps in a register in one stretch and in memory in another (a split, not a spill) | `regs` / `rasim want` for the split points (register pressure, calls in the range) |
 | x64: partial register covers; where c2 puts a callee-saved save in the homes (it follows which homes the locals and parameter uses leave free; a slot move that changes the frame's size or saved set is refused `frame`) | `realize --c2 17.00 --from-ncol`; for saves, the locals and parameter uses that decide which homes are free |
 
 Pitfalls: run c2force from the c2scope directory with absolute paths; write directive files from Python or a quoted

@@ -27,8 +27,9 @@ uv run tools/c2force.py --c2 15.00 tests/data/c2force/sched.c --func args --forc
 ```
 
 Options: `--force reg:VAR=REG` / `slot:VAR=OFF` / `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` /
-`corder:A<B[<..]` / `cwidth:VAR=N` / `swap:K` / `fpreg:VAR=st|mem` (repeatable; the last two: "x87" below),
-`--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,scratch,order,fpreg`; given with `--directives` /
+`corder:A<B[<..]` / `cwidth:VAR=N` / `swap:K` / `fpreg:VAR=st|mem` (repeatable; these two: "x87" below) /
+`sswap:A,B` / `spill:VAR` / `pad:OFF=N` (test only; these three: "Slot pairs, spill, pad" below),
+`--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,scratch,order,fpreg,spill`; given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
@@ -177,7 +178,8 @@ scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spor
 - `--asm-vs` without directives takes regmap's single-register WANTS rows and does not iterate: a forced choice can
   move other values (00700ff0), and a second round (regmap on the forced compile) is not run.
 - Directives are keyed by name; a name shared by several webs applies to each (use `#k`; the derive does, below).
-- Forcing changes only the choice: priorities, splits and spills were decided before, so a forced compile can be a
+- Forcing changes only the choice: priorities and splits were decided before (a whole spill is `spill`, "Slot pairs,
+  spill, pad"), so a forced compile can be a
   state no stock compile reaches (correct code, as the run checks show, but not proof of a source).
 
 ## Slots (milestone 2): `slot FUNC VAR OFF`
@@ -622,6 +624,139 @@ sorts read `same`, `fixed`, `hidden` or `gone` by opsites; fpreg: 1 kept (0x463a
 swap derive traces every function of the unit (opsites' bundle): on M&B's agent_logic.cpp a 256 MB log, and in
 the three-way batch that compile was killed (rc -15); such a killed compile was cached and replayed as an empty
 trace, which c2trace no longer does (a compile with rc < 0 is not cached).
+
+## Slot pairs, spill, pad (Mount & Blade requests, 2026-11-29)
+
+Three directives asked for by the M&B session (cl 13.10.3052). The rule is the same as everywhere here: a directive
+picks among alternatives c2 itself treats as correct, checked by c2's own test, and is refused otherwise; a forced
+build is an equivalent, never a match. `pad` is the exception that proves it: it is not a choice of c2's, so it is
+built as a test only and can never count as an equivalent.
+
+```sh
+# a and b (live at the same time) trade slots: the two slot lines, checked as one layout
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/slots.c --func swap --force sswap:a,b --run tests/data/c2force/slotdrv.c
+# keep p in memory (every use reads its home) instead of a callee-saved register
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/spill.c --func walk --force spill:p --run tests/data/c2force/spilldrv.c
+# TEST ONLY: 4 more bytes below offset -8 (exit status 3, never an equivalent)
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/colours.c --func three --force pad:-8=4
+```
+
+### Slot pairs: `sswap FUNC A B`, and the pair derive
+
+The slot directives of one function were already a target layout checked as a whole (section "Slots": every move is
+checked against every other element at its final offset, so two live elements can trade slots; probe `swap`).
+`sswap FUNC A B` (`--force sswap:A,B`) is the pair written as one line: it expands to `slot FUNC A <B's offset>` and
+`slot FUNC B <A's offset>`, read off the layout the colour lines give (the unforced one without them), and the DLL
+checks the two as one layout; the report shows the two slot lines. Element names as for `slot`.
+
+**Derive.** When the derived slot lines are compiled alone and a line is refused `overlap` by an element X that has
+no line of its own and sits exactly at the wanted offset, the partner line `slot FUNC X <VAR's offset>` (X into the
+slot VAR leaves) is added and the pair compiled again; it is kept when the partner applies (printed as `(pair: ...)`),
+and drop_worse then judges the lines like any derived slot line. A partner that is refused too is printed as `no pair`.
+
+**Real cases (M&B, cl 13.10.3052; aligned bdiff / rdiff of c2force_derive's round 1, the base commit against
+this one).** 0x4b3ce0 Party::plan_order on its source before the slotwant levers (M&B ea802261^): slot derives
+`h -40` and `p -32`; h is refused overlap (p), p overlap (`to` at -32: p and to are live at the same time in our
+compile). The pair derive adds `slot to -40` (to into the slot p leaves; to and h already shared a colour) and the
+three apply as one layout: **22 / 18 -> 14 / 9**. On today's source (levers applied) every slot is the original's:
+21 / 11 both. 0x4caa40: the refused lines are `noslot` or blocked by elements that have lines of their own: no pair,
+18 / 8 both. (A first version matched partners by full listing name and paired `_po$104354` although `_po$` had a
+line: legal moves, 18 -> 13, but not the derived layout; partners are matched by name stem.)
+
+### Spill: `spill FUNC VAR`
+
+**What there is to choose [C].** Color gives a web no register when its benefit (GLOBREG +0x40, Spillcosts' weighted
+savings) is not positive (regalloc.md 3.5, 3.6): SpillObvious spills a web of fewer than 2 references at once (`nrefs
+< 2` and benefit <= 0), and the pop sends any other one to SpillOrDefer, which defers it once (InsertByBenefit), then
+spills it (`Spill`: every reference reads the home) when it lives in one block or has no enterload (`nEnter` +0x34 ==
+0), or cuts it into one-block pieces (ForceSingleBlockLives / ForceNoAirlocks), which come back through Spillcosts
+and SpillObvious as new webs. Whether a value is worth a register is a heuristic; keeping it in memory is always
+correct (every spilled web has its home), and the outcome is one c2 reaches by itself for any web with a
+non-positive benefit. So `spill FUNC VAR` sets the benefit of every web named VAR (a `regs` row name; its pieces too)
+as SpillObvious looks at it, right after Spillcosts computed it, to -0x1000000: below any load cost, so RestrictToReg's
+pin test (load cost + benefit > 0) fails as well, and every later step is c2's own. Nothing is refused (there is no
+illegal spill); the report reads every piece's fate from the forced compile's `regs` rows: `applied` when none
+kept a register, `PARTLY` (with the piece's register) otherwise, `not reached` when no web of that name went through
+SpillObvious (x87 values on 13.10 go through FPColor: `fpreg VAR mem`). A `reg` line for the same value is never
+reached. Log: `# c2force N spill FUNC VAR gr G web W nrefs R benefit B -> -16777216`.
+
+**Where, per build [C].** SpillObvious' look at one web, `mov edx, [gr+0x24]; cmp edx, 2` (nrefs) with gr in eax,
+after Spillcosts and before the nrefs test (regs' `so` event sits there too; the DLL then forces first and logs
+second). Table key `force.spill`; `--hookchk` checks the two instructions.
+
+| build | `at` |
+|---|---|
+| 13.10.3052 | 10784210 |
+| 13.10.3077 | 10782b10 |
+| 14.00 | 10b115b2 |
+| 15.00 | 51063b42 |
+
+**Is there one clean point? [C].** Yes, and it is the benefit, not a register pick: ChoosePhysReg never sees a
+spilled web, and every path to memory (SpillObvious, SpillOrDefer's spill or cut) is keyed on the benefit Spillcosts
+leaves. It is FPColor's worthless drop (`fpreg mem`) for integer and XMM webs. What it does not give is a *partial*
+spill: a value the original keeps in a register in one stretch and in memory in another is a split (InsertSplitPoints,
+register pressure, regalloc.md 3.6.5), which this directive does not choose.
+
+**Derive (kind `spill`, last, a search).** Votes over regmap's alignment: where we have VAR's register as a whole
+operand and the original a stack slot in the same position (`mov ecx, edi` against `mov ecx, [esp+0x10]`), or as an
+address base where the original's base register was just reloaded from a stack slot (followed through register
+copies, 6 instructions back), the original keeps VAR in memory there. Each coloured value with more memory than
+register votes is tried, most votes first, at most 6, on top of every other derived kind, one forced compile each,
+and kept when bdiff (then rdiff) improves.
+
+**Real case (M&B 0x4b4800 GameData::party_value).** The original has `this` in edi in the entry block and stores it
+(`mov [esp+0x10], edi`), reloading it later: a split with a spilled tail, not a whole spill, so the vote search finds
+no candidate (the entry stretch votes for the register). By hand: `spill this` applies (our compile already has two
+webs for it, in ecx); on top of the 16 derived lines it adds the store to its home but the score stays (53 / 21 ->
+53 / 24); as the first line of a second round (`--directives` with it, `--derive reg,slot,scratch,order`) the rest is
+derived on the spilled compile: **53 / 21 -> 43 / 20** (run_all DIFF 207 -> 127 bytes). Not a match; the split
+itself is the next question.
+
+### `pad FUNC OFF N`: TEST ONLY, never an equivalent
+
+`pad FUNC OFF N` (`--force pad:OFF=N`) puts a hole of N bytes no element uses right below frame offset OFF (listing
+coordinates) and moves everything below it N bytes further down, to test a reading such as "the original has two
+bytes nothing names below sel" in one compile. **A hole is not one of c2's choices**, so:
+
+- an applied pad counts as `test-only pad`, never as `applied` (a check that wants every directive applied, M&B's
+  c2force_chk, fails on it), and prints `TEST ONLY ... (a hole: never an equivalent)`;
+- the oracle line is replaced by `PAD (TEST ONLY): ... NOT an equivalent and NOT a match, whatever its bytes`, also
+  when the forced bdiff is 0; `--minimize` does not run;
+- c2force exits with status 3.
+
+**How.** At the colour point (section "Colours"), after corder / cwidth: the colour that holds the hole is made N
+bytes larger (+8), so allotemp gives it N more bytes. In an ESP frame a colour's members sit at its base, so the
+grown colour is the one wholly below OFF with the highest top (the hole at its top); in an EBP frame members sit at
+the top, so it is the colour at or above OFF with the lowest base (the hole at its bottom). The OFF is resolved on
+the layout the other colour lines give; none there: refused `noboundary`. Refused in the DLL: param, gs, bad (N
+outside 1..256), x64. Probe `three`: `pad -8 4` moves b -12 -> -16 (ESP), a -12 -> -16 (EBP), runs equal.
+
+### Validation
+
+Probes (`tests/probes/c2force.py`, 6 new checks): `sswap a,b` on slots.c `swap` (both lines applied, run equal);
+spill.c `walk` (`spill p`: p from a callee-saved register to its home, `zz` not reached, run equal), `span` (`lo`,
+`hi` in one loop, run equal), the derive (the forced walk as the original: the search finds `spill p`, bdiff 0);
+colours.c `three` `pad -8 4` in an ESP and an EBP frame (exit 3, counted `test-only pad`, the PAD note, run equal)
+and `pad -200 4` refused noboundary. The probe file: 59 checks ok on 13.10.3052 and 13.10.3077, 56 on 15.00 and
+14.00 (fpreg's 3 skipped), none failing. `--hookchk`: all five builds ok (the spill point on the four x86 ones).
+
+### The colour sort below T = 128 (13.10) [C]
+
+13.10.3052 ColorStackElements, 1079d43c: `cmp T, 0x80; jg sort`, else the /GS cookie test (module +0x1ea & 1 and
+FUNC+0x50), else the colours keep creation order (slots.md rule 7, frame.md 4.7; 3077 the same). So "no sort when
+T <= 128" is real and it is a decision point, but not a new one: it chooses between two orders of whole colours, and
+`corder` already puts colours in any order at the point right after it. T is c2's running total (rounded growth
+counts: frame.md 4.6), so a frame of the same size can sort in one compile and not in another.
+
+**M&B 0x4caa40 PolyMesh::combine.** Its colours in creation order (the slot trace's colouring, before the sort):
+po, pk, twice, ek, eo, sel, count, i (tv2932), p, ... : exactly the corder chain derived from the original's offsets.
+So the original's frame is the unsorted one (its T <= 128; ours 132), and "creation order, no sort" is the
+explanation of the colour order, which the derived corder already reproduces. It does not explain the 2 bytes: with
+the corder the five flags sit 2 bytes above the original's. `pad FUNC -112 2` (below sel) on top of the derived corder
+and order lines: **aligned 18 / 8 -> 4 / 1** (run_all DIFF 17 -> 3 bytes; exit 3, test only), so the reading "two
+bytes nothing of ours names, below sel" fits. What they are is a source question: an element the original has and
+ours does not (a 2-byte or two 1-byte locals), with the original's T still <= 128, so ours counts at least 4 bytes
+of T the original does not.
 
 ## x64: cl 17.00 NColor (milestone 3)
 
