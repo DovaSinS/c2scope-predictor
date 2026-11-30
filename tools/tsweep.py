@@ -308,11 +308,12 @@ def listing_overrun(ins):
 
 def _orig_instrs(path):
     """Lines 'VA  mnemonic  operands' (capstone-style disassembly of the original function)."""
-    out, va = [], []
+    out, va, offs = [], [], False
     for ln in open(path):
         p = ln.split(None, 2)
         if len(p) >= 2 and p[0].startswith("+0x"):     # offset form: "+0xOFF  mn  ops", jumps to "+0xOFF"
             p[0] = p[0][1:]
+            offs = True
             if len(p) > 2:
                 p[2] = re.sub(r"(?<![\w\]])\+(0x[0-9a-f]+)\b", r"\1", p[2]) if p[1].startswith(("j", "loop")) else p[2]
         elif len(p) >= 2 and not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+:?", p[0]):
@@ -356,8 +357,10 @@ def _orig_instrs(path):
     out.addrs = vas
     # a jump table (or byte index table) after the code decodes as garbage: bdiff stops at the first table the code
     # indexes inside the function's range (our listing's table entries are data, not instructions)
+    # (not in the offset form: there a table's address is no offset, and a small displacement such as the byte
+    # field `movzx r10d, byte ptr [rcx + 0x10]` falls inside 0..size and would cut the listing at 0x10)
     tabs = []
-    for mn, ops in out:
+    for mn, ops in ([] if offs else out):
         m = re.search(r"\[\w+\*4 \+ (0x[0-9a-f]+)\]$", ops) if mn == "jmp" else \
             re.search(r"^\w+, byte ptr \[\w+ \+ (0x[0-9a-f]+)\]$", ops) if mn == "movzx" else None
         if m and vas[0] < int(m.group(1), 16) <= vas[-1]:

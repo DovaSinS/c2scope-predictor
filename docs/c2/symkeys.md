@@ -1211,9 +1211,23 @@ runs the usual search (Python or the Rust engine; neither needed anything new, s
 its exit: the tuple OptLeftWeightTree sorted) and dumps the IL at dop2_Codegen and at EncEmitFunc. The tuple a
 pass-2 sort orders is the object codegen lowers, so its pointer names the final instruction (exact, on all
 builds; DovaSinS matches sorts to codegen-IL sites by leaf keys instead). Two lowerings make a new tuple: an
-intrinsic (found by the final instruction that writes the sort's result temp, `t76`) and x87 `fmul m` / `fadd m`,
-which take the tuple of the load they fold (found through the sources' definitions, OPCONVERT / OPPAREN / OPASSIGN,
-four deep). The final IL is aligned with our listing by mnemonic.
+intrinsic and x87 `fmul m` / `fadd m`, which take the tuple of the load they fold (found through the sources'
+definitions, OPCONVERT / OPPAREN / OPASSIGN, four deep, and nothing else). An intrinsic is lowered (17.00) into
+`movaps T <- x; andps T <- T, y; movaps R <- T`, made in the memory of freed tuples, its own OPARGs' among them but in
+no fixed relation to it: so the trace also dumps the IL at the entry of dop2_PostLowerPreRegAllocGlobalOpts (the
+bundle's `lowered`), and the instruction of an intrinsic sort is the one writer of its result R there that is no
+copy (through the copies), whose tuple the final IL keeps. A bundle without `lowered` (written before) falls back to
+the final instruction that writes the result temp. The final IL is aligned with our listing by mnemonic.
+
+Before this (c2scope issue #3, DovaSinS): an intrinsic that no final instruction wrote its result temp for (common:
+in 2-address code the temp is coalesced into the consumer's) went to the x87 fallback, which took any definition of a
+source, an OPARG included, and found the final instruction made in that OPARG's memory: on
+tests/data/opsites/chain17.cpp (chained and / or / add / mul intrinsics) 12 of the 15 sorts read were linked to the
+instruction of another intrinsic, 2 of them with a wrong verdict, and both real flips were missed. With the lowered
+IL: 23 read, 23 right, both flips read; without it (older bundles): 3 read (by the result temp), none wrong. The
+reporter's analysis (the fallback stops only at a sorted op, and an OPARG is none) was right; what makes the link
+land on an unrelated instruction is the recycled tuple memory, so stopping at OPARG alone would have left the
+result-temp rule, which can also land on a coalesced inner op.
 
 **Values** (one hash-consed table for both columns): registers hold the value last written; affine forms for add /
 sub / lea / inc / dec / neg / shl / imul by a constant; sorted operand sets for and / or / xor / imul; commutative
@@ -1234,8 +1248,8 @@ unique. Same order: the sort is right; the other order: swap. Not read, and repo
 | fixed | a constant operand (sorted last by weight) |
 | forced | the codegen IL writes an operand (`s2 = s2 + s1`): `add s2, s1` whatever the order |
 | gone | the tuple is no instruction of its own (folded into an address, deleted) |
-| memory | SSE / integer site with a memory operand: codegen folds the load into the second position whatever the sort says (kx87: `[p+0]` first or `s` first both give `mulss xmm2, [rcx]`) |
-| hidden | x87: an operand that reached the stack before this block, was used before (copied by `fld st(i)`, stored), or stays after the op (`fadd st(3)`): its place comes from the x87 stack allocation, not from the sort |
+| memory | SSE / integer site with a memory operand: codegen folds the load into the second position whatever the sort says (kx87: `[p+0]` first or `s` first both give `mulss xmm2, [rcx]`). x64: also an OPADD one of whose two operands is a load (`p + *q`, a kind-6 operand), folded or not (below) |
+| hidden | x87: an operand that reached the stack before this block, was used before (copied by `fld st(i)`, stored), or stays after the op (`fadd st(3)`): its place comes from the x87 stack allocation, not from the sort. x64: an intrinsic written back into one of its operands (`x = y OP x`) with addps / mulps / addpd / mulpd / andps / orps / xorps (below) |
 | unpaired / equal / ambiguous | no partner in the original, or several; both operands one value; a `--site` text that would select a sort with the other wanted order, or one instruction found for two sorts |
 | n-ary | three or more operands: chains are not read |
 
@@ -1260,8 +1274,56 @@ differ; levers from the listing alone):
 | Fallout 3 0x00806ab0 ba0 vs the original (best1 = the matching draft as truth) | 14.00 | 312 (311 + 1) | 0 | the x of fC01Dot read; fC01Vel's x hidden ($T5944.x held for both products) | `--asm-keep --classes frame`: 441 edit sets give all 312, the known +16 (`add:frame@_center:16`) among them; the top ones flip 5 sorts no listing shows |
 | 0x00806ab0 jp18 vs the original | 14.00 | 312 (308 + 4) | 0 | 4 of 4 (the `[$o] * $T` crosses) | `add:hash@$o20695:3` gives the 4 but breaks 9 read orders (the later $o temps, section 5); default mode ranks 1287 sets that give the 4, it not first; the compensating sub is not found |
 
-So far no order read was wrong (734 read, 0 wrong); what the listing does not show is reported. Offline checks:
-run_tests opsites17_tests (bundles and listings in tests/data/opsites, gzip).
+| tests/data/opsites/chain17.cpp base vs /DPAD (579 more keys) | 17.00 | 23 (21 + 2) | 0 (before: 2 of 15) | 2 of 2 | |
+| tests/data/opsites/writeback17.cpp base vs SWAP (27 sorts, all flip) | 17.00 | 20 (0 + 20) | 0 (7 without the write-back rule) | 20 of 27, 7 hidden | |
+| tests/data/opsites/addr17.cpp base vs 7 unused parameters (9 flips) | 17.00 | 0 | 0 (before: 4 of 4) | 4 memory, 5 gone | |
+
+So far no order read was wrong (777 read, 0 wrong); what the listing does not show is reported.
+
+**Orders the x64 listing does not show** (c2scope issue #5: DovaSinS's probe findings, docs/msvc17-findings.md
+section 4 of c2scope-predictor; measured again here, cl 17.00.61030 x64, /TP /O2 /GS- /MD, with and without
+/fp:fast, the IL at every pass of `c2trace.py il`'s default list):
+
+1. *Write-back*, `x = _mm_OP(y, x)` in a loop (x and y live across it; tests/data/opsites/writeback17.cpp, 24
+   commutative intrinsics and 3 controls, base and SWAP so that every sort flips). The codegen IL is
+   `OPINTRINSIC t89 <- OPARG y, OPARG x; OPASSIGN x <- t89`, lowered `movaps T <- y; addps T <- T, x; movaps t89 <- T; movaps x <- t89`.
+   - addps, mulps, addpd, mulpd: dop2_PostLowerPreRegAllocGlobalOpts rewrites it to `movaps T <- x; addps T <- T, y`
+     (as the reporter found): the listing is `addps x, y` for either sort. **[C]**
+   - andps, orps, xorps: the lowered order survives register allocation; LateGlobalOptimize then commutes the
+     operands (`andps xmm0=t <- t, x` becomes `andps xmm1=x <- x, t`), leaving a dead `movaps xmm0, xmm2` behind:
+     `andps x, y` for either sort again (the code differs by that copy, the site does not). The reporter's list
+     (traced up to NColor) has these as keeping the order. **[C]**
+   - andpd, orpd, xorpd, cmpeqps, paddb/w/d/q, paddsw, paddusb, pand, por, pxor, pmullw, pmulhw, pmuludq, pcmpeqd:
+     the sort's order (`movdqa t, y; pand t, x; movdqa x, t`), read right (17 of 17; cmpeqps since it is a site).
+     min / max / avg, madd and the scalar ss / sd forms are not sorted at all (no commutative flag).
+   - /fp:fast: the same, op for op. Without write-back (`z = OP(y, x)`) every op follows the sort.
+   - opsites: a sort whose result is assigned (codegen IL `OPASSIGN v <- result`) to a variable one of its OPARGs
+     reads, at one of those seven mnemonics, is `hidden`. Without the rule the lowered-IL link reads those 7 as
+     `same` against truth `swap` (the previous linking found none of them, so no wrong verdict came from it).
+2. *A pointer plus a load*, `p + *q` (tests/data/opsites/addr17.cpp; seven unused int parameters move q's key to 8,
+   the load's hash `8 + (h(q) << 8)` wraps to 8, and every OPADD (p, *q) sorts p first instead of the load):
+   - a store `p[*q] = v` and a mov load of 4 or 8 bytes: `[p + load]` (the load the index) for either sort; a
+     movsx / movzx byte load follows the sort (`[load + p]` / `[p + load]`). These sums are folded into the address
+     (no instruction of their own: opsites reports them gone and never read them). **[C]**
+   - the sum in a register (p used again: `char* r = p + *q`): `mov rbx, [rdx]; add rbx, rcx` for either sort (the
+     load is the destination), or `add rcx, [rdx]` when p dies (already `memory`). opsites read the four `add`s
+     as `same`, wrong for all four: an x64 OPADD with exactly one load operand is now `memory` (which also covers
+     the reporter's `lea`; no `lea` came out of these forms, so that case is not measured here). **[C]**
+   - loop-rewritten reads (`s += p[q[i]]`): the address operand is a subtree with the load (SU1) against p (SU0),
+     so SU decides and no key edit flips it; not measured either way, read as before.
+   Integer ops other than OPADD with a load operand are not covered by the rule (not measured).
+3. Their measured table of 326 intrinsic numbers (with and without /fp:fast, single-instruction intrinsics only)
+   names the instruction an intrinsic becomes, which their reader needs because it pairs sorts with codegen-IL sites;
+   linking by the lowered tuple gives the instruction itself, so the table is not needed here. Their final-IL
+   (EncEmitFunc) linking of integer sites is what this section's linking already does. Taken from their notes:
+   cmpeqps (and the other commutative compares cmpneq / cmpord / cmpunord, ps and pd) are sites.
+
+Also fixed with #3 (its P.S.): tsweep took a small displacement in an offset-form listing (`+0xOFF`, what
+`opsites.py orig` writes; `movzx r10d, byte ptr [rcx + 0x10]`) for a byte index table inside the function and cut
+the listing's addresses there, so the report of a later site raised IndexError (tests/data/opsites/bytefield17.cpp);
+the table check now skips offset-form listings, and opsites drops what tsweep cuts as data. Offline checks:
+run_tests opsites17_tests (bundles and listings in tests/data/opsites, gzip; NAME_var.json.gz: a variant's export
+and listings, every function checked against it).
 
 **Gaps.** n-ary sorts (address chains, `a + b + c`) are not read; nor are the memory-operand SSE / integer sites
 (about half of the x64 float sorts); x87 operands held across blocks or reused are hidden (13.10's register-

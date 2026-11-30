@@ -17,7 +17,11 @@ our traces); where it differs is said below.
    node OptLeftWeightTree sorted) and the IL at dop2_Codegen and at the encoder (EncEmitFunc).  The tuple a pass-2
    sort orders is the same object that codegen lowers to the final instruction, so a sort is tied to its instruction
    by that pointer (exact; DovaSinS pairs sorts with codegen-IL sites by leaf keys instead).  The final IL is
-   aligned with our /FAsc listing by mnemonic, which gives the listing instruction.
+   aligned with our /FAsc listing by mnemonic, which gives the listing instruction.  An intrinsic is lowered into
+   new tuples made in the memory of freed ones (its own OPARGs' among them, in no fixed relation to it: c2scope
+   issue #3), so its instruction is the one that computes its result in the IL at the entry of
+   dop2_PostLowerPreRegAllocGlobalOpts (`movaps T <- x; andps T <- T, y; movaps R <- T`), whose tuple the final
+   IL keeps.
 2. Values (both columns, one shared table, hash-consed): a register holds the value last written to it; affine
    forms for add / sub / lea / inc / dec / neg / shl / imul by a constant; sorted operand sets for the associative
    and / or / xor / imul; commutative pairs for the SSE add / mul / packed integer ops; zero idioms; volatile
@@ -26,7 +30,8 @@ our traces); where it differs is said below.
    of the same address (DovaSinS does not), so that a spill slot or a frame variable reads back as the value
    stored, whatever slot either frame layout gave it; non-frame memory is forgotten at a call.
 3. Sites.  Every commutative two-operand instruction (add, and, or, xor, imul, test, cmp; SSE scalar and packed
-   add / mul / and / or / xor, packed integer add / mul / compare-equal / min / max) and every address
+   add / mul / and / or / xor / cmpeq / cmpneq / cmpord / cmpunord, packed integer add / mul / compare-equal / min /
+   max) and every address
    `[base + index]` (scale 1) is a site: kind, family, width and the values of its operands in the order the
    instruction has them.
 4. Pairing.  Our site and the original's pair when they have the same (kind, family, width) and the same set of
@@ -41,7 +46,10 @@ our traces); where it differs is said below.
    a site with no or several candidates in the original.  x87: the order is that in which the two operands reached
    the stack (not their positions: an fxch in between is scheduling); an operand held on the stack from an earlier
    block, copied or stored before, or kept after the op (`fadd st(3)`) is placed by the x87 stack allocation, not by
-   the sort, and the site is reported as hidden.
+   the sort, and the site is reported as hidden.  x64: an intrinsic written back into one of its operands
+   (`x = y OP x`) with addps / mulps / addpd / mulpd / andps / orps / xorps keeps x in the destination whatever the
+   sort (hidden), and an OPADD with a load operand (`p + *q`) places the load by codegen, not by the sort (memory;
+   both c2scope issue #5, DovaSinS's leads, measured in docs/c2/symkeys.md section 13).
 """
 import argparse, collections, difflib, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -242,7 +250,9 @@ for _m, _f in (("addss", "add"), ("addsd", "add"), ("mulss", "mul"), ("mulsd", "
                ("pmulld", "mul"), ("pmulhw", "mul"), ("pmulhuw", "mul"), ("pmuludq", "mul"), ("pmuldq", "mul"),
                ("pmaddwd", "mul"), ("pcmpeqb", "cmp"), ("pcmpeqw", "cmp"), ("pcmpeqd", "cmp"), ("pcmpeqq", "cmp"),
                ("pminub", "min"), ("pminsw", "min"), ("pminsd", "min"), ("pminud", "min"), ("pmaxub", "max"),
-               ("pmaxsw", "max"), ("pmaxsd", "max"), ("pmaxud", "max"), ("pavgb", "avg"), ("pavgw", "avg")):
+               ("pmaxsw", "max"), ("pmaxsd", "max"), ("pmaxud", "max"), ("pavgb", "avg"), ("pavgw", "avg"),
+               ("cmpeqps", "cmp"), ("cmpeqpd", "cmp"), ("cmpneqps", "cmp"), ("cmpneqpd", "cmp"), ("cmpordps", "cmp"),
+               ("cmpordpd", "cmp"), ("cmpunordps", "cmp"), ("cmpunordpd", "cmp")):
     SSE_FAM[_m] = _f
 BITWISE = {"and", "or", "xor"}
 COPY = {"mov", "movabs", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "movq", "movd", "movss", "movsd",
@@ -632,6 +642,11 @@ def column_orig(ins):
 
 # ------------------------------------------------------------------------------------------------- our sorts
 
+# x64 (17.00): `x = y OP x` with x and y variables (OPASSIGN x <- the intrinsic's result): these leave x in the
+# destination whatever the sort put first (addps / mulps / addpd / mulpd in dop2_PostLowerPreRegAllocGlobalOpts,
+# andps / orps / xorps in LateGlobalOptimize); andpd / orpd / xorpd, cmpeqps and the packed integer ops keep the
+# sort's order (docs/c2/symkeys.md section 13, probe tests/data/opsites/writeback17.cpp; c2scope issue #5)
+WRITEBACK = {"addps", "mulps", "addpd", "mulpd", "andps", "orps", "xorps"}
 SORT_FAM = {"OPADD": {"add"}, "OPMUL": {"mul"}, "OPAND": {"and"}, "OPOR": {"or"}, "OPXOR": {"xor"},
             "OPEQ": {"cmp"}, "OPNE": {"cmp"}, "OPINTRINSIC": {"add", "mul", "and", "or", "xor", "cmp", "min", "max", "avg"}}
 CONST_KINDS = (7, 8, 9)
@@ -719,6 +734,44 @@ def analyse(f, bundle_f, orig, symkeys):
         d = il_dst(t)
         if d and re.fullmatch(r"t\d+", d):
             cg_def.setdefault(d, p)
+    low = il_instrs(bundle_f.get("lowered") or [])
+    low_text = {q: t.split("|", 1)[-1].split(";")[0].strip() for q, _m, t in low}
+    low_w = collections.defaultdict(list)
+    for q, m, t in low:
+        d = il_dst(t)
+        if d:
+            low_w[d].append((q, m, t))
+
+    def lowered_op(name):
+        """The lowered instruction that computes temp `name`: its one writer that is no copy, else through its one
+        copy (`movaps R <- T`) to T's; None when that is not unique."""
+        for _ in range(8):
+            ws = low_w.get(name, [])
+            ops = [w for w in ws if w[1] not in COPY]
+            if len(ops) == 1:
+                return ops[0][0]
+            if ops or len(ws) != 1 or "[" in ws[0][2].split("<-", 1)[-1]:
+                return None
+            ss = il_srcs(ws[0][2])
+            if len(ss) != 1:
+                return None
+            name = ss[0]
+        return None
+    cg_asg = collections.defaultdict(list)      # temp -> variables assigned from it (`OPASSIGN x <- t89`)
+    for _p, _m, t in cgl:
+        d, ss = il_dst(t), il_srcs(t)
+        if t.split()[2] == "OPASSIGN" and d and not re.fullmatch(r"t\d+", d) and len(ss) == 1 and \
+                "[" not in t.split("|", 1)[1].split("<-")[0]:
+            cg_asg[ss[0]].append(d)
+
+    def writeback(p, dn):
+        """The variable of an intrinsic's arguments that its result is assigned to (`x = f(y, x)`), or None."""
+        leaves = set()
+        for x in il_srcs(codegen.get(p)):
+            q = cg_def.get(x)
+            if q is not None and cg_op.get(q) == "OPARG":
+                leaves.update(y for y in il_srcs(codegen[q]) if not re.fullmatch(r"t\d+", y))
+        return next((v for v in cg_asg.get(dn, []) if v in leaves), None)
     ptrs = bundle_f["ptrs"]
     sorts = [(i, e) for i, e in enumerate(f.events) if e[0] == "sort"]
     if len(ptrs) != len(sorts):
@@ -734,9 +787,10 @@ def analyse(f, bundle_f, orig, symkeys):
             return V.mk(("g", d[ident]))
         return g
     oc_ = column_ours(listing)
-    tc_ = column_orig(orig)
-    ours_sites = run_column(V, oc_, gid_for(0), block_starts(oc_, [x[0] for x in listing]))
     taddr = getattr(orig, "addrs", None)
+    # past a jump table inside the function (tsweep cuts its addresses there) is data, not code
+    tc_ = column_orig(orig[:len(taddr)] if taddr is not None and len(taddr) < len(orig) else orig)
+    ours_sites = run_column(V, oc_, gid_for(0), block_starts(oc_, [x[0] for x in listing]))
     orig_sites = run_column(V, tc_, gid_for(1), block_starts(tc_, taddr))
     al = align_final(final, listing)
     by_k = collections.defaultdict(list)
@@ -793,21 +847,38 @@ def analyse(f, bundle_f, orig, symkeys):
         cand = [s for k in al if final[al[k]][0] == p for s in by_k.get(k, []) if s["fam"] in fams]
         how = ""
         dn = il_dst(codegen.get(p))
-        if not cand and dn and re.fullmatch(r"t\d+", dn):
+        if not cand and e[2] == "OPINTRINSIC" and low:
+            # an intrinsic is lowered into new tuples (`movaps T <- x; andps T <- T, y; movaps R <- T`) made in
+            # the memory of freed ones (its OPARGs' among them, but in no fixed relation to this intrinsic): the
+            # instruction is the one that computes its result R in the lowered IL, found through the copies
+            q = lowered_op(dn) if dn else None
+            js = [k for k in al if final[al[k]][0] == q] if q is not None else []
+            cand = [s for k in js for s in by_k.get(k, []) if s["fam"] in fams]
+            if not cand:
+                r["status"] = "gone"
+                r["why"] = ("its lowered instruction `%s` is `%s` in the final code, no site" % (
+                    low_text[q], listing[js[0]][1] + " " + listing[js[0]][2]) if js else
+                    "its lowered instruction `%s` is no instruction of the final code" % low_text[q] if q is not None
+                    else "no single lowered instruction computes its result %s" % dn)
+                continue
+            how = " (its lowered instruction)"
+        if not cand and dn and re.fullmatch(r"t\d+", dn) and not (e[2] == "OPINTRINSIC" and low):
             # lowered into a new tuple (an intrinsic): the final instruction that writes the sort's result temp
             cand = [s for k in al if il_dst(final[al[k]][2]) == dn for s in by_k.get(k, []) if s["fam"] in fams]
             how = " (found by its result %s)" % dn
         if not cand and codegen.get(p):
             # x87: `fmul m` takes the tuple of the load it folds (the OPCONVERT that defined a source temp)
             # (through conversions and copies: `fadd m` of a spilled float takes the tuple of its store's source)
+            # Only those: any other definition (an intrinsic's OPARG, c2scope issue #3) is no load folded into this
+            # tuple, and its tuple's memory may hold an unrelated lowered instruction in the final code.
             dps, todo = set(), [(x, 0) for x in il_srcs(codegen[p])]
             while todo:
                 x, d = todo.pop()
                 q = cg_def.get(x)
-                if q is None or cg_op.get(q) in SORT_FAM or q in dps:
+                if q is None or cg_op.get(q) not in ("OPCONVERT", "OPPAREN", "OPASSIGN") or q in dps:
                     continue
                 dps.add(q)
-                if d < 4 and cg_op.get(q) in ("OPCONVERT", "OPPAREN", "OPASSIGN"):
+                if d < 4:
                     todo += [(y, d + 1) for y in il_srcs(codegen[q])[:1]]
             cand = [s for k in al if final[al[k]][0] in dps for s in by_k.get(k, []) if s["fam"] in fams]
             how = " (found by the tuple of a source's definition)" if cand else ""
@@ -827,6 +898,20 @@ def analyse(f, bundle_f, orig, symkeys):
         r["why"] = how
         if s["ops"][0] == s["ops"][1]:
             r["status"], r["why"] = "equal", "both operands hold the same value"
+            continue
+        wb = writeback(p, dn) if e[2] == "OPINTRINSIC" else None
+        if wb and split_ins(listing[s["k"]][1], "")[0].lstrip("v") in WRITEBACK:
+            r["status"] = "hidden"
+            r["why"] = "`%s = ... %s ...`: %s keeps %s in the destination whatever the sort" % (
+                wb, wb, listing[s["k"]][1], wb)
+            continue
+        if X64 and e[2] == "OPADD" and s["kind"] in ("int", "sib") and \
+                sum(1 for i in nc[:2] if e[4][i]["kind"] == 6 and e[4][i].get("mem")) == 1:
+            # `p + *q`: the load goes where codegen puts it (`add p, [q]`, or `mov r, [q]; add r, p`; the index of
+            # an address) whatever the sort says
+            r["status"] = "memory"
+            r["why"] = "a load operand (%s): placed by codegen, not by the sort" % ", ".join(
+                symkeys.opname(e[4][i]) for i in nc[:2] if e[4][i]["kind"] == 6)
             continue
         t, why = partner(s)
         if t is None:
@@ -920,8 +1005,8 @@ def report(f, recs, specs, listing, orig, symkeys, out=sys.stdout, show_all=True
             w("%27s ours %s\n" % ("", "+0x%x %s" % (oaddr[r["ours"]["k"]], r["ours"]["text"])))
         if r["theirs"] is not None:
             tk = r["theirs"]["k"]
-            w("%27s orig %s\n" % ("", "%s %s" % (("0x%x" % taddr[tk]) if isinstance(taddr[tk], int) else taddr[tk],
-                                                  r["theirs"]["text"])))
+            ta = taddr[tk] if tk < len(taddr) else "#%d" % tk
+            w("%27s orig %s\n" % ("", "%s %s" % (("0x%x" % ta) if isinstance(ta, int) else ta, r["theirs"]["text"])))
         if r["why"] and r["status"] not in ("same", "swap"):
             w("%27s (%s)\n" % ("", r["why"].strip()))
 
@@ -936,12 +1021,15 @@ def _node_reg():
 
 
 def il_passes():
-    """(codegen pass, final pass) hook names of this build's IL dump."""
+    """(codegen pass, lowered pass, final pass) hook names of this build's IL dump: the IL at the entry of
+    dop2_Codegen, of the pass after it (dop2_PostLowerPreRegAllocGlobalOpts: the tuples just lowered, before
+    any optimisation or register allocation of the machine instructions) and of EncEmitFunc."""
     import c2il
     names = list(c2il.DEFAULT)
     final = next((n for n in names if "EncEmitFunc" in n), names[-1])
     cg = next((n for n in names if re.search(r"dop2_Codegen@", n)), None)
-    return cg, final
+    low = next((n for n in names if re.search(r"dop2_PostLower", n)), None)
+    return cg, low, final
 
 
 def trace_bundle(src, cl, keep=None):
@@ -952,8 +1040,8 @@ def trace_bundle(src, cl, keep=None):
     specs = [symkeys.HOOKS[r] for r in roles]
     si = roles.index("sort")
     specs[si] = specs[si] + "," + _node_reg()
-    cg, fin = il_passes()
-    ils = [p for p in (cg, fin) if p]
+    cg, low, fin = il_passes()
+    ils = [p for p in (cg, low, fin) if p]
     symkeys.ROLE.clear()
     symkeys.ROLE.update(enumerate(roles))
     import tempfile
@@ -977,6 +1065,8 @@ def trace_bundle(src, cl, keep=None):
         d = ildump.get(f.name, {})
         b["funcs"][f.name] = dict(ptrs=ptrs.get(f.order, []), codegen=d.get(cg, []), final=d.get(fin, []),
                                   listing=lst)
+        if low:
+            b["funcs"][f.name]["lowered"] = d.get(low, [])
     return funcs, b
 
 

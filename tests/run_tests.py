@@ -3968,6 +3968,54 @@ def opsites17_tests():
           re.search(r"^(\d+/\d+) sites +\d+ other flips +(.*)$", out, re.M).groups() if "sites" in out else None,
           ("12/12", "swap:dmask,state"))
 
+    # every function of a bundle against a variant's listings (NAME_var.json.gz: export, listing per function):
+    # (right, wrong, real flips read, hidden, memory) over all functions, sorts paired by `compare`'s truth
+    def vs_var(name, drop=None, nowb=False):
+        code = ("import sys, os, re, tempfile, collections; sys.path.insert(0, 'tools'); import symkeys as S, opsites as O, tsweep\n"
+                "b = O.load_json(%r); v = O.load_json(%r)\n"
+                "if %r: O.WRITEBACK.clear()\n"
+                "stem = lambda n: n.split('@')[0]\n"
+                "gs = {stem(g.name): g for g in S.from_json(v['export']) if g.name}\n"
+                "ls = {stem(n): l for n, l in v['listings'].items()}\n"
+                "c = collections.Counter()\n"
+                "for f in S.from_json(b['export']):\n"
+                "    bf = b['funcs'].get(f.name) if f.name else None\n"
+                "    if not bf or not bf.get('listing') or stem(f.name) not in gs: continue\n"
+                "    bf = dict(bf); bf.pop(%r, None)\n"
+                "    fd, tmp = tempfile.mkstemp(suffix='.s'); os.close(fd); O.write_orig(ls[stem(f.name)], tmp, f.name)\n"
+                "    recs = O.analyse(f, bf, tsweep.orig_instrs(tmp), S); os.unlink(tmp)\n"
+                "    c.update(O.truth(f, recs, gs[stem(f.name)], S))\n"
+                "print(' '.join('%%s=%%d' %% kv for kv in sorted(c.items())))") % (
+            os.path.join(O, name + ".bundle.json.gz"), os.path.join(O, name + "_var.json.gz"), nowb, drop)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE,
+                           env=dict(os.environ, C2_BUILD="17.00"))
+        c = dict((k, int(n)) for k, n in (x.split("=") for x in r.stdout.split()))
+        return (c.get("same/same", 0) + c.get("swap/swap", 0), c.get("same/swap", 0) + c.get("swap/same", 0),
+                c.get("swap/swap", 0), c.get("hidden/swap", 0) + c.get("hidden/same", 0),
+                c.get("memory/swap", 0) + c.get("memory/same", 0))
+    # c2scope issue #3 (DovaSinS): chained intrinsics, the base against /DPAD (579 more keys: 2 outer sorts flip).
+    # An intrinsic's instruction is found in the lowered IL; the source-definition fallback (x87 `fmul m`) no longer
+    # follows an OPARG, whose tuple's memory held another intrinsic's instruction (before: 15 read, 2 wrong, 0 flips)
+    check("opsites17 #3: chained intrinsics vs 579 more keys: all 23 read right, both real flips among them",
+          vs_var("chain17"), (23, 0, 2, 0, 0))
+    check("opsites17 #3: the same without the lowered IL (older bundles): only 3 read, none wrong",
+          vs_var("chain17", drop="lowered"), (3, 0, 0, 0, 0))
+    # c2scope issue #5 (DovaSinS): `x = y OP x` in a loop, base vs SWAP (every sort flips): addps / mulps / addpd /
+    # mulpd / andps / orps / xorps keep x in the destination (hidden: 7 wrong `same` without the rule); the other 17
+    # loops (cmpeqps among them) and the 3 z_ controls follow the sort
+    check("opsites17 #5: write-back x = y OP x: 20 flips read right, the 7 that keep x in the destination hidden",
+          (vs_var("writeback17"), vs_var("writeback17", nowb=True)[:2]), ((20, 0, 20, 7, 0), (20, 7)))
+    # p + *q against 7 unused parameters (every OPADD (p, *q) flips, the code is the same): the 4 adds whose
+    # operand is the load are `memory` (before: 4 wrong `same`); the address sums are folded (gone)
+    check("opsites17 #5: p + *q, the adds with a load operand are not read (4 memory, 0 wrong)",
+          vs_var("addr17"), (0, 0, 0, 0, 4))
+    # the P.S. of #3: a byte field at +0x10 in an offset-form listing was taken for a byte index table (tsweep cut
+    # the addresses there) and the report raised IndexError on the sites after it
+    out = sk("17.00", "sites", "--asm-ours", os.path.join(O, "bytefield17.bundle.json.gz"), "--func", "bytefield",
+             "--asm-vs", os.path.join(O, "bytefield17.s"))
+    check("opsites17 #3 P.S.: a byte field at +0x10 of an offset-form listing: all 5 read, no IndexError",
+          (re.findall(r"^# \d+ pass-2 sorts: (\d+) same", out, re.M), "Traceback" in out), (["5"], False))
+
 
 opsites17_tests()
 
