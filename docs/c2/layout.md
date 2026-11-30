@@ -219,7 +219,8 @@ tuple +0x16 instead of +0x1c). **[C code on every build; probe tests/data/rules/
    has no `npad` on any build),
    `_Globopt_flag`, `!_Wvm_flag`, `!_FWvmSafe`. On 13.10 every backward-jump target in the probe followed the rule.
    On 14.00/15.00 some x87 loops lose the flag (their head is a `$LN` label): `f[i] = f[i]*2.5f + f[i+1]` is never
-   padded there, while 13.10 pads it by the rule **[M; why the flag is lost: not traced]**.
+   padded there, while 13.10 pads it by the rule. Why: traced, see 6a.1 below (an airlock block takes the flag and
+   is deleted with it). **[C trace on all four builds, tests/data/loopheads.cpp `lh_x87`]**
 2. **The rule.** Let o = the head's offset mod 16 before padding (need = 16 - o); o = 0 needs nothing.
    - **o >= 9 (need <= 7): pad**, always.
    - **o <= 8 (need >= 8):** walk the instructions from the head, summing encoded lengths (cum), and stop after
@@ -237,6 +238,49 @@ tuple +0x16 instead of +0x1c). **[C code on every build; probe tests/data/rules/
    their 0x00715d80 arise.
 4. **For matching.** A pad present in one listing and missing in the other comes from the head's offset (code
    before the loop) or from the first one to three instructions of the loop body; nothing else is read.
+
+### 6a.1 Where the flag comes from and where it goes (T36; `c2trace.py loopheads`)
+
+Every write of bit 2 at the label symbol's flag word (+0x43 on 14.00/15.00, +0x3f on 13.10, where the symbol is
+4 bytes shorter: the label number is +0x3f on 14.00/15.00 and the key +0x28 on 13.10, which is the listing's
+`$L<n>`), found by scanning each c2.dll and traced (tools/c2loops.py `BUILDS` has the addresses) **[C code + trace,
+all four builds]**:
+
+| site | what | 13.10.3052 / 3077 | 14.00 | 15.00 |
+|---|---|---|---|---|
+| set | `LgFindLoops` (called from `LgBuildLoopGraph` in `dop2_InitialOptsAndSetup`): the loop's head block's label, before it inserts the preheader label (unflagged) | 10754112 / 1074dd0f | +0x319 | 510cdf5d |
+| set | `LurUnrollModuloDoLoop` (`dop2_PreLowerGlobalOpts`): the unrolled loop's head (13.10: `or ebp, 4`) | 1080f745 / 1080f775 | +0x9f | 510dda08 |
+| copy | `FgCoalesceLabel`, `FgCoalesceLabelGroup`, `FgCoalesceLabelGroupBlks`: two labels at one place become one, the kept one gets the removed one's flag (and bit 0x10) | yes | yes | yes |
+| move | `FgInsertAirlockBlock`: an edge into the head is split by a new block; the flag goes from the head's label to the new block's label | none | +0x333 | 51075925 |
+| clear | `LoptRemoveEmptyLoop` (13.10: `and ecx, ~4`) | 1072b37d / 1072b375 | +0x2b5 | 51093c15 |
+| test | `EncSetOffsets` / `EncLengthenBranches` -> `AlignmentWins(o, label tuple)` (eax = o, stack = the tuple), only for a flagged label with o != 0 | | | |
+
+(Also set: the strlen / strcmp intrinsic expansions' loops, `do_strlen2`, `do_strcmp`; not traced.)
+
+1. **Every natural loop is flagged.** `for`, `while`, guarded `do`-`while`, `for(;;)` with the break at the top or
+   at the bottom, and both `goto` forms of the same loop all got the flag from `LgFindLoops` and the same pad (14
+   spellings of `lh_call`'s loop on all four builds). The loop's spelling never removes a pad by itself; it can move
+   the head (a different first instruction or code before it), which is the offset case.
+2. **The flag is lost only by moving or clearing it.** On 14.00/15.00 the x87 constraint pass
+   (`InsertConstraintAirLockBlockBetween`, `dop2_CodegenUpdate`) puts an airlock block on the edges into an x87
+   loop's head (rolled and unrolled), and `FgInsertAirlockBlock` moves the flag to the airlock's label. When the
+   airlock stays empty, `FgDoLateFlowOptsOnce` -> `FgRemoveLabelIfUnused` -> `TupRemoveLabel` deletes it in
+   `dop2_PostCodegenFlowOpts`, and the flag goes with it: the head ends as `$LN`/`$LC` without the flag and is
+   never padded. 13.10 has no airlock (FPColor), so the same loop keeps the flag and is padded by the rule. An
+   empty loop that is removed (`LoptRemoveEmptyLoop`) loses it too, but has no head left.
+3. **Against an original** (`loopheads --orig ORIG.s`): for each pad one side has (c2force's `pad_diffs`), the rule
+   is applied to the original's head at its own offset (its address mod 16 before its pad, its instruction
+   lengths). If the rule would pad it there with the flag, the original's label had no flag (**FLAG**: the history
+   of ours says where ours got it; on 14.00/15.00 an x87 loop is the usual reason); if not, the head's offset is
+   the cause (**OFFSET**: the code before the loop differs, fix that, not the loop).
+4. **M&B 0x40dc50** (`vector<vector4>::_Insert_n`, 13.10.3052, forced with `r1.c2force`): `npad 1` before
+   `$L88391` (the `fill_range(where, where + _Count, _Tmp)` loop at line 1559, flag from `LgFindLoops`, o = 15).
+   **OFFSET**, not the flag: the original's loop is the same up to the `je` (both at +0x2c4..+0x2cd), then loads
+   `_Tmp`'s +8 and +12 into esi / edx *before* the head (6 bytes: `mov edx,[ebp-0x68]; mov esi,[ebp-0x6c]`,
+   `jne 0x40df25` goes back past them), so its head is at +0x2d5, o = 5, F = 4: not padded. Ours loads all four
+   fields inside the loop. Every loop spelling (14 variants: the helper respelled, a copy of it for this call) keeps
+   the pad or changes the code more (bdiff 8 -> 83). The difference is the allocation of `_Tmp`'s fields over the
+   loop (two held in registers across it), not the pad.
 
 ## 7. Open
 

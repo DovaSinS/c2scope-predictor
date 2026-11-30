@@ -33,3 +33,17 @@ int across(int x, int y)
     r += h(r + x);
     return r * x + (x ^ y);
 }
+
+int g2, g3;
+
+/* constants kept in registers (immediate candidates, regs rows imm0): the zero and the minus one each go to globals
+   three times, so each is a Color web; `reg FUNC k0 REG` / `k-1` name them by value */
+void consts(const int *p, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (p[i] > 2) { g = 0; g2 = 0; g3 = 0; }
+        else { g = -1; g2 = -1; g3 = -1; }
+        g2 += p[i];
+    }
+}

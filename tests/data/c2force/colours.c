@@ -45,3 +45,15 @@ int gsbuf(int n)
     extc(b);
     return b[n & 15] + x;
 }
+
+/* colour membership (csplit / cjoin): a and b are live at once (two colours); c is live with neither, so colorElemental
+   puts it in the newest colour that takes it (a's), d (live with none) the newest of all (b's): csplit a gives a a colour of
+   its own, cjoin d c puts d with c and a */
+int three2(int n)
+{
+    int r = n;
+    { int a; ext(&a); { int b; ext(&b); use(&a); use(&b); } }
+    { int c; ext(&c); use(&c); use(&c); }
+    { int d; ext(&d); }
+    return r;
+}

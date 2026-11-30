@@ -501,12 +501,62 @@ other frame); a parameter, a named constant or an inline spelling are one web. `
 generates the first form. Nothing was added here; Spore's RotateSH needs several values changed together
 (x87.md §10.1).
 
+### 2.11 A store the original keeps: `keep:VAR[@LINE]` (T37, opt.md §6)
+
+`realize.py edit tu.cpp --func F keep:b [--asm-vs orig.s]` (or `keep:p->m@9`: the store on line 9 of the TU; without
+`@LINE` every store to VAR in the body is tried, the last first). First it names the pass that removed the store:
+the IL is dumped at the entry of `dop2_*`, `GdfRemoveDeadStores`, the copy propagations (`GoptSingleUseCopyProp`,
+`GoptCopyPropagation`, `GoptLocalCopyPropagation`, `GoptReverseCopyProp`, `LoptSimpleCopyPropagate`), `Color`,
+`FPColor` (13.10) and `EncEmitFunc`, the IL instructions with `_VAR` as a destination are counted in each dump, and
+the pass at whose entry the count was higher than at the next dump is printed (`removed by GdfRemoveDeadStores (2
+store(s) to b at its entry, 1 at the entry of GoptSingleUseCopyProp), then by GoptSingleUseCopyProp (1 -> 0)`). A
+store still in the IL at `EncEmitFunc` is dropped at code generation (an x87 value kept on the stack). A VAR that is
+not a plain local (`p->m`) is not named (opt.md §6 rules 4 to 6). Then the rows below are compiled, those of the
+removing pass's family first; the verdict counts our listing's stores to `_VAR$` (for `p->m`: every memory store):
+`exact` = one store more and no other instruction changed, `yes` = the store and other changes, `no`.
+
+| row | construct | opt.md §6 | cost measured (tests/data/keepstore.cpp, the same on all four builds) |
+|---|---|---|---|
+| `keep-addr` | `rz_esc(&V);` after V's declaration (V's address escapes) | 7: a store before a later call is live | `ks_addr`: no (no call after the store); `ks_x87` b: yes, code 8 (14.00/15.00) / 10 (13.10) |
+| `keep-addrcall` | `rz_esc(&V);` right after the store | 4, 7 | `ks_addr` x: yes, code 11; `ks_ptr` p->m: yes, code 13 |
+| `keep-dtor` | `rz_esc(&V); rz_dtor rz_d;` after the declaration (a destructible local's implicit destructor call follows the store) | 7 (`ds8_e`) | `ks_addr` x: yes, code 15 |
+| `keep-volatile` | `volatile` on V's declaration | volatile | `ks_x87` b: yes, code 11 / 7 (both stores, and every load) |
+| `keep-use` | `rz_keep(V);` after the store (the value used: one store to a global) | 1 | the first store of `ks_x87` b: yes, code 5 / 6; a dead overwritten store: no |
+| `keep-reuse` | a later copy of the stored expression spelled V | 1 | (generated when the text repeats) |
+| `keep-block` | `if (p) S` for a store through p (its own block) | 6: not across blocks | `ks_ptr` p->m@9: yes, code 5 (test and branch) |
+
+None is code-neutral: each adds a call, a store, a test or the volatile loads. They say which rule the original's
+source satisfied; the source then needs that use or scope with the original's own code (a call the original
+makes after the store, a variable whose address the original passes, a read on another path). Probe
+`tests/data/keepstore.cpp`, regression `realize_keep_tests` on all four builds.
+
+**Mount & Blade rows (13.10.3052, 2026-11-30).**
+- 0x43bdb0 `Agent::update_aim_error`, the original's `fst [esp+0x3c]` of b (line 957 `b = (float)fabs(..)`):
+  `keep:b@957` names **GoptSingleUseCopyProp** (2 stores to b in the IL at its entry, 1 at the next dump: b's
+  definition is propagated into its only use `b * mn` and deleted). The original kept the definition as a store and
+  still used the register value, i.e. there b was not single-use: something read b later (another path, a next
+  iteration). The catalogue rows bring the store back only with more code (addrcall code 32, volatile 56, dtor 534;
+  bdiff 17 -> 165 or worse): no spelling found; the next step is the source's later use of b.
+- 0x445ea0 / 0x44614e `vector<PhysRec>::_Insert_n`: **the reverse**. At +0x31d ours has `xor ecx, ecx` and three
+  stores zeroing `_Tmp.bodies` (vector::_Tidy's `_Myfirst = 0, _Mylast = 0, _Myend = 0` after its `operator delete`),
+  the original has none (the 29 bytes). Ours keeps them because `_Tmp`'s address is passed to calls (`fill`,
+  `_Ufill`, the vector copy constructors) and another call follows (`_Tmp.bones`' `operator delete`), opt.md 6.7;
+  the second vector's zeroing, after the last call, is removed in both. In the original no later call could read
+  `_Tmp`: its callees' summaries said the address is not kept (callee.md). Not a `keep:` row; next:
+  `calleesum.py` on the original's callees that receive `&_Tmp` (0x440dc0 `fill`, `_Ufill`, the copy constructors).
+- 0x4b2c00 `Party::tick_stats`: not a dead store of a source variable. The original stores `this` to a stack home
+  in the prologue (`mov [esp+0x14], ebp`) and reloads it before the stack loop (`mov ebp, [esp+0x10]; add ebp, 0xb8`);
+  ours keeps `this` in edx (`lea ebp, [edx+0xb8]`). That is a spill of `this` (regs / slots: `c2trace.py regs`,
+  c2force `spill`), not something `keep:` can realise.
+
 ## 3. The tool
 
 ```sh
 # one edit, in the syntax rasim prints
 uv run tools/realize.py edit tu.cpp --func F ref:n:3 [extend:p0:1 ..] [--want-regs this=esi,center=ebp] \
     [--asm-vs orig.s] [--constructs copy,callee] [--list] -- /TP /MT /GS /EHsc /Gy
+# a store the original keeps and ours removes as dead (2.11): the removing pass, then opt.md 6's constructs
+uv run tools/realize.py edit tu.cpp --func F keep:b@957 --asm-vs orig.s -- /TP /MT /GS /EHsc /Gy
 # the pipeline: regmap against the original, rasim want, then the rewrites
 uv run tools/realize.py --from-rasim auto tu.cpp --func F --asm-vs orig.s -- /TP /MT /GS /EHsc /Gy
 # or with an answer list you already have

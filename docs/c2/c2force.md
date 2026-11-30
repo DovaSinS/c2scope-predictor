@@ -26,9 +26,12 @@ uv run tools/c2force.py --c2 15.00 tests/data/c2force/slots.c --func swap --forc
 uv run tools/c2force.py --c2 15.00 tests/data/c2force/sched.c --func args --force 'order:0:4<2' --force scratch:t134=edx
 ```
 
-Options: `--force reg:VAR=REG` / `slot:VAR=OFF` / `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` /
-`corder:A<B[<..]` / `cwidth:VAR=N` / `swap:K` / `fpreg:VAR=st|mem` (repeatable; these two: "x87" below) /
+Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Constants") / `slot:VAR=OFF` /
+`scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` / `corder:A<B[<..]` / `cwidth:VAR=N` / `csplit:VAR` / `cjoin:A,B`
+("Frame elements") / `swap:K` / `fpreg:VAR=st|mem` (repeatable; these two: "x87" below) /
 `sswap:A,B` / `spill:VAR` / `pad:OFF=N` (test only; these three: "Slot pairs, spill, pad" below),
+`hold:R:L1<L2[<..]` ("Schedule" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
+`headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below),
 `--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,scratch,order,fpreg,spill`; given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
@@ -94,7 +97,9 @@ for that name, in pop order: the k-th row of `regs` with a register in its `->` 
 often than it seems: a variable declared in two scopes, a split variable's pieces, and every constant (`imm0`: the
 regs rows of all constant candidates carry key 0). M&B 0x4c25e0 has two webs named `a`: `reg a edx` moves both
 (aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10). The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
-file's text.
+file's text. Every kind has its own table in the DLL (512 lines a kind, 2048 slot lines, 256 names a corder
+chain); a line past a limit is `bad`, never cut, and a directive never makes c2 crash ("Mount & Blade F16
+papercuts" below: the reg table read past its end before).
 
 Each sighting is a comment line in the trace log (the event parsers skip `#` lines):
 
@@ -184,6 +189,55 @@ scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spor
 - Forcing changes only the choice: priorities and splits were decided before (a whole spill is `spill`, "Slot pairs,
   spill, pad"), so a forced compile can be a
   state no stock compile reaches (correct code, as the run checks show, but not proof of a source).
+
+## Constants: `reg FUNC k<value> REG` (Mount & Blade request 1, 2026-11-30)
+
+**What the web is [C].** A constant used often enough (CmdIdentifyImmedCandidates in Globregs; isel.md 7.4,
+immcand.md) becomes an *immediate candidate*: a GLOBREG whose SYM has kind 0xd and keeps a copy of the constant's
+leaf at +0x28 (kind byte +8, 7 = ICONST; value +0x18). It goes through Spillcosts, the priority list and
+ChoosePhysReg like any other web; the register it gets is loaded once per range (`xor esi, esi`, `or ebx, -1`,
+`mov esi, 1`) and read by every use in it. So "the zero held in esi across the function" is an ordinary Color web,
+and the `reg` hook already sits at its decision point on all four x86 builds (it is not LateGlobalOptimize's
+known-zero register: that one only reuses a register that already holds 0, isel.md 11.2). What was missing was a
+name: every constant's SYM key is 0, so its regs row (and the DLL's name) was `imm0` for the zero, the one, -1 and
+every address constant alike, and regmap's IL name `k0` merged their votes (M&B 0x5261e0: `skip imm0: mixed votes
+(edi->ebx:35 edi->esi:22 edi->eax:1)` mixed the zero with the constant 1). M&B's "k0 has no Color row" was this.
+
+**Names.** `k<value>` names the webs of one integer constant, in decimal (`k0`, `k1`, `k-1`, `k1000`); `k0#2` the
+second colouring of the zero (pop order, as for any `VAR#k`); `imm0` stays "every constant". The DLL reads the value
+off the candidate's leaf (`fgrkname`; the same offsets on 13.10.3052, 13.10.3077, 14.00 and 15.00) and logs the line
+under the name the directive gave. `c2trace.py regs` prints it after the constant (`imm0 imm ... = 0 (const, 4
+bytes) k0`); c2regs.kname gives it, and c2force matches regs rows by either name (its not-reached reasons, `#k`
+counts). Address constants (`&g`) have no value name: they stay `imm0` / `imm0#k`. Not on cl 17.00 (NColor, whose
+candidates are c2ncol's names).
+
+**Derive.** regmap reads the value off the web's load in the final IL (`edi=k0 <- 0` as `mov`, `xor edi, edi`, `or
+ebx, -1`: regmap.name_constants) and names every later use of that register `k<value>` in layout order, so the
+votes are per constant. When one constant has several webs that want different registers its votes are mixed; regmap
+then splits them at each load (`k0@1`, `k0@2`: each stretch from one load to the next) and c2force searches: each
+colouring `k0#k` with each register a stretch wants unanimously, one forced compile each (at most 8), kept when the
+forced code comes closer (bdiff, then rdiff): `# k0 web search: 4 colouring(s) (edi edi edi edi), stretches want
+ebx:35 esi:8`. regmap cannot tell which colouring covers which stretch (both are `edi=k0` in the final IL), hence the
+search.
+
+**Probes** (tests/data/c2force/force.c `consts`, 2 checks, the same on 13.10.3052, 13.10.3077, 14.00 and 15.00):
+`reg k0 ebp` applied (ebx -> ebp), run equal; `k-1 esi` refused interferes (n holds it); `k7` not reached (no such
+constant web) and `k0#2` not reached (one colouring); with the forced `k-1 ebp` listing as the original, the derive
+writes `reg _consts k-1 ebp` and reaches bdiff 0.
+
+**M&B rows** (13.10.3052, the slice sources of 2026-11-30, `--derive reg`; aligned bdiff / rdiff of the forced
+listing against the original):
+
+| row | before | after | what |
+|---|---|---|---|
+| 0x419a30 resmgr::save | 59 / 7 | 7 / 5 | `reg k0 ebp` (+ `i ebx`; t814 already edi): the zero in ebp as in the original; the 7 left are `cmp [esp+0x10], ebp` against our `mov eax, [esp+0x10]; test eax, eax` and a 1- against a 3-byte pad |
+| 0x5261e0 Screen::tick | 2052 / 1033 | 1781 / 1016 | the search: `reg k0#1 ebx` (the zero after its reload at +0x1329, ebx in the original) and `k1#3 esi`. The zero before the reload wants esi: refused interferes, esi has a fixed use in that web's range (with `this` forced to ebp its avail set is edi alone), a use the original's code does not have there |
+| 0x516ac0 Game::tick | 290 / 107 | 289 / 99 | `reg k-1 ebx` applied (eax -> ebx); the rest is the row's other causes |
+| 0x47a800 Mission::build_interior | 169 / 86 | 160 / 85 | `reg k0 ebp` refused interferes (a fixed use of ebp in the web's range: the original's zero is `levels`, a variable reused as the zero, not a constant web); the 160 is the derive's other lines |
+| 0x51d3a0 Game::solve | 552 / 420 | 552 / 420 | `k-1 edi` derived and dropped (worse, 655); k0 mixed with one vote each way |
+| 0x404140 CD3DEnumeration::Enumerate | 0 / 0 | - | the slice already has the original's instructions aligned (nothing derived) |
+| 0x4f66e0 ConvScreen::open | | | regmap: `k0 ebx:10 ok`: the zero's register agrees on today's slice; the differing values are `this`, `i`, `msg` (mixed votes) |
+| 0x49d7f0 Interp::less | 143 / 64 | 129 / 64 (by hand) | the constant 1 is a web in ours too (`k1`, pop 12 of 12, ebx; the original's `mov esi, 1`), but regmap's final IL names no `=k` register in this function, so nothing was derived. By hand `reg k1 esi` is refused interferes (left holds esi, pop 2); with `reg left edi` too, local takes esi (pop 5): ours colours the constant last, the original before them (a priority difference: its uses or the loop weights, a source question). `left edi` alone: 143 -> 129 |
 
 ## Slots (milestone 2): `slot FUNC VAR OFF`
 
@@ -363,6 +417,48 @@ another chain's forced pick or a refusal issued first). Every issue in a
 region with directives is logged (`# c2force pick FUNC R lex`), and c2force reports per chain how many pairs hold
 in the order that came out: applied, PARTLY (with each refused pair and why) or REFUSED.
 
+### `hold FUNC R L1 < L2 [< ...]`: an order chain that holds a node back (M&B papercut 7, 2026-11-30)
+
+`order` only promotes: when c2 picks B and the chain's earlier X is not ready, B issues and the pair is refused. A
+`hold` line (`--force hold:R:L1<L2`) is the same chain, and in that case B waits: the DLL issues another ready node C
+instead, the first one after B in the ready list (c2's priority order; then from the head) that is not the region's
+exit, not itself held by a hold chain, and passes the two x87 rules above (`x87-order` for an x87 C, `fpsch` for an
+integer one). C is ready, so every DAG edge still holds; c2 picks again, and once X's predecessors have issued X is
+promoted as for `order`. The report adds `N hold(s): B for X (issued C)`. Before holding, the DLL walks X's unissued
+predecessors: when X waits on B itself through the DAG (a real edge: the pair can never hold) nothing is held and
+the pair is refused `not-ready` exactly as `order` refuses it, with no other node moved
+(`# c2force N hold FUNC r R lex B for X: it waits on this node through the DAG`). The derive tries hold for the
+chains it had to close over our DAG when the closed chains made the code worse (`# order chain(s) ... as hold`).
+Builds: every x86 build with the schedule point (13.10.3052, 13.10.3077, 14.00, 15.00), x87 nodes included. Hold
+lines share the order table (512 lines, 96 nodes a chain); a line past a limit is reported `bad` with the limit, never
+cut. Probe: sched.c `args`, `order 5<6` refused not-ready (5, the push of p[1], waits on the push 3), `hold 5<6` applied
+with one hold (6 for 5, issued 3: `1 2 4 3 5 6 ..`), run equal; `hold 5<4` (5 reads the register 4 loads) refused
+not-ready with nothing held.
+
+**Why it helps no Mount & Blade row (the earlier prototype's result, re-measured).** A hold only adds what a chain
+closed over the DAG predecessors already gives (the derive's closure puts X's predecessors before B; a hold lets c2
+place them): both reach a pair whose X waits on an unissued predecessor that does not depend on B. Every `not-ready`
+refusal left in the M&B rows (cl 13.10.3052, today's sources, every kind derived) is the other case, a DAG edge from
+B to X, which no issue order can cross; the dagdiff of each names it:
+
+| row | region, pair | the blocking edge (dagdiff) | what it is |
+|---|---|---|---|
+| 0x479980 | r9 `26<25` | `cut:25>26 mem-true`: `mov [o.w], ecx` (s616) -> `mov edx, [f]` | a store to the address-taken local `o` before a load through `f`: the original's source had no alias between them (cutting it gives the original's order) |
+| 0x479e20 | r7 | `cut:15>16 mem-true`, `cut:15>17` | the `hi.y` store before the load of `r->shape` (same kind) |
+| 0x4b7460 | r15 `17<16` | `cut:16>17 mem-true`: `mov [esi+0x599c], eax` -> `mov ecx, [esi+0x968]` | one base register, disjoint offsets, still an edge: the store's address was not `this + const` when the interference was built (sched.md rule 4a) |
+| 0x4b7460 | r28 `4<3` | `cut:3>4 true+control`: the `cmp` before its `jcc` | a mislocated chain: the original's compare form differs (`cmp ebp,1; cmp ebp,2`), not an order |
+| 0x492530 | r4 `4<2` | `cut:2>4 control`: the `_shift` store before the region's branch | the original has the store in the other block: cross-block placement ("Flow" below) |
+| 0x4832b0 | r21 `23<13` | `cut:13..18>20 mem-true+mem-output`: six constant stores before `call operator new` | a call is a barrier (sched.md rule 3): the original stores after the call, a different source order |
+| 0x4556d0 | r44 `5<3` | `cut:3>4 true`: `mov ecx, [g_mission+0x5c]` -> the `cmp` that reads ecx | the original folds that load into the compare (load folding, the row's second residue): a mislocated chain |
+| 0x43bdb0 | r5 | (applied since the closure, 4b5cd3e) | bdiff 2 left: the original's dead `fst [esp+0x3c]` |
+
+Aligned bdiff with every kind derived (unforced -> forced; the same with hold, since no hold applies): 0x479980 4 ->
+4, 0x4b7460 46 -> 42, 0x4832b0 60 -> 57, 0x492530 61 -> 31, 0x4556d0 13 -> 12. A hold line written for 0x479980's
+chain reports `hold ... lex 25 for 26: it waits on this node through the DAG` and changes nothing.
+So the M&B `g` rows need a DAG edge removed (an alias the original's source did not have: `schedwant` `unalias:X`
+/ `cut:X>Y` name the source change), not a hold. A directive that cuts a memory edge would be an assumption about
+aliasing rather than a choice c2 makes, so it is not provided.
+
 ## Deriving from the original (`--asm-vs`), in one run
 
 With `--asm-vs ORIG.s` and no directives, c2force derives every kind (`--derive reg,slot,scratch,order`), each on a
@@ -386,10 +482,11 @@ ccache hits (a second derive of a row takes seconds).
   ecx`); `reg VAR REG` only for a name with one coloured web. Slot and colour lines use `@IDX` for an element whose
   listing name would also match another element (the DLL refuses an ambiguous name); scratch lines are `tN#k` for a
   temp picked more than once.
-- A constant: regmap's IL name `k<N>` is the regs row (and DLL) name `imm<N>`, so the line is derived as `reg imm0
-  REG` and the forced compile reports c2's own verdict (M&B 0x4daa10: `REFUSED ... byte`, the zero is a byte web,
-  stored through NodeA(char)'s f188) instead of `skip k0 ... no regs row`. A value with no coloured web says why
-  (`imm0 has 5 web(s), none coloured (spill/defer)`), as a not-reached line does.
+- A constant: regmap names a constant's register by value, `k0` / `k1` / `k-1` (section "Constants" below), the
+  name the DLL also takes, so the line is `reg k0 REG` (`imm0` only where the value could not be read) and the
+  forced compile reports c2's own verdict (M&B 0x4daa10: `REFUSED ... byte`, the zero is a byte web, stored through
+  NodeA(char)'s f188). A value with no coloured web says why (`k0 has 5 web(s), none coloured (spill/defer)`), as a
+  not-reached line does. A constant whose webs want different registers is a search (`# k0 web search`).
 - `#   skip cwidth VAR N: not derived, N is above the function's alignment cap C`: the DLL would refuse it `align`
   (M&B 0x52b5c0 `_this$ 8`, 0x4b5c30 `_total$ 8`; the cap is FUNC's, 4 when it is 0).
 - An order chain with a pair refused `not-ready` is followed by schedwant's `--dagdiff` of that region (from the
@@ -592,7 +689,7 @@ the decision point (the float exception in OptRebuildTuples, or the load choice 
 13.10 / 14.00 / 15.00. Demand: none of the M&B batch's 138 forced diffs pairs fsub with fsubr, fdiv with fdivr or
 reverses a compare (counted over `work/c2force/out` of mountandblade-decomp).
 
-### (b) FPColor's stack-or-memory choice on 13.10: `fpreg FUNC VAR st|mem`
+### (b) FPColor's stack-or-memory choice on 13.10: `fpreg FUNC VAR[#k] st|mem`
 
 **What there is to choose [C].** On 13.10 FPColor decides which x87 webs stay on the stack (x87.md section 11): it
 pops webs from a list ordered by prio (+0xc) then defOrd (+0x44), FPSpillWorthless first drops every web with
@@ -828,6 +925,364 @@ and order lines: **aligned 18 / 8 -> 4 / 1** (run_all DIFF 17 -> 3 bytes; exit 3
 bytes nothing of ours names, below sel" fits. What they are is a source question: an element the original has and
 ours does not (a 2-byte or two 1-byte locals), with the original's T still <= 128, so ours counts at least 4 bytes
 of T the original does not.
+
+## Frame elements: `csplit FUNC VAR`, `cjoin FUNC A B` (Mount & Blade request 6, 2026-11-30)
+
+```sh
+# d (live with none of the others) gets a colour of its own: one 4-byte frame element more (frame 8 -> 12)
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/colours.c --func three2 --force csplit:d --run tests/data/c2force/colourdrv.c
+# d shares c's colour instead of the newer one colorElemental gave it
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/colours.c --func three2 --force cjoin:d,c
+```
+
+**What there is to choose [C].** A frame element's colour is colorElemental's choice (frame.md 4.6): visiting the
+elements in the packer's order, it puts each into the *newest* colour whose size test (`E.size <= 2 x c.size`) and
+conflict test (E in the colour's interference set, or LiveOnDef[E] meeting its members) pass, else opens a new
+colour. Any colouring without two conflicting members in one colour is a correct frame, and both alternatives are
+outcomes colorElemental itself produces for some visiting order: an element in a colour of its own (every colour
+refused it), or in an older compatible colour (the newer ones refused it). So:
+
+- `csplit FUNC VAR` (`--force csplit:VAR`): VAR opens a colour of its own: one frame element more (VAR's size; T
+  grows by align4 of it), the "+4" of a row whose original keeps apart two elements that share in ours;
+- `cjoin FUNC A B` (`--force cjoin:A,B`): the later of A and B to be coloured joins the other's colour, when that
+  colour's own size and conflict tests pass: one element fewer, where the original shares.
+
+Names as for `slot` (listing name, stem, `@IDX`). These choose among the elements c2 made. An element the packer
+never got (a temp of another IL, the slot of a store c2 deleted, an extra spill) cannot be added by a directive: that
+is `pad` (test only) or a source question, and a `cjoin` refused `conflict` / `size` says the original's liveness or
+sizes differ from ours.
+
+**Where, per build, and why [C].** colorElemental's entry, just after its first instructions (where the slots probe
+has its own hook): the element's SYM is the first stack argument, the colours and their count are the fslot globals,
+and the parameter-colour count (the loop's lower bound) is the third argument on 13.10 (in ecx by then) and
+`_numOfParameters` on 14.00 (in eax by then) and 15.00 (the global). The DLL makes every local colour but the target
+look too small for the element (its size, +8, set to 0 for the call), so c2's own loop refuses them by its own size
+test; the target (cjoin) takes the element, or none does and colorElemental opens the new colour (csplit), with its
+own bookkeeping (members, interference set, uses, T += align4(size), alignment, GS level). colorElemental's return
+address is sent through the tracer's exit stubs, where the sizes are put back (the target's as colorElemental left
+it) and the outcome is logged. Everything after is c2's own on the new colouring: T and the 128 test (frame.md 4.7: a
+split can push T over 128 and sort the frame, a join can take it below), the parameter-home undo at T >= 112 (which
+re-runs colorElemental, and the directive with it), TryEbpAdjust, the offsets, and the `corder` / `cwidth` / `slot`
+points after it. Table key `force.slot.elem` (`at`, `sym`, `ret`, `npar`; 14.00: FORCE14 in c2trace.py):
+
+| build | `at` | displaced | `npar` |
+|---|---|---|---|
+| 13.10.3052 | 1079dacb | `mov eax, [esp+8]; push ebx` | ecx (the third argument) |
+| 13.10.3077 | 1079142b | the same | ecx |
+| 14.00 | 10beb766 | `push ebx; mov ebx, [esp+0xc]` | eax (`_numOfParameters` 10d0faa8) |
+| 15.00 | 5113a145 | `push ecx; mov ecx, [_numOfParameters]` | g51255af4 |
+
+`--hookchk` checks each (whole instructions, the colour count read within 8 instructions, no branch into the
+displaced bytes): ok on all four. Not ported to 17.00 (x64 StackPack colours its elements in another function).
+
+**Legality, checked when the element is coloured [C].**
+
+| reason | check |
+|---|---|
+| `ambiguous` / `missing` | several elements match a name (give `@IDX`) / cjoin: no element of the partner's name; a directive whose names match no element colorElemental colours is `not reached` |
+| `param` | cjoin: the partner is in a parameter's colour (homes are offered before colorElemental, frame.md 4.5) |
+| `gs` | the function has a /GS cookie (the buffers' colours stay as the sort puts them next to it) |
+| `size` | cjoin: the element is more than twice the partner colour's size (colorElemental's own size test) |
+| `conflict` | cjoin: the element is in the partner colour's interference set, or its LiveOnDef meets the colour's members (colorElemental's own test) |
+
+`same`: csplit of an element no colour takes anyway (the first coloured, say); cjoin when colorElemental picks that
+colour itself. Log lines: `# c2force N applied FUNC csplit VAR elem E colour C -> C' (new)`, `... applied FUNC cjoin
+VAR elem E colour C -> C'`, `... refused FUNC cjoin VAR elem E colour C (PARTNER): why`. They come with the
+colour lines (kind `colour`; the report's `csplit` / `cjoin` lines).
+
+**Derive (kind `colour`, a search).** From the original's offset per element (the slot derive's map, well-voted
+members only): in one of our colours whose members the original has at more than one offset, the group of the
+colour's first member (element numbers are the visiting order) stays and the first member of each other group is a
+`csplit` candidate (the rest of its group then finds that newer colour by itself); two of our colours whose members
+the original has at one offset are a `cjoin` candidate. Each is tried on top of the other derived colour lines, one
+forced compile each (at most 6), and kept when the forced code comes closer (`# colour membership search: ...`,
+`not kept: ...`); the slot lines are then derived on that compile.
+
+**Probes** (colours.c `three2` + colourdrv.c, 3 checks; 13.10.3052, 13.10.3077, 14.00, 15.00 all pass): `csplit d`
+applied (frame 8 -> 12: a, b, c move 4 down), run equal; `cjoin b a` refused conflict; `csplit zz` not reached;
+`cjoin d c` applied (d leaves b's newer colour for c's), `csplit c` same (the first element coloured), run equal; the
+forced `csplit d` listing as the original: the search finds `csplit _three2 _d$N`, bdiff 0.
+
+**M&B rows (request 6): which are an element c2 made but coloured differently?** `c2trace.py slots --orig` and the
+derive (`--derive slot,colour`, with the membership search) on the slice sources, 13.10.3052, 2026-11-30:
+
+| row | frame ours / orig | reading |
+|---|---|---|
+| 0x4b7e50 Mission::update_hud_text | 184 / 180 (T=184, 9 colours) | not membership. The original has `_t$` (16 bytes) and `_ct$` (4) at one offset: the search's `cjoin _t$ _ct$` changes nothing (c2's size test refuses it: ct is coloured first and 16 > 2 x 4), so the original's ct colour is at least 8 bytes wide or holds other elements. The row's "both strings in one colour" is true of ours already (`_str$67739`, `_str$67744`, `_tmp$67722` share colour 7); `csplit _tmp$` (the table's tenth colour) applies and grows ours by 16 to 200, the wrong way. bdiff 118 either way |
+| 0x4532f0 Agent::shield_hit | 0x58 / 0x54 | not membership. The original puts `var`, `mod` and `tv566` in `damage`'s home (+8), where ours already has `kind`, `f`, `tv562`, `d`; in ours var and mod conflict with kind and with each other (LiveOnDef), so no colouring of our elements gives the original's: its liveness differs (a source question: slotwant) |
+| 0x439460 NavMesh::trace | 0x2c / 0x30 | not membership: the original has `dy` in `x`'s home, which conflicts in ours (the row's own lead: the by-value parameters used directly, no shadow locals), and one callee-saved push fewer (register allocation) |
+| 0x4ebfd0 Screen::process | +4 in the original | not membership: the original stores the zero through extra 4-byte slots (`mov [esp+0xc], 0; mov eax, [esp+0xc]`), elements our IL does not have |
+| 0x487c40 Effect::animate | 40 / 40 on today's slice | the frame size already agrees (the row's +8 predates the source); 5 of 31 elements at the original's offset. The search's 8 candidates (`csplit _p$62678`, `_p$62634`, `tv1079`, ...; `cjoin _pair$ _p$62634`) are each no closer (823 -> 823..827): the differences are colour order and other code, not membership (bdiff 818) |
+| 0x529ec0 Screen::f_529ec0 | 0x8164 / 0x81bc | not measured as membership: 22 sorted colours, 27 of 30 elements elsewhere, sort keys (uses) differ; slot lines refused `noslot`, `cwidth _this$ 8` above the cap |
+| 0x4465e0, 0x484590 | 0xb0 / 0xa0, 0x148 / 0x150 | not measured (10 kB and 12 kB functions; the rows cite constant-register hoisting and reordered heads with the frame) |
+
+So of the rows measured none is "an element c2 made, coloured differently": each original frame has elements,
+liveness or sizes ours does not. csplit / cjoin give the answer quickly (refused conflict / size, or no closer) and
+are the directive for a row where it is membership.
+
+## Mount & Blade F16 papercuts (2026-11-30)
+
+Seven reports of the M&B session (cl 13.10.3052, lane F16), each with its real case before and after. As everywhere
+here, a forced build is an equivalent, never a match.
+
+### The ICE: C1001 at `P2\main.c` line 148 in another function (0x448eb0, 0x49fa10)
+
+**Cause [C].** The DLL numbered a file's directive lines with one counter, `nfdir` (every kind: the number in the log
+lines), and kept the reg lines in `fdir[64]` at that number. ChoosePhysReg's hook looped `for (i = 0; i < nfdir; i++)
+fdir[i]`, so a file of more than 64 lines of any kind made every ChoosePhysReg call of every function read past the
+table into the DLL's other statics, and past the end of its data when the file was long enough: an access violation
+inside c2, which c2's own handler reports as C1001 at main.c line 148, at whatever function was being compiled
+(`vector<hnode>::_Insert_n` in 0x448eb0's unit, 231 lines; 0x49fa10, 733 `slot` lines alone). The subsets that
+compiled were short enough to stay inside mapped memory. Besides the crash, a reg line after the 64th line was
+`bad`, and each other kind's table capped silently at 64 (slot, scratch, order, swap, fpreg, spill) or 32 (corder):
+the 448 file's lines 65 on were never read, and a corder chain kept its first 8 names (0x49fa10's has 111).
+
+**Fix.** reg lines have their own count (`nfreg`) and table index, with the line number in the entry; every loop runs
+over its own table's count. Tables: 512 lines per kind (slot 2048, slot moves per function 2048), corder chains of
+256 names, lines of 32 KB; a line past a limit is `bad (too many ...)` / `bad (a line longer than ...)`, never cut.
+The rule kept: **a directive is refused, it never makes c2 crash.** A traced compile that fails now ends c2force
+with cl's output, one `# ERROR c2force: the forced compile failed (cl rc 2): ...fatal error C1001...; directives:
+FILE` line on stdout and stderr, and exit status 2 (M&B c2force_derive printed only "round 1: None (nothing
+derived)"). c2trace caches a traced compile only when its log ends with the DLL's `# end seq` line: a compile
+killed with its caller left a 5 MB head of a 100 MB log in the cache, replayed as a trace without the function (the
+swap derive then said `1 no function`). Probe: 701 lines (600 slot and 100 scratch lines for another function, then `reg _sum i esi`): applied, no
+crash. The old DLL reads past `fdir` there.
+
+| case | before | after |
+|---|---|---|
+| 0x448eb0 Agent::ai_update_control, 448_full.c2force (231 lines) | C1001 | compiles: 16 applied, 125 refused, 90 not reached (the file names another revision's scopes) |
+| 0x49fa10 Operation::execute, 733 slot lines | C1001 | compiles: 631 applied, 102 refused (aligned 1344 / 4520 -> 2605 / 4530) |
+| 0x49fa10, the derived corder (111 names) | applied 8 names | the whole chain, 3029 / 4532 (worse: in a derive drop_worse leaves the colour kind out; the M&B run never got there, its round 1 died of the slot ICE) |
+
+### `fpreg VAR#k`, `spill VAR#k`
+
+`fpreg FUNC VAR#k st|mem` (`--force fpreg:VAR#k=st`) acts on the k-th x87 web named VAR, with `reg VAR#k`'s numbering:
+the k-th row of that name in the `regs` report (pop order). The DLL acts where FPAddToPriorityList inserts a web,
+before any pop, so it counts inserts (`VAR#j`: the j-th web of the name inserted); c2force translates k to j from
+the unforced compile's FPColor events (each row's web is the last insert of its GLOBREG before the pop, drop or
+split that made the row) and writes j into the DLL's file. The forced compile inserts the same webs in the same order
+up to the first one it changes, so one `#k` line of a name is exact; with several the later ones count on the forced
+order, and the report names the web each applied to. A k with no row is `not reached: c has 3 x87 web(s) in the regs
+report, not #4`.
+
+M&B 0x4b3ce0 Party::plan_order (three webs named c: the first, split, and its two pieces, spilled as worthless):
+`c#1 st` applied (web 4a, as `c st`), `c#2 st` (web 52) and `c#3 st` (web 54) applied to the pieces, `c#4` not
+reached; before: `not reached: no x87 web named c#1`. Aligned against the original (unforced 21 / 11): `c#1` 43 /
+24, `c#2` 29 / 15, `c#3` 71 / 91, so none of the three alone is the original's choice there.
+
+`spill FUNC VAR#k` is the same: the k-th regs row of VAR, translated to the k-th web of that name SpillObvious looks
+at (its `so` events in the regs report; the DLL counts those sightings). Before, `this#1` was compared whole with
+the web's name and never matched (M&B 0x4b2c00: `spill this#1..#3` echoed, nothing spilled, DIFF unchanged). M&B
+0x4b2c00 (its slice source, Party::tick): one regs row of `this` but five SpillObvious sightings (the first web and
+four pieces); `spill this` spills them all (aligned 287 / 156 -> 324 / 171), `spill this#1` the web that had ebp
+(-> 290 / 106), `this#2` is `not reached: this has 1 web(s) in the regs report, not #2`. Probe: spill.c walk `p#1`
+applied as `p`, `p#9` not reached, run equal.
+
+### Derive gaps: spill votes, fpreg `mem`, fpreg names
+
+- **spill.** A register operand of ours against a register the original reloaded from a stack slot within 6
+  instructions (through copies) now votes memory, as an address base already did; and every value with a memory vote
+  is a candidate (the ones with more memory than register votes first), since a value the original keeps in a register
+  for a stretch and in memory after it has more register votes and a whole spill can still be closer: the compile
+  decides. M&B 0x41a6b0 (`_Insert_n`, the 41a_h2 file without its spill and sswap lines, `--derive spill`): `0
+  value(s)` -> `_Newvec:2/6`, `spill _Newvec` kept, aligned **64 / 15 -> 7 / 0** (the hand result).
+- **fpreg mem.** The search tries `st` for each x87 web c2 left off the stack, then `mem` for each it kept there, at
+  most 12 of each (0x48a420 Mission::get_frame: none off the stack but temps, so nothing was tried; now `t`, `s` and
+  the stack temps are tried as `mem`). Probe: nest3 forced with `a mem` as the original: the search finds `a mem`,
+  bdiff 0.
+- **fpreg names.** A candidate is named as the DLL takes it: an aggregate field's `t+4` for its `local<key>` row
+  (c2regs.field_name, as before; M&B 0x4b3ce0's `local386`, `local392`, `local234`, `local226` are `w+4`, `e+4`,
+  `s+4`, `b+4`), the plain name for the first web of a name and `VAR#k` for the k-th web after it (before, a name
+  with several webs was one candidate). Not done: the `local339 local345 ...` of the F16 session's 0x48a420 (a
+  revision returning the matrix by value, not in the M&B checkout) are, as far as the DLL's rule says, members of a
+  class whose base symbol has no name either (an unnamed temporary: the by-value result), so field_name has no
+  `VAR` to give; naming those needs the listing's `$T` names tied to the base SYM, which the trace does not carry.
+
+### Three slots at one offset; overlap refusals name the elements
+
+The slot derive put M&B 0x42a480's `_t$`, `_tmp$` and `$T98787` at -32996, the original's shared slot, and every one
+was refused. Two derived moves onto overlapping bytes of elements live at the same time in our compile (LiveOnDef
+either way, or fl6 & 4) can never both apply; the derive now keeps the best-voted move of such a group and skips the
+others with the reason: `skip _tmp$ -> -32996: 2 of 2 votes; not derived: the original has it at -32996 with _t$ (16
+bytes at -32996), which ours keeps live at the same time (the original shares that slot: one variable or a scope
+there, a source lever; slotwant --want with:_tmp$,_t$)`. `$T98787` shares a colour with `_t$` in ours, so its line
+stays. The DLL's overlap refusal names every element live on the wanted bytes, each with its offset and size and
+`(moved)` for one another line moves, and the report adds the element's size and the wanted range:
+`slot _bmax$ -32964 REFUSED _bmax$92732 (elem 8, 16 bytes, kept at -32980; wanted -32964..-32949): overlap
+(_t$92726 at -32964 size 16 is live at the same time; $T98787 at -32964 size 16)`. 0x42a480 stays 27 / 16: its
+moves form a rotation that `_tmp$` (left where it is) blocks, which is the source lever above.
+
+### `--func 0xVA`, template instances, long names
+
+M&B's `c2force_derive` found a row's symbol only from a `// @ 0xVA` marker (most rows have none: their names are in the
+module's match/manifests rows) and needed `--func`. c2force itself now takes `--func 0xVA`: the definition after a
+`// @ 0xVA` line in SRC (comments and blank lines skipped), else a comment that names the function after the address
+(`// 0x4caa40  graph_obj::combine`, a slice header); M&B 0x4b3ce0, 0x418e90, 0x42a480, 0x48a420, 0x448eb0 resolve.
+When `--func` fits several functions (17 instances of `_Insert_n`) and `--asm-vs` is given, the one whose instruction
+count in our listing is nearest the original's is taken when no other is as near (printed). A name the trace cut to
+79 characters is completed from our listing's PROC lines. The minimizing of a `--land` with `--directives` is the
+wrapper's: c2force minimizes given lines too (`--directives F --asm-vs O --write-directives OUT --minimize`, when the
+forced code is the original's), but c2force_derive passes neither `--write-directives` nor `--minimize` for a
+`--directives` round.
+
+### Address-folded adds: `swap` reads `[base + index]`
+
+**What [C].** An integer OPADD whose result is only an address is folded by codegen into the memory operand
+(`[t138+t67*1+0]` in the codegen IL), so its tuple is no instruction: opsites called it `gone`, and the derive never
+emitted the swap that decides which register is the base. The sort's first operand is the base: `swap K` flips
+`[edx+ecx]` to `[ecx+edx]` (M&B 0x4caa40 `swap 844`, by hand: 18 / 8 -> 16 / 7).
+
+**How it is read.** The sort records no pointer to the address it became, and tuple memory is reused after codegen.
+opsites.fold_addresses pairs, per source line, the k-th pass-2 OPADD sort of two non-constant operands (a constant
+third operand allowed: `[a + b + 0x48]`) that is no codegen tuple with the k-th two-register address of the codegen
+IL (an address repeated with the same two temps counted once), only where the two counts are equal. A scale-1
+address is found in the final IL by its temps (`[ecx=t138:1004+eax=t67:1004*1+0]`), and the `sib` site of that
+instruction is the sort's site: paired with the original's like any site, `same` or `swap`. A scaled index (`[p +
+i*4]`) is fixed by codegen (reported `gone`, with that reason); a line whose counts differ is not paired.
+
+Probe: tests/data/c2force/sib.c `sib` (`*(char *)(a[1] + b[2])`), forced with the swap as the original: the derive
+finds it, bdiff 0, on 13.10.3052, 13.10.3077, 14.00 and 15.00.
+
+M&B 0x4caa40 PolyMesh::combine (the 4ca_h1 file without its swap line, `--derive swap`): `164 fixed, 41 gone, 1
+n-ary, 13 same` -> `164 fixed, 36 gone, 1 n-ary, 18 same`: five address-folded adds read (`mov ecx, [esi + eax +
+0x48]` three times, `lea eax, [eax + ebx - 0x34]` twice), all the original's order already. **`swap 844` is still
+not derived.** Its add is codegen's `lea t3137 <- [t3047 + t3134]` on line 89, which stays an instruction (the
+two-address `add ecx, esi`: the sort's tuple is no instruction, its lowered lea is); the SIB that differs, `mov edi,
+[edx + ecx]` against the original's `[ecx + edx]`, is a use of t3137 on line 90 (`[t3030 + s1081]` in the codegen IL,
+s1081 a copy of the lea's result) folded into the load after the copy is coalesced. Reading that needs the copy chain
+from the sort's lowered lea to the address it ends in, which fold_addresses does not follow; `swap 844` by hand stays
+the lever (18 / 8 -> 16 / 7).
+
+## Flow: cross-block placement after allocation (M&B papercut 3, 2026-11-30)
+
+```sh
+# every site of the function c2's late flow optimiser met, with its own choice (nothing forced)
+uv run tools/c2force.py SRC --func F --force flowlog: -- FLAGS
+# a merged tail kept in both arms; a 15-byte tail merged (and not copied back); a small join not copied over its jmp
+uv run tools/c2force.py SRC --func F --force tailmerge:L7,L14=off
+uv run tools/c2force.py SRC --func F --force tailmerge:L4,L8=on --force codemotion:L4=off --force codemotion:L8=off
+uv run tools/c2force.py SRC --func F --force codemotion:L4=off
+# derived: the flips that bring the forced code closer to the original, one trial compile each
+uv run tools/c2force.py SRC --func F --asm-vs orig.s --derive reg,slot,scratch,flow,order --write-directives F.c2force -- ..
+```
+
+After register allocation c2 still moves code between blocks: `FgDoLateFlowOpts` mode 2 (il_fg.md section 7) merges
+common tails and heads and removes cross jumps, then `FgCodeMotion` (section 8) pulls blocks up to their only jump and
+copies small joins over the jumps that reach them. Each of these is a choice between correct alternatives (two copies
+of identical instructions or one; a `jmp` or the code it reaches), made by a size rule or by what matched. A file line
+(or `--force KIND:SITE=on|off`) makes one site go the other way:
+
+| directive | c2's decision | the point (13.10.3052 / 14.00), and what the DLL changes |
+|---|---|---|
+| `tailmerge FUNC L<a>,L<b>[#k] on\|off` | FgDoCommonTailMerge, the pair of jumps on lines a, b (il_fg 7.2): merge the matched tail when size + credit > 20 (/O2) | off: the backward walk's match count becomes 0 at the walk's end (107ac90f / 10b30a1f): no merge; on: at the size rule (107afab8 / 10b30b6a) size + credit set to the limit + 1: merged |
+| `codemotion FUNC L<a>[#k] on\|off` | FgCodeMotion pass 2: copy the code at a `jmp`'s target (up to its branch or return) over the jmp when its size is <= 20 | the copy test `cmp size, limit; jg` (107ac40a / 10b31866): off sets the size above the limit, on sets it to 0 |
+| `blockmove FUNC L<a>[#k] off` | FgCodeMotion pass 1: move the block a jump reaches (entered only by jumps) to the jump | FgCanMoveCode (1079af16 / 10b319b0) returns 0 |
+| `headmerge FUNC L<a>[,L<b>][#k] off` | FgTryHeadMerge (the jcc on line a) / FgDoCommonHeadMerge (jumps a, b): hoist the instructions both successors start with | the call returns 0 (1078ceb5, 107ac958 / 10b2eb00, 10b31050) |
+| `ftail FUNC L<a>[#k] off` | FgTryTailMerge: the jmp's block against the code falling into its label, no size rule | the call returns 0 (1079aa64 / 10b2e1b0) |
+| `crossjump FUNC L<a>[#k] off` | FgCrossJumpRemove: `jcc; d = s1; jmp; L: d = s2` -> `d = s1; j!cc; d = s2` | the call returns 0 (1079adde / 10b2e700) |
+| `flowlog FUNC` | nothing forced | every site of FUNC is logged with c2's own choice |
+
+**Sites.** A site is named by the source line(s) of its jump(s) as the tuple carries them (tuple +0x14: the line
+relative to the function's first line, what `c2trace.py merges` prints as `l<n>`; the listing's `; N :` comment minus
+the line of the function's header), a tail pair by both lines in ascending order. `#k` picks the k-th site of that
+name in the order c2 meets them in the function (several jumps on one line); without it every site of the name.
+Lines can differ between builds by one statement (13.10 gives a jump the line of the statement before it more often:
+flow.c `tshort`'s pair is L4,L8 on 14.00 and 15.00, L5,L8 on 13.10), so a directive file belongs to one build, like
+every other kind. `flowlog` (and every compile with a flow line for the function) logs each site as `# c2force flow
+FUNC KIND SITE walk M` / `size S limit L` / `call R` (R: the skippable call's return value, nonzero when it merged,
+moved or removed something there).
+
+**Legality [C].** Each flip is the other outcome of a heuristic over code that is correct either way: the size rules
+only weigh bytes against a jump (a tail merge needs the matched instructions to be identical, `FgMdInstrsMatch`,
+which still decides what matched; a copy copies whole instructions up to a branch or return, and the checks before
+the size test, EH labels and POGO probes, still apply); `off` of a call is the call finding nothing to do, which it
+reports with 0 and no change. Nothing is refused; a directive whose site c2 never met is `not reached`, one whose
+site already went that way `same` (both are left out of `--write-directives`). At most 512 flow lines a compile: a
+line past that is reported `bad (too many flow lines: at most 512)`, never cut; a function with more than 4096 sites
+logs `# c2force flow FUNC: more than 4096 sites, the rest not named` once, and a directive for an unnamed site is not
+reached. Every forced probe below runs equal
+to the unforced build.
+
+**How [C].** The walk's end, the size rule and the copy test are probes inside the functions (the register or stack
+word the next instructions test is changed). The others are function entries whose trampoline ends in `jmp [jt]`:
+the DLL points jt at the displaced instructions (the call runs) or at a `ret N` stub with eax 0 (the call returns
+at once, its arguments popped as its own `ret N` does); a frame on the return address logs the value the call
+returned. The lines reach every compile of a run, the derive's too, through `C2FORCE_MORE` (c2trace.force_file joins
+them after the run's other lines). Table key `force.flow` per build: each point's address, `ret N` for a skippable
+entry, and three locations (14.00 in c2trace.py FORCE14, the others in tools/c2builds/*.json); `--hookchk` checks
+each: an entry is the index's function of that name and returns with that `ret N`; the walk's end reads the match
+count within 4 instructions; the size rule is `neg SPEED .. cmp TOTAL, SPEED; jg`; the copy test `cmp SIZE, LIMIT;
+jg`. Builds: 13.10.3052, 13.10.3077, 14.00, 15.00 (17.00 x64: not ported; its tail merge points are in c2merges.py).
+
+**What it does not cover, and why.** The placement decided before register allocation is not a post-allocation
+choice: range analysis folding a test (M&B 0x464f10, 0x4552c0), a value hoisted out of both arms or sunk below a
+branch by the optimiser (0x494e40, 0x471040, 0x4556d0's `or eax,-1`), loop strength reduction (0x492530: two induction
+pointers or one), jump threading (0x42b080, 0x44c210), FgEarlyTailDup (0x518d70: the loop body per branch) and the
+block order, which is the reverse postorder of a DFS that visits a block's successors in reverse lexical order
+(il_fg.md rule 1): it follows the source's order of the arms, not a choice (invert the `if` instead). A forced
+register or slot changes which tails match (the compare is by physical register), so derive the flow lines after
+the allocation kinds, as `--derive reg,slot,scratch,flow,order` does.
+
+**Derive (`--derive ...,flow`, only when named).** After the allocation kinds and before order: one compile with
+`flowlog` lists the sites, then each candidate flip is tried alone on top of the lines kept so far, one forced compile
+each (at most 24): a tail pair that matched the other way (merged: off; refused by the size rule: on, and on with
+`codemotion off` at both jumps, since FgCodeMotion copies a merged tail of 20 bytes or less straight back), a copy
+test the other way, then block move, head merge, fall-through tail and cross jump off where the call returned
+nonzero. A flip is kept when bdiff + rdiff drops (a flow flip changes the code's shape, which rdiff measures; a
+frame-size difference elsewhere keeps every esp offset in bdiff, so neither alone ranks it).
+
+**Probes** (`tests/data/c2force/flow.c`, `flowdrv.c`; `tests/probes/c2force.py`, 6 checks, the same on 13.10.3052,
+13.10.3077, 14.00 and 15.00; every forced build linked with flowdrv.c and run equal): `tlong`'s 24-byte common tail
+(merged) kept in both arms by `tailmerge off` (4 more instructions); `tshort`'s 15-byte tail (kept apart by the size
+rule) merged by `tailmerge on` with `codemotion off` at both jumps (one instruction fewer; `on` alone is undone by
+FgCodeMotion's copy, so the listing does not change); `cjoin`'s 12-to-14-byte join not copied (2 fewer), `cbig`'s
+30-byte join copied (4 more); in `skips` the fall-through tail, both head merges and the cross jump c2 made, each
+turned off (the call skipped, the code changes); the derive against `tlong` forced with its tail apart finds
+`tailmerge _tlong L7,L14 off` (bdiff 0) and writes it.
+
+**Mount & Blade (cl 13.10.3052, today's sources; c2force's aligned bdiff / rdiff against the original).** First
+`--derive flow` alone on 15 category-e rows (scratch/hf of the 2026-11-30 session; each line kept is one flip), then
+the rows where a flip helped with every kind derived, without and with `flow`:
+
+| row | flow alone: unforced -> forced | the line(s) kept | all kinds, no flow | all kinds + flow |
+|---|---|---|---|---|
+| 0x4918d0 | 38 / 39 -> 38 / 18 | `codemotion L6 off`: the early exit jumps to the shared epilogue, as the original's `jne` does | 37 / 39 | 37 / **18** |
+| 0x5179f0 | 99 / 53 -> 94 / 52 | `headmerge L34 off` | 60 / 48 | **55** / 46 |
+| 0x494e40 | 82 / 26 -> 83 / 23 | `headmerge L35 off` | 37 / 16 | **31 / 11** |
+| 0x49b630 | 49 / 39 -> 50 / 24 | `codemotion L10 off` (the epilogue copy) | 36 / 30 | 37 / **20** |
+| 0x49f7c0 | 207 / 112 -> 201 / 106 | `tailmerge L22,L26 on` + `codemotion off` at both, `codemotion L38 off` | 145 / 106 | 144 / 104 |
+| 0x51a420 | 108 / 58 -> 106 / 47 | `ftail L7 off` (the `jp` early-out keeps its own epilogue) | 23 / 17 | 23 / 17: with the derived registers the two tails differ, so nothing merges there (il_fg rule 13) |
+| 0x518d70 | 238 / 152 -> 236 / 150 | `headmerge L20#1 off`, `headmerge L40#1 off` | | |
+| 0x4ef9f0 | 942 / 440 | (old acceptance rule) `tailmerge L41,L41 off` 840 / 448, `codemotion L72 on` 880 / 495: the per-page copies the original repeats; 56 candidates, 24 tried | | |
+| 0x4ef7d0, 0x464f10, 0x471040, 0x502920, 0x4c25e0, 0x52ba10, 0x4556d0 | no flip helps | 0x52ba10 measured over its 614-byte extent (68 / 12) | | |
+
+None reaches the original's code: in every row a pre-allocation difference is left (below). The flips are the part
+of each row that is a post-allocation choice; `c2trace.py merges` on the source with them says which register, call
+target or size made c2 choose the other way.
+
+**The 24 category-e rows (M&B docs/c2force_blockers.md), by what decides them** (7 / 5 / 12; measured here: the 15
+of the table above and 0x492530; 0x4fc820, 0x5063e0, 0x503ed0, 0x514d40, 0x48eb50, 0x42b080, 0x44c210 and 0x4552c0
+read from the table's evidence only).
+
+- A flow choice is part of it (directive available; the rest is another category): 0x4918d0 (codemotion; left: the
+  `push ebp` placed after the early exit, the loop's induction base +0xb0 / +0xa8), 0x5179f0 (headmerge; left: the
+  22-instruction duplicate is no post-allocation site, x87 / load-fold residue), 0x494e40 (headmerge; left: the x87
+  factor hoisted out of the second loop's arms by the optimiser), 0x49b630 (codemotion; left: frame 0x38 / 0x24 and
+  the early-exit block placed last, block order), 0x49f7c0 (small; isel: `inc dword [eax]`), 0x518d70 (small; the
+  per-branch loop body is FgEarlyTailDup's, before allocation), 0x4ef9f0 (tail merges of the per-page blocks; the
+  original's copies differ in registers, so registers too).
+- Allocation decides the merge (a register makes two tails identical or not; reg / scratch directives, not flow):
+  0x51a420 (the `jp` early-out's epilogue: separate once the registers are derived), 0x5063e0 and 0x503ed0 (g_game's
+  web split), 0x514d40 (g_game live range, a reused load), 0x502920 (count in a stack temp: spill / web, no flow
+  site differs).
+- Source shape, decided before allocation (no c2force kind): 0x464f10 and 0x4552c0 (range analysis folds the test),
+  0x4ef7d0 (the flags of the earlier compare reused: no flow site changes it), 0x4fc820 (the `*3` store per arm: the
+  original's source had it in both arms), 0x492530 (two induction pointers: strength reduction; its not-ready order
+  pair is the store in the other block), 0x4556d0 (`or eax,-1` defined in the entry block), 0x471040 (the x87
+  accumulators consumed before the branch), 0x48eb50 (a separate bool in the scan), 0x42b080 (jump threading of the
+  if-chain), 0x44c210 (the null arm threaded to the exit), 0x4c25e0 (the `-1` store's block: no flow site; the source
+  statement before the `if`), 0x52ba10 (block order: the mode != 0 block first, the arms' source order, plus the split
+  entry).
 
 ## x64: cl 17.00 NColor (milestone 3)
 

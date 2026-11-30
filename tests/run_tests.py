@@ -2409,6 +2409,110 @@ def merges_tests():
 merges_tests()
 
 
+def loopheads_tests():
+    """T36: `c2trace.py loopheads` (tools/c2loops.py, layout.md 6a): where a label's loop-head flag is set, moved and
+    lost on every x86 build, AlignmentWins' answer, the offset-or-flag verdict against an original, the spelling
+    search. tests/data/loopheads.cpp."""
+    src = os.path.join(HERE, "tests", "data", "loopheads.cpp")
+    d = tempfile.mkdtemp()
+    out = tool("loopheads", src, "--keep", os.path.join(d, "k"), "--", "/TP", "/O2")
+    asm = os.path.join(d, "k", "loopheads.asm")
+
+    def rows(fn):
+        part = out.split("== ")
+        blk = next((x for x in part if x.startswith("?%s@@" % fn)), "")
+        return blk
+    pad = rows("lh_pad")
+    check("loopheads: lh_pad's head flagged by LgFindLoops, o=15 -> npad 1 (AlignmentWins = 1)",
+          (bool(re.search(r"back-edge tgt\s+flag\s+pad 1\s+o=15 need 1 -> pad  AlignmentWins\(o=15\) = 1", pad)),
+           "set by LgFindLoops (loop recognition, called from LgBuildLoopGraph) in dop2_InitialOptsAndSetup" in pad),
+          (True, True))
+    x87 = rows("lh_x87")
+    if BUILD.startswith("13.10"):
+        check("loopheads: x87 loop (13.10): both heads flagged (LgFindLoops, LurUnrollModuloDoLoop), the rolled one "
+              "padded", ("set by LurUnrollModuloDoLoop" in x87, bool(re.search(r"flag\s+pad 9\s+o=7", x87)),
+                         "without the flag" in x87), (True, True, False))
+    else:
+        check("loopheads: x87 loop (14.00/15.00): the flag moves to an airlock label that FgDoLateFlowOpts removes",
+              (x87.count("moved to label"), x87.count("from InsertConstraintAirLockBlockBetween"),
+               x87.count("removed by TupRemoveLabel (from FgRemoveLabelIfUnused) while flagged: the flag is lost in "
+                         "dop2_PostCodegenFlowOpts"), "back-edge targets without the flag" in x87), (2, 2, 2, True))
+    call = rows("lh_call")
+    check("loopheads: lh_call's head at o=6 with F=2 < A=5 is padded 10", bool(re.search(
+        r"flag\s+pad 10\s+o=6 need 10 F=2 A=5 -> pad  AlignmentWins\(o=6\) = 1", call)), True)
+    if not os.path.exists(asm):
+        check("loopheads: listing kept", False, True)
+        return
+    # the original of the OFFSET case: lh_off (the same loop after a 7-byte store: head at o=6, no pad)
+    o_off = orig_from_listing(asm, "lh_off", os.path.join(d, "lh_off.s"))
+    r = tool("loopheads", src, "--func", "lh_pad", "--orig", o_off, "--", "/TP", "/O2")
+    check("loopheads --orig: ours padded, the original's head at o=6 where the rule does not pad: OFFSET",
+          bool(re.search(r"OFFSET: the original's head at 0000001[0-9a-f]: o=6 need 10 F=4 A=4", r)), True)
+
+    def nopad(func, path):
+        """our listing of func without its npad (the later addresses moved back): an original with no pad there."""
+        import tsweep
+        lst = tsweep.listing_instrs(asm, func)
+        out_, shift = [], 0
+        for k, (o, dd) in enumerate(zip(lst.addrs, lst.decoded)):
+            if dd[0] == "npad":
+                shift += lst.addrs[k + 1] - o
+                continue
+            out_.append("%08x %s %s\n" % (o - shift, dd[0], dd[1]))
+        open(path, "w").write("".join(out_))
+        return path
+    o_flag = nopad("lh_pad", os.path.join(d, "lh_pad_nopad.s"))
+    r = tool("loopheads", src, "--func", "lh_pad", "--orig", o_flag, "--", "/TP", "/O2")
+    check("loopheads --orig: the same code without the pad: the rule pads it, so the original's label had no flag",
+          bool(re.search(r"FLAG: with the flag the rule pads the original's head too \(the original's head at "
+                         r"0000000f: o=15 need 1\)", r)), True)
+    o_call = nopad("lh_call", os.path.join(d, "lh_call_nopad.s"))
+    r = tool("loopheads", src, "--func", "lh_call", "--orig", o_call, "--search", "--jobs", "4",
+             "--keep", os.path.join(d, "s"), "--", "/TP", "/O2")
+    vs = re.findall(r"^  v\d\d (helper lh_fill|copy of lh_fill for this call): (.+?)\s+pads (\S+)", r, re.M)
+    check("loopheads --search: 7 spellings of the helper's loop and 7 of a copy for this call compile, every one "
+          "keeps the pad (all loop shapes are flagged by LgFindLoops)",
+          (len(vs), sum(1 for v in vs if v[2] != "none"), "does not compile" in r, "NOT FOUND" in r), (14, 14, False, True))
+
+
+loopheads_tests()
+
+
+def realize_keep_tests():
+    """T37: realize.py's keep:STORE edit (realize.md 2.11, opt.md 6): the removing pass named from the IL, and the
+    catalogue rows that bring the store back. tests/data/keepstore.cpp."""
+    src = os.path.join(HERE, "tests", "data", "keepstore.cpp")
+
+    def run(func, edit):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "realize.py"), "edit", src, "--func", func,
+                            edit, "--jobs", "4", "--keep", os.path.join(tempfile.mkdtemp(), "rz"), "--", "/TP"],
+                           capture_output=True, text=True, cwd=HERE)
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        return r.stdout
+    out = run("ks_addr", "keep:x")
+    check("realize keep:x: removed by GdfRemoveDeadStores; a call after the store brings it back (opt.md 6.7)",
+          ("removed by GdfRemoveDeadStores (1 store(s) to x at its entry" in out,
+           bool(re.search(r"^  yes\s+keep-addrcall .*\n(?:\s+registers:.*\n)?\s+1 store\(s\) to x more: "
+                          r"mov DWORD PTR _x\$", out, re.M)),
+           bool(re.search(r"^  no\s+keep-addr ", out, re.M))), (True, True, True))
+    out = run("ks_ptr", "keep:p->m@9")
+    check("realize keep:p->m@9: the first of two stores through p is kept in a block of its own (opt.md 6.6)",
+          bool(re.search(r"^  yes\s+keep-block code 5 .*\n(?:.*\n)?\s+1 store\(s\) to p->m more", out, re.M)), True)
+    out = run("ks_x87", "keep:b")
+    check("realize keep:b (x87): removed by GdfRemoveDeadStores, then the first by GoptSingleUseCopyProp; volatile "
+          "keeps both", ("removed by GdfRemoveDeadStores (2 store(s) to b at its entry, 1 at the entry of "
+                         "GoptSingleUseCopyProp), then by GoptSingleUseCopyProp (1 -> 0)" in out,
+                         bool(re.search(r"^  yes\s+keep-volatile .*\n\s+2 store\(s\) to b more", out, re.M))),
+          (True, True))
+
+
+if lacking("noinline"):
+    skip("realize keep: (3 checks)", lacking("noinline"))
+else:
+    realize_keep_tests()
+
+
 def slots_tests():
     """Stack-slot packing (docs/c2/slots.md): the replay model reproduces every traced decision and offset; creation
     order below 128 bytes; the sort and the param-home undo above; what-if; the 13.10 /GS param-home rule; the
@@ -3978,8 +4082,10 @@ def opsites17_tests():
     for build, tag, cases in (("17.00", "probe17", (("acc2", (1, 0), "1/1", "swap:t,s"),
                                                      ("acc3", (9, 0), "2/2", "swap:t,s"),
                                                      ("iacc", (3, 0), "2/2", "swap:v,u"))),
-                              ("14.00", "probe14", (("acc2", (11, 0), "1/1", "swap:_t,_s"),
-                                                     ("acc3", (12, 0), "2/2", "swap:_t,_s"),
+                              # 14.00: one more verdict each since an OPADD folded into an address is read off its
+                              # SIB pair (opsites.fold_addresses, c2force.md "Address-folded adds")
+                              ("14.00", "probe14", (("acc2", (12, 0), "1/1", "swap:_t,_s"),
+                                                     ("acc3", (13, 0), "2/2", "swap:_t,_s"),
                                                      ("iacc", (2, 0), "2/2", "swap:_v,_u")))):
         got, want = [], []
         for fn, tr, sat, edit in cases:

@@ -28,6 +28,11 @@ edit     EDIT is one abstract edit in the syntax `rasim need` / `rasim want` pri
            alias2:CHAIN  ptrlocal:CHAIN  subobj:CHAIN   the load-reuse levers of docs/c2/loadcse.md (they change code)
            byval:NAME       the calls of NAME (`*`: all) that return a class by value, through a by-value inline
                             forwarding template (rwsweep's byval family; it changes code)
+           keep:VAR[@LINE]  a store to VAR that the original keeps and ours removes as dead (the last store to VAR
+                            in the body, or the one on LINE of the TU): names the removing pass first (IL at
+                            GdfRemoveDeadStores / copy propagation / ... entries), then tries opt.md 6's constructs
+                            (address escaping before a later call, a destructible local after it, volatile, a later
+                            use of the value, a block boundary); exact = the store back and nothing else changed
          Blocks are numbered as `c2trace.py regs --why` numbers them. The tool maps block B to source lines through
          the trace's line info, generates every catalogued construct for that edit kind at the statement boundaries
          of those lines (CONSTRUCTS below; docs/c2/realize.md has the measured table), compiles and traces each
@@ -421,6 +426,9 @@ def parse_edit(s):
     m = re.match(r"(conf[+-]):([^,]+),(.+)$", s)
     if m:
         return dict(kind="slot", sk=m.group(1), var=m.group(2), other=m.group(3), text=s)
+    m = re.match(r"keep:([^@]+?)(?:@(\d+))?$", s)
+    if m:
+        return dict(kind="keep", var=m.group(1).strip(), line=int(m.group(2)) if m.group(2) else None, text=s)
     raise SystemExit("cannot parse edit %r" % s)
 
 
@@ -2383,6 +2391,206 @@ def g_rel(c, w):
     return res
 
 
+# ---------------------------------------------------------------- keep:STORE (T37): a store the original keeps
+# docs/c2/opt.md 6 lists what keeps a store alive; docs/c2/realize.md 2.11 has the measured rows. The edit is
+# `keep:V` (the last store to the local V in the body) or `keep:V@LINE` (the store on that line of the TU).
+KEEP_DECLS = "void rz_esc(const void*); struct rz_dtor { ~rz_dtor(); }; "
+KEEP_PASSES = ("dop2_InitialOptsAndSetup", "GoptLocalCopyPropagation", "GoptCopyPropagation", "GoptSingleUseCopyProp",
+               "GoptReverseCopyProp", "LoptSimpleCopyPropagate", "GdfRemoveDeadStores", "dop2_PreLowerGlobalOpts",
+               "dop2_Codegen", "dop2_PostLowerPreRegAllocGlobalOpts", "Color", "FPColor", "dop2_CodegenUpdate",
+               "dop2_FinalFlowOpts", "dop2_PreEncode", "EncEmitFunc")
+# the removing pass's family -> the catalogue rows, tried (and listed) in this order
+KEEP_ORDER = {"GdfRemoveDeadStores": ("addr", "dtor", "addrcall", "block", "use", "reuse", "volatile"),
+              "copyprop": ("reuse", "use", "volatile", "addr", "addrcall", "dtor", "block"),
+              "codegen": ("volatile", "addr", "addrcall", "use", "reuse", "dtor", "block")}
+
+
+def _undec(sym):
+    m = re.match(r"[@?]?([A-Za-z_]\w*)", sym)
+    return m.group(1) if m else sym
+
+
+def keep_pass(c, w):
+    """Name the pass that removes the store to V (T37 step 2): the IL at the entry of each of KEEP_PASSES this build
+    has, and the IL instructions with `_V` as a destination counted in each dump. The pass at whose entry the count
+    was higher than at the next dump removed it. -> dict(name, family, text); printed before the variants."""
+    import c2il
+    from image import Image
+    V = w["var"]
+    if not re.match(r"[A-Za-z_]\w*$", V):
+        r = dict(name=None, family="GdfRemoveDeadStores",
+                 text="%s is not a plain local: the pass is not named (stores through pointers: opt.md 6 rules 4 to 6, "
+                      "removed by GdfRemoveDeadStores within a block)" % V)
+        print("  " + r["text"])
+        return r
+    img = Image("c2")
+    have = {}
+    for row in img.rows:
+        u = _undec(row["symbol"])
+        if u in KEEP_PASSES and u not in have:
+            have[u] = row["symbol"]
+    spec = c2il.SPEC if c2il.SPEC.startswith("=") else "=" + c2il.SPEC
+    hooks = [have[p] + spec for p in KEEP_PASSES if p in have]
+    _, hk, rc, out, log = c2trace.run_trace(c.base_path, hooks, c.cl, quiet=True, func=c.func)
+    pat = re.compile(r"(?<![\w$@?])_?%s(?=[:+\]\s]|$)" % re.escape(V))
+    seq = []
+    for name, lines, _fn in c2il.parse(log, hk, c.func):
+        n = 0
+        for ln in lines:
+            if ln.startswith("I ") and " | " in ln and " <- " in ln:
+                n += bool(pat.search(ln.split(" | ", 1)[1].split(" <- ", 1)[0]))
+        seq.append((_undec(name), n))
+    runs = []
+    for x in seq:
+        if not runs or runs[-1] != x:
+            runs.append(x)
+    cnt = " ".join("%s:%d" % x for x in runs)
+    first = next((k for k, (_, n) in enumerate(seq) if n), None)
+    if not seq:
+        r = dict(name=None, family="codegen", text="no IL of %s was dumped (not compiled?)" % c.func)
+    elif first is None:
+        r = dict(name=None, family="copyprop",
+                 text="no store to %s in the IL at any dump (folded by the front end or the first optimisations: a "
+                      "later use of the value keeps it); stores per dump %s" % (V, cnt))
+    else:
+        drops = [(seq[k - 1][0], seq[k][0], seq[k - 1][1], seq[k][1]) for k in range(first + 1, len(seq))
+                 if seq[k][1] < seq[k - 1][1]]
+        if not drops:
+            r = dict(name="code generation", family="codegen",
+                     text="the store(s) to %s stay in the IL up to %s: not removed by an IL pass but at code generation "
+                          "(an x87 value kept on the FP stack, a register local's copy); stores per dump %s"
+                          % (V, seq[-1][0], cnt))
+        else:
+            a_, b_, na, nb = drops[0]
+            fam = "copyprop" if "Copy" in a_ else "GdfRemoveDeadStores"
+            r = dict(name=a_, family=fam, text="removed by %s (%d store(s) to %s at its entry, %d at the entry of %s)%s; "
+                                               "stores per dump %s" % (a_, na, V, nb, b_, "".join(
+                                                   ", then by %s (%d -> %d)" % (x[0], x[2], x[3]) for x in drops[1:]), cnt))
+    print("  " + r["text"])
+    return r
+
+
+def _stmt_text_end(text, a):
+    d = 0
+    for k in range(a, len(text)):
+        ch = text[k]
+        d += ch in "([{"
+        d -= ch in ")]}"
+        if ch == ";" and d <= 0:
+            return k + 1
+        if d < 0:
+            return k
+    return len(text)
+
+
+def _keep_stmts(c, V, line=None):
+    """Statements of the body that store to V: [(token index, statement end offset)]; with `line` (a 1-based line of
+    the TU) the one on that line, else every one (the last four)."""
+    B, out = c.B, []
+    for st in B.starts:
+        a = B.toks[st][1]
+        e = _stmt_text_end(B.text, a)
+        t = B.text[a:e]
+        if re.match(r"(?:[A-Za-z_][\w:<>,\s\*&]*?\s+[\*&]*)?%s\s*(?:[-+*/%%|&^]|<<|>>)?=(?!=)" % re.escape(V), t) and \
+                not re.match(r"(?:if|while|for|return|switch)\b", t):
+            out.append((st, e))
+    if line is not None:
+        return [x for x in out if B.text.count("\n", 0, B.toks[x[0]][1]) + 1 == line]
+    return out[-4:]
+
+
+def g_keep(c, w):
+    """The opt.md 6 constructs that keep the store to V (realize.md 2.11), in the order of the removing pass's
+    family (KEEP_ORDER). Each is (family, description, edits, tail)."""
+    V, B = w["var"], c.B
+    sts = _keep_stmts(c, V, w.get("line"))
+    if not sts:
+        print("  no statement storing to %s%s in %s" % (V, " on line %d" % w["line"] if w.get("line") else "", c.func))
+        return
+    seen = set()
+    for st, e in reversed(sts):          # the last store first (a dead store is usually overwritten or the last)
+        for g in _keep_rows(c, w, st, e):
+            if g[0] in ("keep-addr", "keep-dtor", "keep-volatile") and g[0] in seen:
+                continue                 # rows at V's declaration do not depend on the store
+            seen.add(g[0])
+            yield g
+
+
+def _keep_rows(c, w, st, e):
+    V, B = w["var"], c.B
+    pos = B.toks[st][1]
+    dec = [(0, 0, KEEP_DECLS)]
+    ty, decl = B.vars.get(V, (None, None))
+    plain = re.match(r"[A-Za-z_]\w*$", V) is not None
+    rows = {}
+    if plain and decl is not None and decl >= 0:
+        dst = max(x for x in B.starts if x <= decl)
+        p0 = B.toks[dst][1]
+        dend = _stmt_text_end(B.text, p0)
+        rows["addr"] = ("V's address escapes at its declaration, `rz_esc(&%s);` (opt.md 6.7: a store before a later "
+                        "call is live)" % V, dec + [(dend, dend, " rz_esc(&%s);" % V)])
+        rows["dtor"] = ("V's address escapes and a destructible local follows it, `rz_esc(&%s); rz_dtor rz_d;` (opt.md "
+                        "6.7: the implicit destructor call at scope end is a later call)" % V,
+                        dec + [(dend, dend, " rz_esc(&%s); rz_dtor rz_d;" % V)])
+        if not re.search(r"\bvolatile\b", B.text[p0:dend]):
+            rows["volatile"] = ("V declared volatile (every store and load of V stays: costs the loads too)",
+                                [(p0, p0, "volatile ")])
+    rows["addrcall"] = ("a call that may read V right after the store, `rz_esc(&%s);` (opt.md 6.4, 6.7)" % V,
+                        dec + [(e, e, " rz_esc(&%s);" % V)])
+    rows["use"] = ("a later use of the value, `rz_keep(%s);` after the store (one store more: a diagnosis)" % V,
+                   [(e, e, " rz_keep(%s);" % V)])
+    rhs = re.split(r"(?<![=!<>+\-*/%&|^])=(?!=)", B.text[pos:e - 1], 1)
+    if len(rhs) == 2 and len(rhs[1].strip()) > 2:
+        expr = rhs[1].strip()
+        m = re.search(r"(?<![\w.])%s(?![\w(])" % re.escape(expr), B.text[e:B.toks[-1][1]])
+        if m:
+            rows["reuse"] = ("the later `%s` spelled %s (the later code reads the stored value)" % (expr[:40], V),
+                             [(e + m.start(), e + m.end(), V)])
+    if not plain:
+        bm = re.match(r"\s*\(?\s*\*?\s*([A-Za-z_]\w*)", V)
+        if bm:
+            rows["block"] = ("the store in a block of its own, `if (%s) S` (opt.md 6.6: not across blocks; a test and "
+                             "a branch of code)" % bm.group(1), [(pos, pos, "if (%s) " % bm.group(1))])
+    order = KEEP_ORDER.get((w.get("pass") or {}).get("family"), KEEP_ORDER["GdfRemoveDeadStores"])
+    ln = B.text.count("\n", 0, pos) + 1
+    for k in order:
+        if k in rows:
+            desc, edits = rows[k]
+            yield ("keep-" + k, desc + "; the store on line %d" % ln, edits, "")
+
+
+STORE_MN = re.compile(r"^(mov|fst|fstp|fist|fistp|movss|movsd|movq|movd|movaps|movups|movdqa|movdqu|inc|dec|add|sub|"
+                      r"and|or|xor|neg|not|shl|shr|sar|adc|sbb|xchg)$")
+
+
+def keep_stores(f, V):
+    """Our listing's stores to V: instructions whose destination (first operand) names V's frame symbol (`_V$`); for
+    a V that is not a plain local, every instruction that writes memory."""
+    out = []
+    plain = re.match(r"[A-Za-z_]\w*$", V) is not None
+    for mn, ops in f.instrs:
+        if not STORE_MN.match(mn):
+            continue
+        dst = ops.split(",")[0]
+        if plain and re.search(r"(?<![\w$])_%s\$" % re.escape(V), dst):
+            out.append("%s %s" % (mn, re.sub(r"\s+", " ", ops)))
+        elif not plain and "[" in dst:
+            out.append("%s %s" % (mn, re.sub(r"\s+", " ", ops)))
+    return out
+
+
+def keep_verdict(c, want, f, d):
+    """(exact | yes | no, side effects, note): exact = one store to V more and no other instruction changed, yes = the
+    store and other changes (code > the stores added), no = no store to V more than in the base."""
+    base, got = keep_stores(c.base, want["var"]), keep_stores(f, want["var"])
+    more = len(got) - len(base)
+    if more <= 0:
+        return "no", [], "no store to %s more (%d in the base, %d here)" % (want["var"], len(base), len(got))
+    new = [x for x in got if x not in base] or got[-more:]
+    return ("exact" if d.code <= more else "yes"), [], "%d store(s) to %s more: %s" % (
+        more, want["var"], "; ".join(new[:3]))
+
+
 def generate(c, w):
     """Candidate rewrites for one parsed edit, most specific construct first."""
     k = w["kind"]
@@ -2431,6 +2639,8 @@ def generate(c, w):
                 out += list(g_rw(c, "const", lines)) + list(g_guard(c, lines))
     elif k == "key":
         out += list(g_keys(c, w))
+    elif k == "keep":
+        out += list(g_keep(c, w))
     elif k in REL_KINDS:
         out = g_rel(c, w)
     pick = set(c.a.constructs.split(",")) if c.a.constructs else None
@@ -2609,6 +2819,9 @@ def measure(c, cands, want, tag0):
             r["note"] = "load-reuse lever: the instructions changed by %d (it is meant to); the score decides" % d.code \
                 if d.code else "no instruction changed"
             return r
+        if want["kind"] == "keep":
+            r["v"], r["side"], r["note"] = keep_verdict(c, want, f, d)
+            return r
         if want["kind"] == "slot":
             try:
                 sv = slot_snap(path, c.func, c.cl)
@@ -2711,6 +2924,8 @@ def cmd_edit(c, a):
                                                                 c.base.blocks[w["block"] - 1][2] if 0 < w["block"] <= len(c.base.blocks) else -1))
         else:
             print("## %s" % e)
+        if w["kind"] == "keep":
+            w["pass"] = keep_pass(c, w)
         cands = generate(c, w)
         if not cands:
             print("  no catalogued construct applies here (docs/c2/realize.md, section 2, lists what each kind needs)")

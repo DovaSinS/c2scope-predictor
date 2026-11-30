@@ -85,6 +85,55 @@ def regs_name(il_name):
     return "local" + m.group(1) if m else il_name
 
 
+KREG = re.compile(r"\b(e[abcd]x|e[sd]i|ebp|[abcd][lhx]|[sd]i|bp)=k(\d+):")
+KDEF = re.compile(r"^\s*(-?\d+|0x[0-9a-fA-F]+):\S+\s*$")
+
+
+def name_constants(final, segments=False):
+    """The final IL with every constant's register operand named by its value: `edi=k0:` (the IL names every
+    immediate candidate k<key>, and the key is 0 for all of them) becomes `edi=k0:` for the zero, `ebx=k1:` for the
+    one, `ecx=k-1:` for minus one: the name c2force's `reg FUNC k<value> REG` and c2regs.kname give the web. The value
+    is read off the web's definition `R=k<N> <- VALUE` (GrgRewriteImmedAsReg's load) and carried to the later uses of
+    R in layout order; a use with no definition before it keeps the regs name imm<N> (every constant). With
+    segments, each definition starts a new name `k0@1`, `k0@2` (in layout order), so the votes of the stretches that
+    two webs of one constant cover can be told apart (c2force's k-web search)."""
+    cur, out, nseg = {}, [], collections.Counter()
+    for ln in final:
+        if not ln.startswith("I ") or "=k" not in ln or "|" not in ln:
+            out.append(ln)
+            continue
+        head, body = ln.split("|", 1)
+        dst, sep, src = body.partition("<-")
+
+        def ren(m):
+            v = cur.get(wide(m.group(1)))
+            return "%s=%s:" % (m.group(1), v if v is not None else "imm" + m.group(2))
+        if sep:
+            m = KREG.search(dst)
+            v = None
+            if m:                           # the load, as LoFinalLower left it: mov r, V; xor r, r; or r, -1
+                mn = head.split()[2] if len(head.split()) > 2 else ""
+                lit = KDEF.match(src)
+                ss = src.split()
+                if mn == "mov" and lit:
+                    v = int(lit.group(1), 0)
+                elif mn in ("xor", "sub") and len(ss) == 2 and ":" in ss[0] and \
+                        ss[0] == ss[1] == m.group(0) + ss[0].split(":", 1)[1]:
+                    v = 0
+                elif mn == "or" and len(ss) == 2 and ss[0].startswith(m.group(0)) and KDEF.match(ss[1]):
+                    v = int(KDEF.match(ss[1]).group(1), 0)
+            if v is not None:               # before the sources: xor r, r reads the web it defines
+                v = v - (1 << 32) if v >= 1 << 31 else v
+                nseg[v] += 1
+                cur[wide(m.group(1))] = "k%d" % v + ("@%d" % nseg[v] if segments else "")
+            src = KREG.sub(ren, src)
+            dst = KREG.sub(ren, dst)
+        else:
+            dst = KREG.sub(ren, dst)
+        out.append(head + "|" + dst + sep + src)
+    return out
+
+
 def final_ops(final):
     """{offset: [(reg, var)]} from the final IL (reg written once per distinct (reg, var) in the tuple)."""
     out, off = {}, 0
@@ -196,9 +245,10 @@ def reorder(pairs, ours, orig, swapped, window=4):
     return pairs
 
 
-def analyse(final, asm, asm_func, orig):
+def analyse(final, asm, asm_func, orig, segments=False):
     """Votes per (variable, register class): a name can be an int value in one place and an XMM value in another
-    (inlined locals), and the classes never compete for a register."""
+    (inlined locals), and the classes never compete for a register. Constants are named by value (name_constants)."""
+    final = name_constants(final, segments)
     ops = final_ops(final)
     dsts = final_dsts(final)
     lst = tsweep.listing_cs_offsets(asm, asm_func)         # {offset: 'mnemonic operands'}, capstone of our bytes:

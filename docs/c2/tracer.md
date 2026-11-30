@@ -483,6 +483,25 @@ matched, `merged` or the first difference (call target, register, operand, instr
 and `size N <= 20`. Builds: 14.00, 13.10.3077, 13.10.3052, 15.00. The rules it reports and the addresses:
 il_fg.md §7.5.
 
+## `loopheads`: why a loop head has (or lacks) its alignment pad
+
+```sh
+uv run tools/c2trace.py loopheads tu.cpp [--func F] -- /TP /MT /GS /EHsc /Gy             # every loop head of F
+uv run tools/c2trace.py loopheads tu.cpp --func F --orig orig.s -- ...                    # offset or flag, per pad
+uv run tools/c2trace.py loopheads tu.cpp --func F --orig orig.s --search [--line N] -- ... # loop spellings
+```
+
+tools/c2loops.py. Probes every write of the loop-head flag (label symbol +0x43 & 4; 13.10 +0x3f): LgFindLoops,
+LurUnrollModuloDoLoop, the label coalescers, FgInsertAirlockBlock, LoptRemoveEmptyLoop, TupRemoveLabel of a
+flagged label, plus AlignmentWins (o, label, answer) and the dop2 phases as markers. Per label of the listing:
+offset, back-edge target, flag, its history (with the labels the flag went to: an airlock's label deleted with
+it), the 6a model's o, need, F, A and AlignmentWins' own answer. `--orig`: c2force's pad differences, each called
+OFFSET or FLAG (layout.md 6a.1). `--search`: the loop at the pad's source line, or an inline helper's loop called
+there, respelled 7 ways in the helper and in a copy of it for that call only (each variant keeps the file's line
+count), compiled and traced; FOUND only when a variant removes the pad difference without a larger bdiff. With
+`C2FORCE=FILE` in the environment every compile is the forced one (c2force's pad line points here). Builds:
+14.00, 15.00, 13.10.3077, 13.10.3052 (tests/data/loopheads.cpp, `loopheads_tests`).
+
 ## `symkeys.py`: symbol keys, operand-order sites and what-if edits
 
 ```sh
@@ -1671,6 +1690,8 @@ column of `regs --why`), applies every catalogued construct for that kind of edi
 each variant and reports whether the edit happened, what else moved (as abstract edits measured from the two
 traces) and the code cost. The catalogue (edit kind x construct, on the three builds), the pipeline's stages and
 the validation runs are in docs/c2/realize.md. **[C]** (tests/run_tests.py, realize checks, on all four builds)
+`keep:VAR[@LINE]` (realize.md 2.11) is the edit for a store the original keeps: it names the removing pass from IL
+dumps first, then compiles opt.md 6's constructs.
 
 ## Function filter: log only while one function is compiled (`C2TRACE_FUNC`, `func`)
 

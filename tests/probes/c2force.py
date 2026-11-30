@@ -51,10 +51,10 @@ def c2force_tests():
     check("c2force --hookchk: the decision point of 14.00, 15.00, 13.10.3077, 13.10.3052 (offline)",
           [rows.get(b) for b in ("14.00", "15.00", "13.10.3077", "13.10.3052")], ["ok"] * 4)
     if lacking("regs") or X64 or ARCH:
-        skip("c2force: forced compiles (8 checks)", lacking("regs") or "x86 Color only")
+        skip("c2force: forced compiles (10 checks)", lacking("regs") or "x86 Color only")
         return
     if not (_c2b.get("force") if _c2b.table() is not None else True):
-        skip("c2force: forced compiles (8 checks)", "no decision point in this build's table (key \"force\")")
+        skip("c2force: forced compiles (10 checks)", "no decision point in this build's table (key \"force\")")
         return
     src = os.path.join(HERE, "tests", "data", "c2force", "force.c")
     drv = os.path.join(HERE, "tests", "data", "c2force", "driver.c")
@@ -82,6 +82,32 @@ def c2force_tests():
           ({"x=eax": "REFUSED interferes"}, True))
     out = _c2force(src, "--func", "across", "--force", "reg:y=ebp", "--", "/Oy-")
     check("c2force across /Oy-: ebp refused (the frame pointer)", _dirs(out), {"y=ebp": "REFUSED reserved"})
+    # constants kept in registers (immediate candidates): named by value, k0 / k-1, as well as imm0 (every constant)
+    out = _c2force(src, "--func", "consts", "--force", "reg:k0=ebp", "--force", "reg:k-1=esi", "--force", "reg:k7=ebx",
+                   "--force", "reg:k0#2=ecx", "--run", drv)
+    check("c2force consts: the zero's web (k0) into ebp applied, run equal; k-1 esi refused interferes (n holds it); "
+          "k7 (no such constant web) and k0#2 (one colouring) not reached",
+          (_dirs(out), bool(_re.search(r"outputs EQUAL", out)), bool(_re.search(r"k0#2 .*k0 has 1 colourings", out))),
+          ({"k0=ebp": "applied", "k-1=esi": "REFUSED interferes", "k7=ebx": "not reached", "k0#2=ecx": "not reached"},
+           True, True))
+    import tempfile as _tf
+    keep = _tf.mkdtemp(prefix="c2force_consts_")
+    _c2force(src, "--func", "consts", "--force", "reg:k-1=ebp", "--keep", keep)
+    orig = _orig_listing(os.path.join(keep, "forced", "force.obj"), "_consts", os.path.join(keep, "orig_consts.s"))
+    out = _c2force(src, "--func", "consts", "--asm-vs", orig, "--derive", "reg")
+    check("c2force consts --asm-vs: regmap names the constants' registers by value; `reg k-1 ebp` derived, bdiff 0",
+          (bool(_re.search(r"^#   reg _consts k-1 ebp$", out, _re.M)),
+           bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), (True, True))
+    # M&B 0x448eb0 / 0x49fa10 (C1001 in another function): the reg hook looped over fdir to the file's line count,
+    # past its 64 entries, and a reg line after line 64 was `bad`. 700 lines of other kinds, then the reg line.
+    big = os.path.join(_tf.mkdtemp(prefix="c2force_big_"), "big.c2force")
+    with open(big, "w") as f:
+        f.writelines("slot _nosuch x%d -4\n" % i for i in range(600))
+        f.writelines("scratch _nosuch t%d eax\n" % i for i in range(100))
+        f.write("reg _sum i esi\n")
+    out = _c2force(src, "--func", "sum", "--directives", big)
+    check("c2force: 701 directive lines (600 slot, 100 scratch for another function, then reg): no crash, the reg "
+          "line applied", (_dirs(out), "compile failed" in out), ({"i=esi": "applied"}, False))
 
 
 c2force_tests()
@@ -234,13 +260,14 @@ c2force_colour_tests()
 
 
 def _orders(out):
-    """{chain: 'applied' / 'PARTLY' / 'REFUSED <reason words>' / 'not reached'} from c2force's order lines."""
+    """{chain: 'applied' / 'PARTLY' / 'REFUSED <reason words>' / 'not reached'} from c2force's order lines (a hold
+    chain's key starts with `hold `)."""
     d, last = {}, None
     for ln in out.splitlines():
-        m = _re.match(r"^  order r(\d+)\s+(\S+)\s+(applied|REFUSED|PARTLY|not reached)", ln)
+        m = _re.match(r"^  (order|hold ) r(\d+)\s+(\S+)\s+(applied|REFUSED|PARTLY|not reached)", ln)
         if m:
-            last = "%s:%s" % (m.group(1), m.group(2))
-            d[last] = m.group(3)
+            last = "%s%s:%s" % ("hold " if m.group(1) == "hold " else "", m.group(2), m.group(3))
+            d[last] = m.group(4)
             continue
         m = _re.match(r"^      refused \S+: ([\w-]+)", ln)
         if m and last:
@@ -473,6 +500,26 @@ def c2force_x87_tests():
     check("c2force fpreg --asm-vs: the search finds c st against the forced nest3 (bdiff 0)",
           (_re.findall(r"^#   fpreg \S+ (\S+ \w+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
           (["c st"], True))
+    out = _c2force(src, "--func", "nest3", "--force", "fpreg:c#1=st", "--force", "fpreg:c#9=st")
+    check("c2force fpreg nest3 VAR#k: c#1 (the first regs row of c, as reg VAR#k) applied as c is; c#9 not reached "
+          "(names how many x87 webs c has)",
+          (_x87dirs(out, "fpreg"), bool(_re.search(r"fpreg c#9 .*not reached: c has \d+ x87 web", out))),
+          ({"c#1=st": "applied", "c#9=st": "not reached"}, True))
+    k4 = _tf.mkdtemp(prefix="c2force_x87m_")
+    _c2force(src, "--func", "nest3", "--force", "fpreg:a=mem", "--keep", k4)
+    secs, syms, _ = _coff.parse_coff(os.path.join(k4, "forced", "x87.obj"))
+    si, off = syms["_nest3"]
+    orig = os.path.join(k4, "orig_nest3m.s")
+    with open(orig, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    out = _c2force(src, "--func", "nest3", "--asm-vs", orig, "--derive", "fpreg")
+    check("c2force fpreg --asm-vs: the search tries mem for the values on the stack and finds a mem against nest3 "
+          "forced with it (bdiff 0)",
+          (_re.findall(r"^#   fpreg \S+ (\S+ \w+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
+          (["a mem"], True))
     out = _c2force(src, "--func", "across", "--force", "fpreg:x=st", "--run", drv)
     check("c2force fpreg across: x lives across an external call: FPInitialRegPressure still splits it there (PARTLY: "
           "its pieces on the stack); run equal",
@@ -481,6 +528,47 @@ def c2force_x87_tests():
 
 
 c2force_x87_tests()
+
+
+def c2force_sib_tests():
+    """M&B F16 papercut 1 (docs/c2/c2force.md "Address-folded adds"): tests/data/c2force/sib.c. An integer OPADD folded
+    into an address (`[base + index]`) is no instruction of its own; opsites reads its order off the SIB pair, so the
+    derive emits the swap that turns the forced compile back into the original's (the forced sib as the original)."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force sib (1 check)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("swap") if _c2b.table() is not None else True):
+        skip("c2force sib (1 check)", "no swap decision point in this build's table (force.swap)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "sib.c")
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "events", src, "--func", "sib"],
+                capture_output=True, text=True, cwd=HERE)
+    ss = [(m.group(1), m.group(2), m.group(3)) for m in
+          _re.finditer(r"^\s+\d+ sort  pass (\d) line \d+ (\w+): (.*)$", r.stdout, _re.M)]
+    k = [i for i, (p, op, ops) in enumerate(ss) if p == "2" and op == "OPADD" and "iconst" not in ops]
+    if not k:
+        skip("c2force sib (1 check)", "no pass-2 OPADD of the two loads in this build")
+        return
+    import tempfile as _tf, capstone as _cs, coff as _coff
+    keep = _tf.mkdtemp(prefix="c2force_sib_")
+    _c2force(src, "--func", "sib", "--force", "swap:%d" % k[-1], "--keep", keep)
+    secs, syms, _ = _coff.parse_coff(os.path.join(keep, "forced", "sib.obj"))
+    si, off = syms["_sib"]
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
+    orig = os.path.join(keep, "orig_sib.s")
+    with open(orig, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    out = _c2force(src, "--func", "sib", "--asm-vs", orig, "--derive", "swap")
+    check("c2force swap --asm-vs sib: the add folded into `[base + index]` is read off the SIB pair (opsites), the "
+          "derived swap reproduces the forced code (bdiff 0)",
+          (_re.findall(r"^#   swap \S+ (\d+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
+          ([str(k[-1])], True))
+
+
+c2force_sib_tests()
 
 
 def _spills(out):
@@ -508,6 +596,11 @@ def c2force_spill_tests():
           (_spills(out), bool(_re.search(r"^  spill p .*forced: spill/defer", out, _re.M)),
            bool(_re.search(r"outputs EQUAL", out))),
           ({"p": "applied", "zz": "not reached"}, True, True))
+    out = _c2force(src, "--func", "walk", "--force", "spill:p#1", "--force", "spill:p#9", "--run", drv)
+    check("c2force spill walk VAR#k: p#1 (the first regs row of p, as reg VAR#k) applied as p is; p#9 not reached "
+          "(names how many webs p has); run equal",
+          (_spills(out), bool(_re.search(r"spill p#9 .*not reached: p has \d+ web", out)),
+           bool(_re.search(r"outputs EQUAL", out))), ({"p#1": "applied", "p#9": "not reached"}, True, True))
     out = _c2force(src, "--func", "span", "--force", "spill:lo", "--force", "spill:hi", "--run", drv)
     check("c2force spill span: lo and hi (one loop, no call) in memory; run equal",
           (_spills(out), bool(_re.search(r"outputs EQUAL", out))), ({"lo": "applied", "hi": "applied"}, True))
@@ -560,3 +653,182 @@ def c2force_pad_tests():
 
 
 c2force_pad_tests()
+
+
+def _members(out):
+    """{'csplit d' / 'cjoin b a': 'applied' / 'same' / 'REFUSED <reason word>' / 'not reached'}."""
+    d = {}
+    for m in _re.finditer(r"^  (csplit|cjoin) (.+?)\s+(applied|REFUSED|not reached):? *(.*)$", out, _re.M):
+        k = "%s %s" % (m.group(1), m.group(2))
+        if m.group(3) == "REFUSED":
+            w = _re.search(r"(?:^|: )([a-z][\w-]*) \(", m.group(4))
+            d[k] = "REFUSED " + (w.group(1) if w else "?")
+        elif m.group(3) == "applied":
+            d[k] = "same" if m.group(4).startswith("already") else "applied"
+        else:
+            d[k] = "not reached"
+    return d
+
+
+def c2force_member_tests():
+    """Colour membership, `csplit` / `cjoin` (docs/c2/c2force.md "Frame elements"; colours.c three2): colorElemental's
+    choice of colour forced, c2's own size and conflict tests kept; the frame grows by the new colour; run equal; the
+    derive (the forced listing as the original) finds the csplit by a search."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force colour membership (3 checks)", lacking("regs") or "x86 only")
+        return
+    if not ((_c2b.get("force", {}).get("slot") or {}).get("elem") if _c2b.table() is not None else True):
+        skip("c2force colour membership (3 checks)", "no colour-membership point in this build's table (force.slot.elem)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "colours.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "colourdrv.c")
+    import tempfile as _tf
+    keep = _tf.mkdtemp(prefix="c2force_members_")
+    out = _c2force(src, "--func", "three2", "--force", "csplit:d", "--force", "cjoin:b,a", "--force", "csplit:zz",
+                   "--run", drv, "--keep", keep)
+    check("c2force members three2: csplit d applied (a colour of its own: the frame grows 4, a b c move down), run "
+          "equal; cjoin b a refused conflict; zz not reached",
+          (_members(out), _re.sub(r"\$\d+", "$", _moved(out) or ""), bool(_re.search(r"outputs EQUAL", out))),
+          ({"csplit d": "applied", "cjoin b a": "REFUSED conflict", "csplit zz": "not reached"},
+           "_a$ -8->-12 _b$ -4->-8 _c$ -8->-12", True))
+    out2 = _c2force(src, "--func", "three2", "--force", "cjoin:d,c", "--force", "csplit:c", "--run", drv)
+    check("c2force members three2: cjoin d c applied (d with c and a instead of b's newer colour), run equal; csplit c "
+          "same (the first coloured: a colour of its own already)",
+          (_members(out2), _re.sub(r"\$\d+", "$", _moved(out2) or ""), bool(_re.search(r"outputs EQUAL", out2))),
+          ({"cjoin d c": "applied", "csplit c": "same"}, "_d$ -4->-8", True))
+    orig = _orig_listing(os.path.join(keep, "forced", "colours.obj"), "_three2", os.path.join(keep, "orig_three2.s"))
+    out = _c2force(src, "--func", "three2", "--asm-vs", orig, "--derive", "slot,colour")
+    check("c2force members --asm-vs: the membership search finds csplit d against the forced three2 (bdiff 0)",
+          (bool(_re.search(r"^#   csplit _three2 _d\$\d+ ", out, _re.M)),
+           bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), (True, True))
+
+
+c2force_member_tests()
+
+
+def c2force_hold_tests():
+    """`hold FUNC R L1 < L2` (docs/c2/c2force.md "Schedule"): an order chain whose later node waits while an earlier
+    one is not ready, c2 issuing other ready nodes meanwhile (tests/data/c2force/sched.c args: lex 5, the push of
+    p[1], waits on the push 3 and the load 4; lex 6, the load of p[0], is ready first)."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force hold (2 checks)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("sched") if _c2b.table() is not None else True):
+        skip("c2force hold (2 checks)", "no schedule decision point in this build's table (force.sched)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "scheddrv.c")
+    out0 = _c2force(src, "--func", "args", "--force", "order:0:5<6")
+    out = _c2force(src, "--func", "args", "--force", "hold:0:5<6", "--run", drv)
+    check("c2force hold args: order 5<6 refused not-ready (5 waits on the push 3); hold 5<6 holds 6 back, the push 3 "
+          "issues, then 5 before 6: applied, run equal",
+          (_orders(out0), _orders(out), bool(_re.search(r"1 hold\(s\): 6 for 5 \(issued 3\)", out)),
+           bool(_re.search(r"outputs EQUAL", out))),
+          ({"0:5<6": "REFUSED not-ready"}, {"hold 0:5<6": "applied"}, True, True))
+    import tempfile as _tf
+    keep = _tf.mkdtemp(prefix="c2force_hold_")
+    out = _c2force(src, "--func", "args", "--force", "hold:0:5<4", "--keep", keep)
+    out1 = _c2force(src, "--func", "args", "--force", "order:0:5<4")
+    log = open(os.path.join(keep, "forced", "c2trace.log"), errors="replace").read()
+    issued = lambda o: _re.findall(r"issued ([\d ]+)$", o, _re.M)       # noqa: E731
+    check("c2force hold args: 5<4 (5 reads the register 4 loads) refused not-ready and nothing held: the DLL sees 5 wait "
+          "on 4 through the DAG; the issue order is order 5<4's",
+          (_orders(out), bool(_re.search(r"hold \S+ r 0 lex 4 for 5: it waits on this node through the DAG", log)),
+           issued(out) == issued(out1)), ({"hold 0:5<4": "REFUSED not-ready"}, True, True))
+
+
+c2force_hold_tests()
+
+
+def _flow(out):
+    """{KIND SITE ONOFF: 'applied' / 'same' / 'not reached' / 'BAD'} from c2force's flow lines."""
+    return {"%s %s %s" % (m.group(1), m.group(2), m.group(3)): m.group(4) for m in _re.finditer(
+        r"^  (tailmerge|codemotion|blockmove|headmerge|ftail|crossjump) +(\S+) +(on|off) +(applied|same|not reached|BAD)",
+        out, _re.M)}
+
+
+def _flow_sites(keep):
+    """{kind: [site name without #k]} of a flowlog compile kept in KEEP (its `# c2force flow` lines)."""
+    d = {}
+    for m in _re.finditer(r"^# c2force flow \S+ (\w+) (\S+?)#\d+ (walk|size|call)", open(
+            os.path.join(keep, "forced", "c2trace.log"), errors="replace").read(), _re.M):
+        d.setdefault(m.group(1), [])
+        if m.group(2) not in d[m.group(1)]:
+            d[m.group(1)].append(m.group(2))
+    return d
+
+
+def c2force_flow_tests():
+    """Cross-block placement (docs/c2/c2force.md "Flow"; tests/data/c2force/flow.c, flowdrv.c): the sites a flowlog
+    compile lists, then each choice the other way: a merged tail kept apart, a short tail merged (with the copy back
+    turned off), a small join not copied, a big one copied, the skippable calls; every forced build run against the
+    unforced one; the derive finds the line that made an "original"."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force flow (6 checks)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("flow") if _c2b.table() is not None else True):
+        skip("c2force flow (6 checks)", "no flow points in this build's table (force.flow)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "flow.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "flowdrv.c")
+    import tempfile as _tf
+    kp = _tf.mkdtemp(prefix="c2force_flow_")
+    sites = {}
+    for f in ("tshort", "tlong", "cjoin", "cbig"):
+        _c2force(src, "--func", f, "--force", "flowlog:", "--keep", os.path.join(kp, f))
+        sites[f] = _flow_sites(os.path.join(kp, f))
+    check("c2force flow: each probe's sites (one tail pair in tshort and tlong; one copy test in cjoin and cbig)",
+          [len(sites[f].get("tailmerge", [])) for f in ("tshort", "tlong")] +
+          [len(sites[f].get("codemotion", [])) for f in ("cjoin", "cbig")], [1, 1, 1, 1])
+    ins = lambda o: _re.search(r"forced listing against the unforced one: bdiff \d+ \((\d+) -> (\d+)", o)   # noqa: E731
+    tl = (sites["tlong"].get("tailmerge") or ["L0,L0"])[0]
+    out = _c2force(src, "--func", "tlong", "--force", "tailmerge:%s=off" % tl, "--run", drv)
+    m = ins(out)
+    check("c2force flow tlong: the merged 24-byte tail kept in both arms (tailmerge off: 4 more instructions), run equal",
+          (_flow(out), m and int(m.group(2)) - int(m.group(1)), bool(_re.search(r"outputs EQUAL", out))),
+          ({"tailmerge %s off" % tl: "applied"}, 4, True))
+    ts = (sites["tshort"].get("tailmerge") or ["L0,L0"])[0]
+    cms = [y for x in sites["tshort"].get("codemotion", []) for y in ("--force", "codemotion:%s=off" % x)]
+    out = _c2force(src, "--func", "tshort", "--force", "tailmerge:%s=on" % ts, *(cms + ["--run", drv]))
+    m = ins(out)
+    check("c2force flow tshort: the 15-byte tail merged (tailmerge on, and codemotion off so FgCodeMotion does not copy "
+          "it back): one instruction fewer, run equal",
+          (_flow(out).get("tailmerge %s on" % ts), m and int(m.group(1)) - int(m.group(2)),
+           bool(_re.search(r"outputs EQUAL", out))), ("applied", 1, True))
+    cj, cb = (sites["cjoin"].get("codemotion") or ["L0"])[0], (sites["cbig"].get("codemotion") or ["L0"])[0]
+    out = _c2force(src, "--func", "cjoin", "--force", "codemotion:%s=off" % cj, "--run", drv)
+    out2 = _c2force(src, "--func", "cbig", "--force", "codemotion:%s=on" % cb, "--run", drv)
+    check("c2force flow cjoin / cbig: the small join not copied (2 instructions fewer), the 30-byte one copied (4 more); "
+          "runs equal", ([int(m.group(2)) - int(m.group(1)) for m in (ins(out), ins(out2)) if m],
+                         len(_re.findall(r"outputs EQUAL", out + out2))), ([-2, 4], 2))
+    # the skippable calls that did something in skips (their return value is logged): each turned off on its own
+    _c2force(src, "--func", "skips", "--force", "flowlog:", "--keep", os.path.join(kp, "skips"))
+    did = sorted(set((m.group(1), m.group(2)) for m in _re.finditer(
+        r"^# c2force flow \S+ (ftail|headmerge|crossjump|blockmove) (\S+?)#\d+ call ([0-9a-f]+)$",
+        open(os.path.join(kp, "skips", "forced", "c2trace.log"), errors="replace").read(), _re.M) if m.group(3) != "0"))
+    res = []
+    for k, x in did:
+        o = _c2force(src, "--func", "skips", "--force", "%s:%s=off" % (k, x), "--run", drv)
+        b = _re.search(r"forced listing against the unforced one: bdiff (\d+)", o)
+        res.append((k, _flow(o).get("%s %s off" % (k, x)), bool(b and int(b.group(1)) > 0),
+                    bool(_re.search(r"outputs EQUAL", o))))
+    check("c2force flow skips: the fall-through tail, both head merges and the cross jump c2 made, each turned off "
+          "(the call skipped: the code changes), runs equal",
+          (sorted(k for k, _, _, _ in res), all(r[1:] == ("applied", True, True) for r in res)),
+          (["crossjump", "ftail", "headmerge", "headmerge"], True))
+    orig = _orig_listing(_keep_obj(src, tl, os.path.join(kp, "orig")), "_tlong", os.path.join(kp, "orig_tlong.s"))
+    wfile = os.path.join(kp, "w.c2force")
+    out = _c2force(src, "--func", "tlong", "--asm-vs", orig, "--derive", "flow", "--write-directives", wfile)
+    check("c2force flow derive: against tlong forced with its tail kept apart, `--derive flow` finds `tailmerge ... off` "
+          "(bdiff 0) and writes it",
+          (bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M)),
+           [x.strip() for x in open(wfile) if x.startswith("tailmerge ")]), (True, ["tailmerge _tlong %s off" % tl]))
+
+
+def _keep_obj(src, site, keep):
+    """The object of flow.c forced with `tailmerge SITE off` on tlong (the "original" of the derive check)."""
+    _c2force(src, "--func", "tlong", "--force", "tailmerge:%s=off" % site, "--keep", keep)
+    return os.path.join(keep, "forced", "flow.obj")
+
+
+c2force_flow_tests()

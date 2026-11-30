@@ -721,6 +721,69 @@ def nonconst(e):
 
 # ------------------------------------------------------------------------------------------------- analysis
 
+ADDR2 = re.compile(r"\[(\w+):[0-9a-f]+\+(\w+):[0-9a-f]+\*(\d+)\+(-?\w+)\]")
+
+
+def fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing):
+    """{event index: ([site], how)} for the pass-2 OPADD sorts of two non-constant operands whose tuple is no
+    instruction of the codegen IL: such an add was folded into an address, `[A + B*s + d]` in the codegen IL, A its
+    first sorted operand (the base) and B its second (the index). The sort records no pointer to the address it
+    became, so the two are paired per source line, the k-th such sort with the k-th two-register address of the
+    line (codegen IL order; an address repeated with the same two temps counted once), only where both counts are
+    equal. A scale-1 address is a `[base + index]` site (kind sib) of the final instruction that has it, the base the
+    register of A: the original's SIB order against ours is the sort's verdict (M&B 0x4caa40: `[edx+ecx]` against the
+    original's `[ecx+edx]`, `swap 844`). A scaled index (`[p + i*4]`) is fixed by codegen, not by the sort."""
+    in_cg = {q for q, _m, _t in cgl}
+    want = collections.defaultdict(list)
+    for (i, e), p in zip(sorts, ptrs):
+        if e[1] == 2 and e[2] == "OPADD" and nonconst(e) == [0, 1] and len(e[4]) <= 3 and p not in in_cg:
+            want[e[3]].append(i)
+    if not want:
+        return {}
+    have, seen = collections.defaultdict(list), set()
+    for q, _m, t in cgl:
+        ln = t.split()
+        line = int(ln[3]) if len(ln) > 3 and ln[3].isdigit() else None
+        for m in ADDR2.finditer(t.split("|", 1)[-1].split(";")[0]):
+            key = (m.group(1), m.group(2), m.group(3))
+            if key in seen:
+                continue
+            seen.add(key)
+            have[line].append((q, m.group(1), m.group(2), int(m.group(3))))
+    out = {}
+    for line, idx in want.items():
+        adds = have.get(line, [])
+        if len(adds) != len(idx):
+            for i in idx:
+                out[i] = ([], "its tuple is no instruction of the final code (folded into an address, or removed): "
+                              "line %s has %d such sort(s) and %d two-register address(es), not paired" % (
+                                  line, len(idx), len(adds)))
+            continue
+        for i, (q, a, b, sc) in zip(idx, adds):
+            if sc != 1:
+                out[i] = ([], "folded into the scaled address `[%s + %s*%d]`: codegen puts the scaled operand in the "
+                              "index whatever the sort" % (a, b, sc))
+                continue
+            # the final IL names the address's temps with their registers (`[ecx=t138:1004+eax=t67:1004*1+0]`;
+            # tuple memory is reused after codegen, so the codegen tuple is no key): every instruction with it
+            pat = re.compile(r"\[(\w+)=%s:[0-9a-f]+\+(\w+)=%s:[0-9a-f]+\*1\+" % (re.escape(a), re.escape(b)))
+            sites = []
+            for k, j in sorted(al.items()):
+                fm = pat.search(final[j][2])
+                if not fm:
+                    continue
+                for x in by_k.get(k, []):
+                    if x["kind"] == "sib" and re.search(r"\[%s \+ %s\b" % (fm.group(1), fm.group(2)), x["text"]):
+                        sites.append(x)
+            sites = sites[:1] if len({x["ops"] for x in sites}) == 1 else sites   # one address used twice
+            if len(sites) != 1:
+                out[i] = ([], "folded into the address `[%s + %s]` (codegen tuple %x): %d sites in our final code" % (
+                    a, b, q, len(sites)))
+                continue
+            out[i] = (sites, " (folded into the address `%s`: the base is its first operand)" % sites[0]["text"])
+    return out
+
+
 def analyse(f, bundle_f, orig, symkeys):
     """-> [rec] per pass-2 sort of f: dict(e, idx, status, why, want (operand indices in the wanted order), ours,
     theirs)."""
@@ -823,6 +886,7 @@ def analyse(f, bundle_f, orig, symkeys):
             return None, "no site in the original with these operand values"
         return None, "the original has %d such sites, ours %d" % (len(b) or len(tlc.get(lkey(s), [])),
                                                                   len(a) if b else len(olc[lkey(s)]))
+    folded = fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing)
     recs = []
     for (i, e), p in zip(sorts, ptrs):
         if e[1] != 2:
@@ -836,7 +900,7 @@ def analyse(f, bundle_f, orig, symkeys):
         if len(nc) < 2:
             r["status"], r["why"] = "fixed", "a constant operand sorts last"
             continue
-        if len(e[4]) > 2:
+        if len(e[4]) > 2 and not (i in folded and folded[i][0]):   # `[a + b + 8]`: the constant sorts last
             r["status"], r["why"] = "n-ary", "%d operands: chains are not read" % len(e[4])
             continue
         if forced(codegen.get(p)):
@@ -882,6 +946,12 @@ def analyse(f, bundle_f, orig, symkeys):
                     todo += [(y, d + 1) for y in il_srcs(codegen[q])[:1]]
             cand = [s for k in al if final[al[k]][0] in dps for s in by_k.get(k, []) if s["fam"] in fams]
             how = " (found by the tuple of a source's definition)" if cand else ""
+        if not cand and i in folded:
+            # an OPADD folded into an address (`[base + index]`): its first operand is the base (M&B 0x4caa40)
+            cand, how = folded[i]
+            if not cand:
+                r["status"], r["why"] = "gone", how
+                continue
         if not cand:
             js = [k for k in al if final[al[k]][0] == p]
             r["status"] = "gone"

@@ -886,9 +886,19 @@ def _fpexport(fn):
     return out
 
 
+def kname(im):
+    """The value name of an integer-constant candidate (`k0`, `k-1`, `k1000`: what c2force's `reg FUNC k0 REG` and the
+    DLL call it; every constant's regs row is `imm0`), else None. Takes a row or its `imm` dict."""
+    im = im.get("imm", im) if isinstance(im, dict) else None
+    return "k%d" % im["value"] if im and im.get("kind") == "const" and isinstance(im.get("value"), int) else None
+
+
 def _immnote(im):
-    """'   = 1000 (const, 4 bytes)' for an immediate candidate's description, '' otherwise."""
-    return "   = %s (%s, %s bytes)" % (im["text"], im["kind"], im["size"]) if im else ""
+    """'   = 1000 (const, 4 bytes) k1000' for an immediate candidate's description, '' otherwise."""
+    if not im:
+        return ""
+    kn = kname(im)
+    return "   = %s (%s, %s bytes)%s" % (im["text"], im["kind"], im["size"], " " + kn if kn else "")
 
 
 def _whysel(r, why):
