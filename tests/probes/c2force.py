@@ -13,6 +13,22 @@ def _c2force(*args):
     return r.stdout + r.stderr
 
 
+def _orig_listing(obj, sym, path):
+    """A forced object's function as an --asm-vs listing (capstone, up to its ret): the 'original' of a derive probe."""
+    import capstone as _cs
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    import coff as _coff
+    secs, syms, _ = _coff.parse_coff(obj)
+    si, off = syms[sym]
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
+    with open(path, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    return path
+
+
 def _dirs(out):
     """{VAR=REG: 'applied' / 'same' / 'REFUSED <reason word>' / 'not reached'} from c2force's directive lines."""
     d = {}
@@ -258,6 +274,42 @@ def c2force_sched_tests():
     out = _c2force(src, "--func", "args", "--force", "order:0:4<6<2")
     check("c2force order args: a chain 4<6<2 holds in part (4<6), 6<2 refused", _orders(out),
           {"0:4<6<2": "PARTLY not-ready"})
+    # a forced match with a chain applied in part: --write-directives keeps no refused pair (the chain trimmed to the
+    # part that applied, re-verified to give the same code), so a check that requires every directive applied passes
+    import tempfile as _tf, json as _json
+    keep = _tf.mkdtemp(prefix="c2force_trim_")
+    _c2force(src, "--func", "args", "--force", "order:0:4<6<2", "--keep", keep)
+    orig = _orig_listing(os.path.join(keep, "forced", "sched.obj"), "_args", os.path.join(keep, "orig_args.s"))
+    wfile = os.path.join(keep, "w.c2force")
+    out = _c2force(src, "--func", "args", "--force", "order:0:4<6<2", "--asm-vs", orig, "--write-directives", wfile)
+    lines = [x.split(None, 2)[2].strip() for x in open(wfile) if x.startswith("order ")]
+    out2 = _c2force(src, "--func", "args", "--directives", wfile, "--asm-vs", orig)
+    check("c2force order args: a forced match with 4<6<2 PARTLY writes the chain trimmed to 4<2 (re-verified), which "
+          "replays all applied, bdiff 0",
+          (bool(_re.search(r"^# trimmed a directive applied in part", out, _re.M)), lines, _orders(out2),
+           bool(_re.search(r"forced bdiff 0 rdiff 0$", out2, _re.M))),
+          (True, ["0 4 < 2"], {"0:4<2": "applied"}, True))
+    # derive: a wanted order 1 6 4 2 (the traced one is 1 2 4 6) puts lex 6 before the predecessors it waits on (its
+    # mov eax,[eax] overwrites the eax that 2 and 4 read): closed over them, 4 and 2 are pulled up before 6 in the
+    # wanted order's own sequence, so the chain is 1<4<2<6, which applies
+    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
+            "regs = c2force.sched_regions(%r, [], %r, '_args')\n"
+            "k, texts, lexo, want, how, dag = regs[0]\n"
+            "w = [1, 6, 4, 2] + [x for x in lexo if x not in (1, 2, 4, 6)]\n"
+            "d = c2force.derive_orders([(k, texts, lexo, w, 'test', dag)], '_args')\n"
+            "print(json.dumps([d[0][2], d[0][4][0] if d[0][4] else None, d[0][4][1] if d[0][4] else None]))"
+            % (HERE, src, os.path.join(keep, "close")))
+    r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
+    try:
+        raw, closed, waits = _json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raw = closed = waits = None
+        print(r.stdout[-2000:], r.stderr[-2000:])
+    out = _c2force(src, "--func", "args", "--force", "order:0:" + "<".join(map(str, closed or [0, 0])))
+    check("c2force order derive: the chain 1<6<4<2<3 (lex 6 before the 4 and 2 it waits on) is closed over them to "
+          "1<4<2<6, which applies",
+          (raw, closed, waits, list(_orders(out).values())),
+          ([1, 6, 4, 2, 3], [1, 4, 2, 6], [[6, [4, 2]]], ["applied"]))
 
 
 c2force_sched_tests()

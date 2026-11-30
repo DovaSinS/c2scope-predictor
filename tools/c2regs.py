@@ -356,6 +356,20 @@ def _grname(sn, key, knd):
     return nm or "?"
 
 
+def field_name(sn, v):
+    """`VAR+OFF` for an aggregate field's web (13.10 FPColor's list insert, hooks.regs_fp event 5): a member SYM of an
+    equivalence class (il_sym.md 5.3) has no SSR of its own, so its regs name is local<key>; v = the class base's SSR
+    name, the member's offset (+0x24) and the base's. None for a SYM with a name of its own, or a base without one.
+    The same name the DLL gives the web (c2trace.py fgrfield), so `fpreg FUNC t+4 st` names t's field at 4."""
+    if isinstance(sn, str) and sn.startswith('"') and sn.strip('"'):
+        return None
+    bn, off, boff = v
+    if not (isinstance(bn, str) and bn.startswith('"') and bn.strip('"')) or not isinstance(off, int):
+        return None
+    b = bn.strip('"')
+    return "%s+%d" % (b[1:] if b.startswith("_") else b, s32(off) - (s32(boff) if isinstance(boff, int) else 0))
+
+
 def _sbvset(v):
     """Web numbers in an SBV logged as (base, bits) chunk pairs (13.10: 32-bit chunks); stops at the first '?'."""
     out = []
@@ -422,6 +436,10 @@ def _fpev(cur, ev, k, v, grs):
         lst.append((b, w, None, cost, delta, bb, name, succ, extra))
         return
     if name == "ins":
+        nm = _grname(*v[7:10])
+        fld = field_name(v[7], v[10:13]) if len(v) >= 13 else None
+        if fld:                     # an aggregate field's web (unnamed member SYM): its name as `fpreg` takes it
+            cur.setdefault("_fields", {})[nm] = fld
         fp["ev"].append(dict(t="ins", npass=fp["n"], gr="%x" % v[0], num=v[1], prio=s32(v[2]), ben=s32(v[3]),
                              defOrd=v[4], nrefs=v[5], head=("%x" % v[6]) if v[6] else None,
                              name=_grname(*v[7:10]), kind=KIND.get(v[9] & 0xff, "k%d" % (v[9] & 0xff))

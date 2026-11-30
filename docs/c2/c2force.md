@@ -39,6 +39,9 @@ c2trace.dll may predate the force code).
 `--write-directives FILE` is rewritten after the forced compile without the directives that did nothing there
 (refused, or not reached: each keeps c2's own choice, so the forced object is the same without them), which stay in
 the file as `# dropped` comments; a check that requires every directive applied then passes on the file as written.
+When the forced code is the original's, a directive applied only in part (an order chain with a refused pair, a
+PARTLY fpreg or spill) is left out or trimmed to the part that applied, re-verified by a forced compile ("Deriving
+from the original" below).
 `--minimize` (x86, with `--asm-vs` and `--write-directives`, when the forced code is the original's) then leaves out
 every directive the match does not need, one forced compile per trial, and shortens each order chain node by node
 (Spore 00fe49e0: 5 derived lines -> 4, the two chains 4 and 16 nodes -> 2 and 8; replayed, bdiff 0).
@@ -412,6 +415,63 @@ scratch,order`): the order chain `1 22 < 25 < 23 < 26 < 24` was derived through 
 folds into a `cmp` after scheduling, so the lex numbers do not line up) and took the forced code from bdiff 0 to 4;
 it is now dropped with the warning and the result is bdiff 0 (the row's landed scratch-only file).
 
+**A mislocated chain is closed over our DAG before it is dropped.** When a derived chain puts a node before a
+predecessor it waits on in our DAG (an edge that holds it back, breakable ones aside; an x87 node also waits on every
+x87 node of lower lex, the DLL's `x87-order` rule), that pair can only be refused `not-ready`. The derive prints
+`#     not-ready in our DAG: lex A waits on B, C (after it in the chain); closed over them: order ...` and the
+closed chain: the wanted order with each node preceded by the predecessors it waits on, pulled up (recursively) from
+later in the order in the order's own sequence, then cut to the part that differs from ours as before. drop_worse
+scores the closed chains first (one more forced compile) and keeps them unless they are worse (on a tie too: every
+pair of a closed chain can hold), `# order chain(s) closed over the DAG predecessors they wait on (...)`; only then is
+a chain that still makes the code worse dropped. The `not-ready` refusals of a forced compile name the unissued
+predecessors the same way (`lex 16 waits on unissued lex 15`).
+
+**Placing the original's order through our listing (schedwant.want_from_listing), three misplacements fixed.**
+- Instructions whose text differs only by allocation and push depth (another register, an esp offset moved by a pop
+  ours issues earlier) were matched by mnemonic in place: M&B 0x43f560's result stores and their stack loads, where a
+  store took a load's place. Before the mnemonic steps they are now matched by shape: first the frame shape
+  (`fshape`: registers masked, each esp offset read as a frame offset, offset minus the push depth `esp_depths` walks
+  on each side, so `[esp+0x28]` after two pops is `[esp+0x30]` before them), then the shape with esp offsets masked
+  (`oshape`), each in place, then nearby.
+- A node with no code of its own (an x87 `OPPAREN`, a pseudo-op) has the offset of the next instruction. When another
+  node at that offset is the instruction (its mnemonic), only that one is matched; the pseudo node keeps its slot, as
+  an unmatched node does. Matched as well, it took a second original instruction of the same text: M&B 0x4dc350's
+  OPPAREN 4 at the `fsub [real]` 5's offset matched the previous corner's fsub, so the chain began `5 < 1 < 2`;
+  0x49ebd0's OPPAREN 9 at the `lea`'s offset came after the `fld` 11 that waits on it.
+- An instruction the original issues more than 8 instructions away (`near`) from where the alignment puts ours is
+  matched by its text when exactly one unused instruction of the region's stretch of the original has it (from
+  `near` before its first match to at least the region's node count after it; a node with no anchor near it too). Unmatched,
+  it kept its traced slot, which is early when ours issues it early: 0x4dc350's epilogue `pop edi` (`_epop` 17), ours
+  at cycle 3 and the original's after the third corner store (13), was put before the OPPAREN 4.
+
+M&B (cl 13.10.3052, every kind derived; aligned bdiff of the forced code, and M&B's `c2force_chk.py` on the written
+file):
+
+| VA | before: derived chain | bdiff | after: derived (closed) chain | bdiff | c2force_chk before / after |
+|---|---|---|---|---|---|
+| 0x49ebd0 | `31 < 11 < 4 < 6 < 10 < 9 < 12` (11<.. refused not-ready), `swap 192` | 7 | `31 < 9 < 11 < 4 < 12 < 10 < 6 < 13`, `swap 192` | **0** | FAIL / ok |
+| 0x4dc350 | r1 `78 < 81 < 79`, r2 `5 < 1 < 2 < 6 < 3 < 17 < 4 < 7 < 8 < 9 < 10` (both PARTLY) | 4 | r2 `2 < 6 < 3 < 4 < 5 < 7 < .. < 13 < 17 < 14` | **0** | FAIL / ok |
+| 0x4e85d0 | r4 `20 < 10 < 16 < 15 < 17` (16<15 not-ready: 16's OPPAREN 15) | 0 | r4 `15 < 10 < 16 < 17` | 0 | FAIL / ok |
+| 0x43f560 | r2 `76 < 80 < 81 < 79`, r3 `6 < 7 < 10 < 13` (both PARTLY) | 24 | r3 `1 < 2 < 3 < 4 < 6 < 7 < 11 < 10 < 13 < 5 < 8 < .. < 19 < 18 < 20` | **0** | FAIL / ok |
+
+0x43f560 ran with `--derive reg,slot,colour,scratch,order,fpreg,spill` (its swap derive reads nothing to swap and
+its unit's trace takes 30 minutes); its derived scratch line is dropped as worse once the order holds (bdiff 18 with
+it, 0 without). The derived chains are the hand-written ones of mountandblade-decomp's match/c2force but for the
+place of an OPPAREN (no code) and nodes already in our order.
+
+**`--write-directives` with a match keeps no line applied in part.** M&B's c2force_chk fails a row whose replay
+reports any directive PARTLY, and a derive whose forced code matched with a chain PARTLY wrote that chain (0x4e85d0,
+`20 < 10 < 16 < 15 < 17`, pair 16<15 not ready: `MATCH (1 applied, 1 partly)` and landed). Now, when the forced code
+is the original's (bdiff 0), each PARTLY directive (an order chain with refused pairs, an fpreg or spill that held for
+some pieces only) is tried, one forced compile each, in this order: left out; for a chain, cut at its refused pairs
+(the runs of applied pairs, one line each); the chain without the nodes that waited (the first node of each refused
+pair); without each refused pair's second node. The first trial that gives the same instructions as the forced match,
+with every pair of the trimmed lines holding, replaces the line (`# trimmed a directive applied in part (...): OLD ->
+NEW`, and a `# trimmed` comment in the file). With none, the line stays and `# WARNING: kept a directive applied in
+part` says so. 0x4e85d0's old chain is written as `20 < 10 < 16` and `15 < 17`, which replay all applied, bdiff 0.
+Probe: sched.c `args` `4<6<2` (PARTLY) against its own forced code is written as `4 < 2` (the run `4 < 6` alone leaves
+2 first, since what the chain forced is 4 before 2), replayed all applied, bdiff 0.
+
 **Slots: the frame check.** The slot derive reads the original's offsets twice, by the original's own push depth
 (c2slots `orig_map`, a fitted shift per region) and, in an ESP frame, by our push depth at each aligned instruction
 (slotwant's `orig_keys_ourdepth`, the reading `slotwant --diag` uses), and keeps per element the better-voted one.
@@ -555,6 +615,16 @@ applies to every web named VAR (a `regs` row name), its pieces included.
 Probes: `nest3` (tieorder.c tf_blk's shape: a, b, c; then a+b, b+c, c+a): c, split where b ends, popped first is
 kept and the code is 2 instructions shorter; `b mem` leaves b in memory; `across`: x lives across an external call,
 `x st` PARTLY (split at the call by FPInitialRegPressure whatever its priority; its pieces on the stack).
+
+**Aggregate fields: `fpreg FUNC t+4 st`.** A struct local whose fields c2 keeps apart (`vector4 t; t.y = d.y *
+len; ...`) has no regs row of its own: each field is a member SYM of t's equivalence class (il_sym.md 5.3: SSR 0, base
++0x08, offset in the base +0x24), so its x87 web's regs name is `local<key>` (M&B 0x439d60: `local22`, `local19`,
+`local21` for t.x, t.y, t.z), which no source edit can name and which moves with any edit. VAR may now be the field
+as `BASE+OFF` (the base's name, the member's byte offset in it): the DLL compares it with the web's field name as well
+as its regs name (fgrfield), and `regs` reads the same name from FPColor's list insert (hooks.regs_fp event 5 logs the
+base SYM's name and both offsets; c2regs.field_name, `fn["_fields"]`: 0x439d60 `{local19: t+4, local21: t+8, local22:
+t+0}`). The fpreg derive emits that name for a field's web (`#   fpreg FUNC t+4 st`), and the report reads it back.
+The field is named by offset, not member name: c2 has no member names.
 
 **Derive (kind `fpreg`, last).** The original's stack code has no names, so this is a search: each x87 web c2 left
 off the stack (temps and constants aside) is tried as `st` on top of everything derived before it, at most 12, one
@@ -738,7 +808,8 @@ spill.c `walk` (`spill p`: p from a callee-saved register to its home, `zz` not 
 `hi` in one loop, run equal), the derive (the forced walk as the original: the search finds `spill p`, bdiff 0);
 colours.c `three` `pad -8 4` in an ESP and an EBP frame (exit 3, counted `test-only pad`, the PAD note, run equal)
 and `pad -200 4` refused noboundary. The probe file: 59 checks ok on 13.10.3052 and 13.10.3077, 56 on 15.00 and
-14.00 (fpreg's 3 skipped), none failing. `--hookchk`: all five builds ok (the spill point on the four x86 ones).
+14.00 (fpreg's 3 skipped), none failing; with the chain closure and PARTLY trimming probes (sched.c `args`, "Deriving
+from the original"), 61 and 58. `--hookchk`: all five builds ok (the spill point on the four x86 ones).
 
 ### The colour sort below T = 128 (13.10) [C]
 

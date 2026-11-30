@@ -785,18 +785,84 @@ def parse_order(text):
     return int(m.group(1)), [int(x) for x in m.group(2).split("<")]
 
 
-def rewrite_directives(path, lines, dead):
+def rewrite_directives(path, lines, dead, fix=None):
     """Rewrite a --write-directives FILE without the directives the forced compile refused or never reached (index
     order = the file's directive order). A refused or unreached directive keeps c2's own choice, so leaving it out
-    gives the same forced object; a kept one would make every later check report a refusal. They stay as comments."""
+    gives the same forced object; a kept one would make every later check report a refusal. They stay as comments.
+    `fix` ({index: replacement lines}, trim_partly): a PARTLY directive trimmed to its applied pairs, or left out."""
+    fix = fix or {}
     with open(path) as f:
-        head = [x for x in f if x.startswith("#")]
+        head = [x for x in f if x.startswith("#") and not x.startswith(("# dropped", "# trimmed"))]
     with open(path, "w") as f:
         f.writelines(head)
-        f.writelines(x + "\n" for k, x in enumerate(lines) if k not in dead)
+        f.writelines(y + "\n" for k, x in enumerate(lines) if k not in dead for y in fix.get(k, [x]))
         f.writelines("# dropped (refused or not reached in the forced compile): %s\n" % x
                      for k, x in enumerate(lines) if k in dead)
-    print("# %s rewritten: %d directive(s) that did nothing left out (refused or not reached)" % (path, len(dead)))
+        f.writelines("# trimmed (applied in part; the match holds %s): %s\n" % (
+            "with the part that applied" if fix[k] else "without it", x) for k, x in enumerate(lines) if k in fix)
+    print("# %s rewritten: %d directive(s) that did nothing left out (refused or not reached)%s" % (
+        path, len(dead), ", %d applied in part trimmed or left out" % len(fix) if fix else ""))
+
+
+def trim_partly(src, cl, keep, func, fname, lines, flines, dead, L1, say=print):
+    """With a forced match, the directives the report called PARTLY (PARTLY: an order chain with refused pairs, an
+    fpreg or spill that held for some pieces only), so the written file has none: each is left out if the forced
+    code is the same without it, else (an order chain) cut to the part that applied (its runs of applied pairs; the
+    chain without the nodes that waited, the first of each refused pair; without each refused pair's second node:
+    sched.c `args` 4<6<2 -> 4<2: what the chain forced is 4 before 2, and the run 4<6 alone
+    leaves 2 first); each trial is one forced
+    compile, kept only when it gives the same instructions as the forced match (L1) and the trimmed chain's pairs all
+    hold. A directive no trial can replace stays, with a note (M&B's c2force_chk fails a PARTLY line: 0x4e85d0's chain
+    pair 16<15, not ready). `lines` / `flines`: every directive as compiled / as the file has it (index = directive
+    index). -> {index: replacement lines ([] = left out)}."""
+    fix, n = {}, [0]
+
+    def same(cand):
+        n[0] += 1
+        ls = [y for k, x in enumerate(lines) if k not in dead for y in cand.get(k, [x])]
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % n[0]), func,
+                                  [tuple(x.split()[1:4]) for x in ls if x.startswith("reg ")],
+                                  [x for x in ls if not x.startswith("reg ")])
+        L = tsweep.listing_instrs(asm, fname)
+        if list(L) != list(L1) or tsweep.bdiff(L, L1):
+            return False
+        _, picks = order_log(log)
+        for k, rep in cand.items():
+            for x in rep:
+                m = re.match(r"order (\S+) (\d+) (.*)", x)
+                if m:
+                    got = next((v for (fn, rr), v in picks.items() if rr == int(m.group(2)) and
+                                fn in (m.group(1), "_" + m.group(1))), None)
+                    if chain_bad([int(y) for y in m.group(3).split("<")], got):
+                        return False
+        return True
+    for k in sorted(PARTLY):
+        if k in dead:
+            continue
+        x = flines[k]
+        tries = [[]]
+        m = re.match(r"order (\S+) (\d+) (.*)", x)
+        if m and PARTLY[k]:
+            ch, bad = [int(y) for y in m.group(3).split("<")], PARTLY[k]
+            line = lambda c: "order %s %s %s" % (m.group(1), m.group(2), " < ".join(map(str, c)))   # noqa: E731
+            # the chain cut at its refused pairs; the chain without the nodes that waited (each refused pair's
+            # first: its applied pairs, and the picks they forced past it, kept as one chain); without each refused
+            # pair's second node
+            for c in ([chain_runs(ch, set(bad))], [[[y for y in ch if y not in {a_ for a_, _ in bad}]]],
+                      [[[y for y in ch if y not in {b_ for _, b_ in bad}]]]):
+                c = [r for r in c[0] if len(r) >= 2]
+                if c and [line(r) for r in c] not in tries and [line(r) for r in c] != [x]:
+                    tries.append([line(r) for r in c])
+        for t in tries:
+            if same({**fix, k: t}):
+                fix[k] = t
+                say("# trimmed a directive applied in part (the forced match holds %s): %s%s" % (
+                    "with the part that applied" if t else "without it", x, "".join(" -> " + y for y in t)))
+                break
+        else:
+            say("# WARNING: kept a directive applied in part: the forced code is not the match without it%s: %s" % (
+                " or with only the part that applied" if len(tries) > 1 else "", x))
+    return fix
 
 
 def forced_bdiff(src, cl, keep, func, lines, orig, fname):
@@ -831,13 +897,15 @@ def forced_score(src, cl, keep, func, fname, orig, dirs, sdirs, cdirs, odirs, kd
 
 
 def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs=(), say=print, per_line=4,
-               xdirs=()):
+               xdirs=(), fixes=None):
     """The derived directives of a kind (`der`: what this run derived, per kind) are left out when the forced code is
     closer to the original without them (bdiff, then rdiff: aligned scores). Kinds are tried downstream first (order,
     scratch, slot, reg: leaving out a later kind never invalidates the names an earlier one derived); a kept order or
     slot kind of 2..per_line lines is then tried line by line the same way. Every leaving-out is printed as a WARNING
     naming the lines. M&B 0x51ee80: an order chain derived through a mislocated lex (the original's load folded into a
-    cmp after scheduling) took the forced code from 0 to 4 (bdiff) and nothing said so. -> the four lists, as kept."""
+    cmp after scheduling) took the forced code from 0 to 4 (bdiff) and nothing said so. `fixes` ({derived order
+    directive: the same chain closed over the DAG predecessors it waits on}, derive_orders): those closed chains are
+    tried first, and kept unless worse. -> the lists, as kept."""
     orig = tsweep.orig_instrs(asm_vs)
     cur = {"reg": list(dirs), "slot": list(sdirs), "scratch": list(cdirs), "order": list(odirs), "colour": list(kdirs),
            "swap": list(xdirs)}
@@ -852,6 +920,26 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
     text = {"reg": lambda d: "reg %s %s %s" % d, "slot": lambda d: "slot %s %s %d" % d,
             "scratch": lambda d: "scratch %s %s %s" % d, "order": lambda d: order_lines([d])[0],
             "colour": lambda d: colour_lines([d])[0], "swap": lambda d: swap_lines([d])[0]}
+    fixes = fixes or {}
+    fk = lambda d: (d[0], d[1], tuple(d[2]))     # noqa: E731  (an order directive's chain is a list)
+    fx = lambda d: fixes.get(fk(d), d)           # noqa: E731
+    rep = [d for d in der.get("order", []) if fk(d) in fixes and d in cur["order"]]
+    if rep:
+        # a chain with a node before a predecessor it waits on in our DAG (mislocated by the alignment) is closed over
+        # those predecessors first, and only then, if that is still worse than without it, dropped below. The closed
+        # chain is kept on a tie: every pair of it can hold, so no pair is refused not-ready.
+        trial = dict(cur, order=[fx(d) for d in cur["order"]])
+        sc = score(trial)
+        if sc <= best:
+            say("# order chain(s) closed over the DAG predecessors they wait on (bdiff %d rdiff %d with the derived "
+                "chains, %d %d closed):" % (best[0], best[1], sc[0], sc[1]))
+            for d in rep:
+                say("#   %s -> %s" % (text["order"](d), text["order"](fx(d))))
+            der = dict(der, order=[fx(d) for d in der["order"]])
+            cur, best = trial, sc
+        else:
+            say("# order chain(s) closed over the DAG predecessors they wait on: worse (bdiff %d rdiff %d with the "
+                "derived chains, %d %d closed), not used" % (best[0], best[1], sc[0], sc[1]))
     for kind in ("order", "scratch", "slot", "colour", "reg", "swap"):
         mine = [d for d in der.get(kind, []) if d in cur[kind]]
         if not mine:
@@ -903,6 +991,30 @@ def minimize(lines, ok, log=print):
         if lines[i] != x:
             log("#   shortened: %s -> %s" % (x, lines[i]))
     return lines
+
+
+# {directive index: refused (A, B) pairs of an order chain, or None for another kind}: what the last report called
+# PARTLY (applied in part). With a match, --write-directives trims or drops them (trim_partly).
+PARTLY = {}
+
+
+def chain_bad(ch, got):
+    """The pairs of an order chain that do not hold in an issued order (a missing node counts as not holding)."""
+    pos = {x: q for q, x in enumerate(got or ())}
+    return [(a_, b_) for a_, b_ in zip(ch, ch[1:]) if a_ not in pos or b_ not in pos or pos[a_] > pos[b_]]
+
+
+def chain_runs(ch, bad):
+    """An order chain cut at its refused pairs: the runs of applied pairs, each of two nodes or more."""
+    runs, cur = [], [ch[0]]
+    for a_, b_ in zip(ch, ch[1:]):
+        if (a_, b_) in bad:
+            runs.append(cur)
+            cur = [b_]
+        else:
+            cur.append(b_)
+    runs.append(cur)
+    return [x for x in runs if len(x) >= 2]
 
 
 def order_lines(odirs):
@@ -982,22 +1094,98 @@ def sched_regions(src, cl, keep, fname, asm_vs=None, asm_func=None, lines=()):
     return out
 
 
-def derive_orders(regions, fname):
-    """[(fname, region, chain)] for every region whose wanted order differs from the traced one; the chain is the
-    wanted order without its unchanged prefix and suffix (the nodes in place at either end need no constraint)."""
+def _chain_of(want, lexo):
+    """The wanted order without its unchanged prefix and suffix (the nodes in place at either end need no
+    constraint); one node of each kept as the chain's anchor."""
+    i = 0
+    while i < len(want) and i < len(lexo) and want[i] == lexo[i]:
+        i += 1
+    j = 0
+    while j < len(want) - i and j < len(lexo) - i and want[-1 - j] == lexo[-1 - j]:
+        j += 1
+    return want[max(i - 1, 0):len(want) - max(j - 1, 0)]
+
+
+def dag_preds(reg):
+    """{lex: {predecessor lex}} of a schedwant Region: the edges that hold a node back (a breakable edge does not:
+    the DLL's ready test is c2's, every predecessor issued or only breakable ones left). An x87 node (unit 2) also
+    waits on every x87 node of lower lex: the DLL's x87-order rule (c2 issues x87 instructions in IL order)."""
+    N, pred = reg.N, {}
+    for a, b, lat, typ in reg.edges:
+        if a in N and b in N and a != b and (a, b) not in reg.brk:
+            pred.setdefault(N[b]["lex"], set()).add(N[a]["lex"])
+    x87 = sorted(n["lex"] for n in N.values() if isinstance(n.get("unit"), int) and n["unit"] & 0xff == 2)
+    for q, x in enumerate(x87):
+        if q:
+            pred.setdefault(x, set()).add(x87[q - 1])
+    return pred
+
+
+def chain_waits(ch, pred):
+    """[(lex, [predecessor lex])]: each chain node with the predecessors (in our DAG, transitively) the chain puts
+    after it, which it waits on: every pair from it to them is refused not-ready."""
+    pos = {x: q for q, x in enumerate(ch)}
     out = []
-    for k, texts, lexo, want, how, _dag in regions:
+    for q, x in enumerate(ch):
+        seen, todo, late = set(), list(pred.get(x, ())), []
+        while todo:
+            p = todo.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            if pos.get(p, -1) > q:
+                late.append(p)
+            todo.extend(pred.get(p, ()))
+        if late:
+            out.append((x, sorted(late, key=lambda y: pos[y])))
+    return out
+
+
+def dag_close(want, pred):
+    """The wanted order closed over our DAG: each node is preceded by every predecessor it waits on (pulled up from
+    later in the order, recursively, in the order's own sequence), so every pair of the chain can hold. A
+    mislocated node (schedwant placed an instruction before the ones it reads: M&B 0x49ebd0's x87 fld 11 before the
+    OPPAREN 9 it waits on) moves its producers up with it instead of breaking the chain."""
+    pos = {x: q for q, x in enumerate(want)}
+    out, done = [], set()
+
+    def put(x, stack):
+        if x in done or x in stack:
+            return
+        stack.add(x)
+        for p in sorted(pred.get(x, ()), key=lambda y: pos.get(y, 1 << 30)):
+            put(p, stack)
+        stack.discard(x)
+        done.add(x)
+        out.append(x)
+    for x in want:
+        put(x, set())
+    return out
+
+
+def derive_orders(regions, fname):
+    """[(fname, region, chain, how, fix)] for every region whose wanted order differs from the traced one; the chain
+    is the wanted order without its unchanged prefix and suffix (the nodes in place at either end need no
+    constraint). `fix`, when the chain puts a node before a predecessor it waits on in our DAG (a pair that is always
+    refused not-ready), is (the chain closed over those predecessors, [(lex, [waits on])]): tried before the chain
+    is dropped (drop_worse)."""
+    out = []
+    for k, texts, lexo, want, how, dag in regions:
         if not want or want == lexo:
             continue
-        i = 0
-        while i < len(want) and i < len(lexo) and want[i] == lexo[i]:
-            i += 1
-        j = 0
-        while j < len(want) - i and j < len(lexo) - i and want[-1 - j] == lexo[-1 - j]:
-            j += 1
-        ch = want[max(i - 1, 0):len(want) - max(j - 1, 0)]
-        if len(ch) >= 2:
-            out.append((fname, k, ch, how))
+        ch = _chain_of(want, lexo)
+        if len(ch) < 2:
+            continue
+        fix = None
+        reg = dag[0] if dag else None
+        if reg is not None:
+            pred = dag_preds(reg)
+            waits = chain_waits(ch, pred)
+            if waits:
+                fch = _chain_of(dag_close(want, pred), lexo)
+                if len(fch) >= 2 and fch != ch:
+                    fix = (fch, waits)
+        out.append((fname, k, ch, how, fix))
     return out
 
 
@@ -1058,6 +1246,8 @@ def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
             counts["refused" if len(bad) == len(ch) - 1 else "partly"] += 1
             if len(bad) == len(ch) - 1:
                 dead.add(base + k)
+            else:
+                PARTLY[base + k] = [tuple(map(int, x.split(":")[0].split("<"))) for x in bad]
     return counts
 
 
@@ -1282,6 +1472,7 @@ def report_spill(k, d, base, bev, echo, dead, fn0, fn1, counts):
         print(head + " PARTLY   (%s): a piece kept a register (%s); unforced: %s; forced: %s" % (
             pieces, ", ".join(inreg), ", ".join(was) or "-", ", ".join(now)))
         counts["partly"] += 1
+        PARTLY[base + k] = None
 
 
 FLINE = re.compile(r"^# c2force (\d+) applied (\S+) fpreg (\S+) gr ([0-9a-f]+) web ([0-9a-f]+) prio (-?\d+) benefit (-?\d+) "
@@ -1298,8 +1489,15 @@ def fpreg_log(log):
 
 
 def _fp_fates(fn, var):
-    """The `-> reg` column of every x87 row of var (its pieces in pop order), from a regs report."""
+    """The `-> reg` column of every x87 row of var (its pieces in pop order), from a regs report. VAR may be an
+    aggregate field's name, `t+4` (c2regs.field_name: its rows are local<key>)."""
+    var = fp_row(fn, var)
     return [r.get("out") or "?" for r in (fn or {}).get("rows", []) if r["name"] == var and r.get("cls") == 1]
+
+
+def fp_row(fn, var):
+    """The regs row name of an fpreg VAR: itself, or for a field name (`t+4`) the member's local<key>."""
+    return next((k for k, v in ((fn or {}).get("_fields") or {}).items() if v == var), var)
 
 
 def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=12):
@@ -1308,10 +1506,14 @@ def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=1
     tried as `st` on top of the lines kept so far (`given`: the other kinds' directive lines), at most `cap` of them,
     and kept when the forced code comes closer to the original (bdiff, then rdiff)."""
     cand = []
+    fields = fn.get("_fields") or {}
     for r in fn.get("rows", []):
-        if r.get("cls") == 1 and r["name"] not in cand and not str(r.get("out", "")).startswith("x87 stack") and \
+        # an aggregate field's web is named by its field (`t+4`: its row is local<key>, which a source edit cannot
+        # name; the DLL takes either)
+        nm = fields.get(r["name"], r["name"])
+        if r.get("cls") == 1 and nm not in cand and not str(r.get("out", "")).startswith("x87 stack") and \
                 not re.fullmatch(r"(?:t|k\d+_)\d+|_?_real@\w+", r["name"]):
-            cand.append(r["name"])
+            cand.append(nm)
     orig = tsweep.orig_instrs(asm_vs)
 
     def score(lines):
@@ -1359,6 +1561,7 @@ def report_fpreg(k, d, base, fev, echo, dead, fn0, fn1, counts):
                      "nest with the webs coloured before it: FPCheckColorability); unforced: %s; forced: %s" % (
                          pieces, ", ".join(was) or "-", ", ".join(now)))
         counts["partly"] += 1
+        PARTLY[base + k] = None
     elif ok:
         print(head + " applied  (%s); unforced: %s; forced: %s" % (pieces, ", ".join(was) or "-", ", ".join(now) or "-"))
         counts["applied"] += 1
@@ -2792,6 +2995,7 @@ def main(argv):
                 sys.exit("c2force: %s: %r: want `scratch FUNC tN[#k] REG [keep]`" % (a.directives, " ".join(["scratch"] + f)))
             cdirs.append((f[0], f[1], " ".join(f[2:])))
     der = {"reg": [], "slot": [], "colour": [], "scratch": [], "order": [], "swap": []}   # derived this run (drop_worse)
+    fixes = {}                                     # derived order chain -> the chain closed over our DAG (drop_worse)
     if "swap" in derive:                           # upstream of everything else: derived first, then forced below
         _swap_opnames()
         dw, wc = derive_swaps(src, cl, os.path.join(keep, "swap"), fname, a.asm_vs)
@@ -2919,12 +3123,17 @@ def main(argv):
         print("# order directives derived from %s (schedwant: the original's issue order per region; %d regions, %d "
               "differ, %d not located)" % (a.asm_vs, len(regs_), len(dd), nl))
         have = {(f, r) for f, r, _ in odirs}         # a second round keeps the given chain of a region
-        for f, r, ch, how in dd:
+        for f, r, ch, how, fix in dd:
             if (f, r) in have:
                 continue
             odirs.append((f, r, ch))
             der["order"].append(odirs[-1])
             print("#   order %s %d %s   (%s)" % (f, r, " < ".join(map(str, ch)), how))
+            if fix:
+                fixes[(f, r, tuple(ch))] = (f, r, fix[0])
+                print("#     not-ready in our DAG: %s; closed over them: order %s %d %s" % (
+                    "; ".join("lex %d waits on %s (after it in the chain)" % (x, ", ".join(map(str, ps)))
+                              for x, ps in fix[1]), f, r, " < ".join(map(str, fix[0]))))
     if "fpreg" in derive:                         # last: a search on top of every other kind (T35 M3b)
         have = {d[1] for d in xdirs if is_fpreg(d)}
         given = (["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
@@ -2974,7 +3183,7 @@ def main(argv):
 
     if a.asm_vs and any(der.values()):
         dirs, sdirs, cdirs, odirs, kdirs, xdirs = drop_worse(src, cl, keep, a.func, fname, a.asm_vs, dirs, sdirs, cdirs,
-                                                             odirs, der, kdirs, xdirs=xdirs)
+                                                             odirs, der, kdirs, xdirs=xdirs, fixes=fixes)
     if pdirs:                                       # test only: each OFF resolved on the layout the other lines give
         sp, _, _ = slots_snap(src, fname, cl, os.path.join(keep, "slots-pad"), colour_lines(kdirs) + swap_lines(xdirs))
         pdirs = [(f, o, n, resolve_pad(sp, o, n)) for f, o, n, _ in pdirs]
@@ -3003,6 +3212,7 @@ def main(argv):
                                            len(kdirs) + len(pdirs) + len(xdirs)))
     counts = collections.Counter()
     dead, base = set(), 0                       # directives that did nothing: left out of --write-directives
+    PARTLY.clear()
     for k, (f, v, r) in enumerate(dirs):
         es = ev.get(k, [])
         head = "  reg %-12s %-6s" % (v, r)
@@ -3063,9 +3273,17 @@ def main(argv):
         counts.update(report_swaps(xdirs, len(dirs) + len(sdirs) + len(cdirs) + len(odirs) + len(kdirs) + len(pdirs), swap_log(log1),
                                    echo, dead, fpreg_log(log1), fn0, fn1, spill_log(log1)))
     print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
-    if a.write_directives and dead:
-        rewrite_directives(a.write_directives, ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) +
-                           colour_lines(kdirs) + pad_lines(pdirs) + swap_lines(xdirs), dead)
+    used = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + klines   # as compiled
+    flines = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + colour_lines(kdirs) + \
+        pad_lines(pdirs) + swap_lines(xdirs)                                                 # as the file has them
+    fix = {}
+    if a.write_directives and a.asm_vs and [k for k in PARTLY if k not in dead]:
+        L1_ = tsweep.listing_instrs(asm1, fname)
+        if tsweep.bdiff(L1_, tsweep.orig_instrs(a.asm_vs)) == 0:
+            fix = trim_partly(src, cl, os.path.join(keep, "trim"), a.func, fname, used, flines, dead, L1_)
+    if a.write_directives and (dead or fix):
+        rewrite_directives(a.write_directives, flines, dead, fix)
+    final = [y for k, x in enumerate(used) if k not in dead for y in fix.get(k, [x])]   # the file's directives
     if sdirs or kdirs or pdirs:
         print("# slots that moved (listing, unforced -> forced): %s" % (" ".join(slot_moves(asm0, asm1, fname)) or "none"))
 
@@ -3106,8 +3324,7 @@ def main(argv):
                   "difference. Next: find the source edit that makes stock c2 choose them (rasim need/want, slotwant)."
                   % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill")))
             if a.minimize:
-                lines = [x for k, x in enumerate(["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) +
-                                                 klines) if k not in dead]
+                lines = list(final)
                 short = minimize(lines, lambda ls: forced_bdiff(src, cl, os.path.join(keep, "min"), a.func, ls, orig,
                                                                 fname) == 0)
                 with open(a.write_directives, "w") as f:

@@ -98,7 +98,8 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     swap    FUNC K                  # x86: the K-th commutative operand sort (OptLeftWeightTree; add, mul, and, or,
                                     # xor, ==, !=, x87 too) the other way round; a float chain of 3+ is refused `assoc`
     fpreg   FUNC VAR st|mem         # 13.10: FPColor keeps the float value VAR on the x87 stack (st, if c2's own
-                                    # colourability test passes) or drops it to memory (mem)
+                                    # colourability test passes) or drops it to memory (mem); a struct local's
+                                    # field is VAR+OFF (`t+4`: its regs row is an unnamed local<key>)
     corder  FUNC A < B [< ..]       # frame: the colours (slots) of elements A, B in this address order, in the
                                     # positions they hold (when slot lines are refused overlap / noslot as a group;
                                     # x64: local colours only, a frame size change is refused `frame`)
@@ -120,12 +121,17 @@ Workflow:
    `slot FUNC VAR pI` (parameter home I) or `slot FUNC VAR N` (a packed local offset: the listing's `name$` minus the
    argument area); the derive tries them after the registers, on the register-forced compile, and `# frame check:
    the saves moved` is c2's own follow-up, not a problem. Directives that were refused or not
-   reached are left out of the file (kept as `# dropped` comments).
+   reached are left out of the file (kept as `# dropped` comments). With a match, a line applied only in part (an
+   order chain with a refused pair, a PARTLY fpreg / spill) is left out or cut to the part that applied, each
+   re-verified to give the same code (`# trimmed ...`), so a check that requires every line applied passes; one
+   that cannot be trimmed stays with a `# WARNING: kept a directive applied in part`.
 4. Not a match yet? The derive is one pass and a forced register can move other values:
    - derive again on top of what worked: `--directives F.c2force --derive scratch,order` (a second round);
    - drop the registers: `--derive scratch,order` (Spore 00957710 went from 30 to 103 differing bytes with them);
    - the report's `# WARNING: the derived <kind> directive(s) made the forced code worse` names lines it left out
-     (scored by bdiff / rdiff, aligned measures); a mislocated order chain is the usual one;
+     (scored by bdiff / rdiff, aligned measures); a mislocated order chain is the usual one. A chain that puts a
+     node before a predecessor it waits on in our DAG (`#     not-ready in our DAG: lex A waits on B, C`) is first
+     closed over them (`# order chain(s) closed over the DAG predecessors ...`) and dropped only if that is worse;
    - slot lines each refused `overlap` by the element in the wanted slot: the derive adds that element's partner
      line (the two trade slots, `(pair: ...)`); by hand, `sswap FUNC A B`;
    - the original keeps a value in memory where ours has a register (`mov ecx, [esp+N]` against `mov ecx, edi`):

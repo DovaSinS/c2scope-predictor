@@ -726,7 +726,7 @@
    "10711246=edi,edi>0x1c,edi>0xc,ecx,s6,s5,s5>4,ebp>0x14",
    "10711773=esi,esi>0x1c,eax,ebp,edi,edi>4",
    "10711b29=esi,esi>0x1c,eax,ebp,edi,edi>4",
-   "10711946=edi,edi>0x1c,edi>0xc,edi>0x40,edi>0x44,edi>0x24,ebp,edi>0>0>4$,edi>0>0x1c,edi>0>4",
+   "10711946=edi,edi>0x1c,edi>0xc,edi>0x40,edi>0x44,edi>0x24,ebp,edi>0>0>4$,edi>0>0x1c,edi>0>4,edi>0>8>0>4$,edi>0>0x24,edi>0>8>0x24",
    "@FPSpillcosts@8",
    "@FPRemoveSplitGlobregs@8=eax>0>0,eax>0>8,eax>0>4>0,eax>0>4>8,eax>0>4>4>0,eax>0>4>4>8,eax>0>4>4>4>0,eax>0>4>4>4>8",
    "@FPCheckColorability@12=s2,s2>0x1c,g10881d70>0>8>0>0x1c&/xeax",

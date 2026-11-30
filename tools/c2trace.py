@@ -898,6 +898,20 @@ static void fgrname(DWORD gr, char *nm, int max) {   /* the `regs` row name (c2r
     else _snprintf(nm, max, "k%d_%lu", k, key);
     nm[max - 1] = 0;
 }
+static int fgrfield(DWORD gr, char *nm, int max) {   /* an aggregate field's web: a member SYM of an equivalence
+                                                       * class (il_sym.md 5.3) has no SSR, so fgrname gives it
+                                                       * local<key>; this gives `VAR+OFF` (the base's name, the member's
+                                                       * offset in it), as c2regs.field_name does. 0 if not one */
+    DWORD sym = rd(gr), base = sym ? rd(sym + 8) : 0, rec = base ? rd(base) : 0, sp = rec ? rd(rec + 4) : 0;
+    char s[80];
+    if (!sym || rd(sym) || !base || base == sym || !sp) return 0;
+    s[0] = 0;
+    rstr(sp, s, sizeof s);
+    if (!s[0]) return 0;
+    _snprintf(nm, max, "%s+%d", s[0] == '_' ? s + 1 : s, (int)rd(sym + 0x24) - (int)rd(base + 0x24));
+    nm[max - 1] = 0;
+    return 1;
+}
 static int favail(DWORD gr, int reg) {      /* 1 if reg is in the web's avail SBV (+0x20), 0 if not, -1 unreadable */
     DWORD h = rd(gr + 0x20), x = h ? rd(h) : 0; int n = 0;
     if (!h) return -1;
@@ -1971,14 +1985,16 @@ static void ffload(char *line, int n) {           /* fpreg FUNC VAR st|mem */
     out("# c2force %d directive fpreg %s %s %s\n", n, d->func, d->var, w);
 }
 static void force_fpreg(Regs *r, DWORD *stk) {
-    char fn[1024], nm[80]; int i; DWORD gr; int pr, be;
+    char fn[1024], nm[80], fd[80]; int i, hf; DWORD gr; int pr, be;
     if (!nffdir || !fcurname(fn, sizeof fn)) return;
     gr = *flocp(&ffweb, r, stk);
     if (!gr) return;
     fgrname(gr, nm, sizeof nm);
+    hf = fgrfield(gr, fd, sizeof fd);          /* `fpreg FUNC t+4 st`: t's field at 4 (its web is local<key>) */
     for (i = 0; i < nffdir; i++) {
         FFDir *d = &ffdir[i];
-        if (strcmp(d->var, nm) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        if ((strcmp(d->var, nm) && !(hf && !strcmp(d->var, fd))) ||
+            !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         pr = (int)rd(gr + 0xc); be = (int)rd(gr + 0x40);
         if (d->st) {
             *(DWORD *)(gr + 0xc) = 0x7fffff00 - (DWORD)i;   /* the st directives pop in file order */
@@ -1986,7 +2002,7 @@ static void force_fpreg(Regs *r, DWORD *stk) {
         } else {
             *(DWORD *)(gr + 0x40) = 0;
         }
-        out("# c2force %d applied %s fpreg %s gr %x web %x prio %d benefit %d -> %s\n", d->n, fn, nm, gr, rd(gr + 0x1c),
+        out("# c2force %d applied %s fpreg %s gr %x web %x prio %d benefit %d -> %s\n", d->n, fn, d->var, gr, rd(gr + 0x1c),
             pr, be, d->st ? "st" : "mem");
         break;
     }

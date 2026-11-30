@@ -80,6 +80,56 @@ def okey(ins):
     return mn, frozenset(r for r in re.findall(REG, ops) if r not in ("esp", "rsp")) if mn != "call" else frozenset()
 
 
+def oshape(ins):
+    """An instruction with its registers masked and its esp offsets too (the same push depth is not the same esp
+    offset once a pop or push issues elsewhere); other displacements and immediates kept: `mov [r+4], r`."""
+    mn, ops = ins
+    ops = re.sub(r"\[esp \+ (?:0x)?[0-9a-f]+\]|\[esp\]", "[esp+N]", ops.lower())
+    return mn, re.sub(REG, "r", ops).replace("[esp+n]", "[esp+N]")
+
+
+def esp_depths(instrs):
+    """The push depth before each instruction of a listing ((mnemonic, operands), capstone text), walked in listing
+    order: push / pop, sub / add esp; after a ret the most common depth so far (the body's: code after an early
+    return is reached at it). Only an estimate across branches, but the same estimate on both sides."""
+    from collections import Counter
+    d, seen, out = 0, Counter(), []
+    for mn, ops in instrs:
+        out.append(d)
+        seen[d] += 1
+        o = ops.lower().replace(" ", "")
+        m = re.match(r"esp,(0x[0-9a-f]+|\d+)$", o)
+        if mn == "push":
+            d += 4
+        elif mn == "pop":
+            d -= 4
+        elif mn in ("sub", "add") and m:
+            d += int(m.group(1), 0) * (1 if mn == "sub" else -1)
+        elif mn == "ret":
+            d = seen.most_common(1)[0][0]
+    return out
+
+
+def ftext(ins, depth):
+    """_norm's text with each esp offset read as a frame offset (offset - push depth); registers kept."""
+    mn, ops = _norm(ins)
+
+    def fr(m):
+        return "[f%d]" % (int(m.group(1) or "0", 0) - depth)
+    return mn, re.sub(r"\[esp(?: \+ ((?:0x)?[0-9a-f]+))?\]", fr, ops)
+
+
+def fshape(ins, depth):
+    """oshape with each esp offset read as a frame offset (offset - push depth): the same stack slot reads the same
+    when a pop or push issues elsewhere ([esp+0x28] after two pops is [esp+0x30] before them)."""
+    mn, ops = ins
+
+    def fr(m):
+        return "[f%d]" % (int(m.group(1) or "0", 0) - depth)
+    ops = re.sub(r"\[esp(?: \+ ((?:0x)?[0-9a-f]+))?\]", fr, ops.lower())
+    return mn, re.sub(REG, "r", ops)
+
+
 def etype(t):
     return "+".join(n for b, n in ETYPE.items() if t & b) or "%x" % t
 
@@ -437,6 +487,24 @@ def want_from_listing(reg, offmap, ours, orig, amap, near=8, loose=False):
     slot. -> (lex order, orig window start, nodes matched) or None when the region cannot be placed."""
     at = {o: i for i, o in enumerate(ours.addrs)}
     pos = {t: at[offmap[t]] for t in reg.order if offmap.get(t) in at}
+    # a node with no code of its own (an x87 OPPAREN, a pseudo-op) has the offset of the next instruction: when another
+    # node of that offset is the instruction (its mnemonic), only that one is matched there, and the pseudo node keeps
+    # its slot like any unmatched node. Matched too, it took a second original instruction of the same text (M&B
+    # 0x49ebd0: OPPAREN 9 at the lea's offset, placed after the fld 11 that waits on it; 0x4dc350: OPPAREN 4 at the
+    # fsub 5's offset, which then matched the previous corner's fsub, before the whole region)
+    grp = {}
+    for t, p in pos.items():
+        grp.setdefault(p, []).append(t)
+
+    def mn(t):
+        return re.sub(r"\d+$", "", reg.txt.get(t, "?").split()[0].lstrip("_").lower()) if reg.txt.get(t) else "?"
+    for p, ts in grp.items():
+        if len(ts) > 1:
+            real = [t for t in ts if mn(t) == ours.cs[p][0].lower()]
+            if len(real) == 1:
+                for t in ts:
+                    if t != real[0]:
+                        del pos[t]
     if len(pos) < 2 or not amap:
         return None
     anchors = sorted(amap)
@@ -451,27 +519,61 @@ def want_from_listing(reg, offmap, ours, orig, amap, near=8, loose=False):
     mine = {t: _norm(ours.cs[pos[t]]) for t in pos}
     dj = {t: diag(pos[t]) for t in pos}
     used, match = set(), {}
+    # text compared with each esp offset read as a frame offset (offset minus the push depth, esp_depths): where ours
+    # issues a pop or push elsewhere, [esp+0x28] after two pops is the original's [esp+0x30], and an equal raw text
+    # can be another slot (M&B 0x43f560: our `mov ecx, [esp+8]` after the pops is not the original's before them)
+    dour, dorig = esp_depths(ours.cs), esp_depths(orig)
+    tm = {t: ftext(ours.cs[pos[t]], dour[pos[t]]) for t in pos}
+    to = [ftext(x, dorig[j]) for j, x in enumerate(orig)]
+    fm = {t: fshape(ours.cs[pos[t]], dour[pos[t]]) for t in pos}
+    fo = [fshape(x, dorig[j]) for j, x in enumerate(orig)]
+    om = {t: oshape(mine[t]) for t in pos}
+    oo = [oshape(x) for x in on]
+    mm = {t: mine[t][0] for t in pos}
+    mo = [x[0] for x in on]
+    km = {t: okey(mine[t]) for t in pos}
+    ko = [okey(x) for x in on]
 
     def take(t, j):
         match[t] = j
         used.add(j)
     ts = sorted((t for t in pos if dj[t] is not None), key=lambda t: pos[t])
-    for t in ts:                                        # 1. the same text in place
-        if 0 <= dj[t] < len(on) and on[dj[t]] == mine[t] and dj[t] not in used:
-            take(t, dj[t])
-    for key, far in ((lambda x: x, True), (None, False), (okey, True)):
-        for t in ts:
+
+    def steps(keys):
+        for kt, kj, far in keys:
+            for t in ts:
+                if t in match:
+                    continue
+                if not far:
+                    if 0 <= dj[t] < len(on) and dj[t] not in used and kj[dj[t]] == kt[t]:
+                        take(t, dj[t])
+                    continue
+                js = [j for j in range(max(0, dj[t] - near), min(len(on), dj[t] + near + 1))
+                      if j not in used and kj[j] == kt[t]]
+                if js:
+                    take(t, min(js, key=lambda j: abs(j - dj[t])))
+    # 1. the same text in place; 2. nearby
+    steps([(tm, to, False), (tm, to, True)])
+    if len(match) >= 2:
+        # 3. the same text anywhere in the stretch of the original the region spans, when only one unused instruction
+        # there has it: an instruction the original issues further away than `near` (M&B 0x4dc350: `pop edi`, ours 7
+        # instructions before the four stores' tail and the original's 9 after; unmatched, it kept its early slot, and
+        # the chain put it before the fsub it follows). A node with no anchor near it too (it has no `in place`). The
+        # stretch runs from `near` before the first match to at least the region's node count after it (0x43f560:
+        # `pop esi`, the original's last but one), not further back (the region before can have the same text).
+        m0, m1 = min(match.values()), max(match.values())
+        lo, hi = m0 - near, max(m1, m0 + len(reg.N)) + near
+        for t in sorted(pos, key=lambda t: pos[t]):
             if t in match:
                 continue
-            if not far:                                 # 3. the same mnemonic in place
-                if 0 <= dj[t] < len(on) and dj[t] not in used and on[dj[t]][0] == mine[t][0]:
-                    take(t, dj[t])
-                continue
-            js = [j for j in range(max(0, dj[t] - near), min(len(on), dj[t] + near + 1))
-                  if j not in used and key(on[j]) == key(mine[t])]
-            if js:                                      # 2. the same text nearby; 4. same mnemonic and registers
-                take(t, min(js, key=lambda j: abs(j - dj[t])))
-    if loose:       # 5. (x64) the same mnemonic nearby: another allocation (edx / r8d) in a reordered stretch
+            js = [j for j in range(max(0, lo), min(len(on), hi + 1)) if j not in used and to[j] == tm[t]]
+            if len(js) == 1:
+                take(t, js[0])
+    # 4. the frame shape (fshape: registers masked) in place, 5. nearby: another allocation (0x43f560's result stores
+    # and their loads: by mnemonic alone a store took a load's place); 6. / 7. the shape with esp offsets masked
+    # (oshape); 8. the same mnemonic in place; 9. the same mnemonic and registers nearby
+    steps([(fm, fo, False), (fm, fo, True), (om, oo, False), (om, oo, True), (mm, mo, False), (km, ko, True)])
+    if loose:       # 10. (x64) the same mnemonic nearby: another allocation (edx / r8d) in a reordered stretch
         for t in ts:
             js = [j for j in range(max(0, dj[t] - near), min(len(on), dj[t] + near + 1))
                   if j not in used and on[j][0] == mine[t][0]] if t not in match else []
