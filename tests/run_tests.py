@@ -2431,9 +2431,15 @@ def slots_tests():
     check("slots: char, short and two ints of disjoint blocks share one slot (growth by 2x)", len(sh["obs"]["cols"]), 1)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2slots.py"), "what", os.path.join(d, "s.share.json"),
                         "conf+:_a,_b"], capture_output=True, text=True, cwd=HERE).stdout
-    m = re.search(r"1 colours -> (\d+); (\d+) elements moved", r)
+    m = re.search(r"1 colours -> (\d+) \(sorted False\); (\d+) elements moved", r)
     check("slots what-if: a conflict between a and b: b opens a 2nd slot at the top, c, s, a move down (3 moved)",
           m.groups() if m else None, ("2", "3"))
+    w = lambda *e: subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2slots.py"), "what",
+                                   os.path.join(d, "s.small.json")] + list(e), capture_output=True, text=True, cwd=HERE).stdout
+    srt = lambda t: (re.search(r"colours -> \d+( \(sorted [^)]*\))?;", t) or re.search("", "")).group(1)
+    check("slots what-if add:: the sort state always (stays unsorted at T 16 -> 20; flips past 128 like size:)",
+          (srt(w("add:zz,4,1")), srt(w("add:zz,200,3")), srt(w("size:_a=200"))),
+          (" (sorted False)", " (sorted False -> True)", " (sorted False -> True)"))
     gh = offs(snap("gshome"))
     want = 8 if BUILD.startswith(("13.10", "13.00")) else -24       # 13.00.9044: no /GS at all (cl ignores it)
     check("slots /GS: x in p's home on 13.10, a new slot on 14.00/15.00 (x at %d)" % want, gh.get("_x"), want)
@@ -2453,6 +2459,32 @@ def slots_tests():
     m = re.search(r"^# (\d+) of (\d+) elements seen in both are at the original's offset", out, re.M)
     check("slots --orig: our own listing as the original, every element at its offset",
           (m.group(1) == m.group(2), int(m.group(2)) >= 4) if m else None, (True, True))
+    srch = lambda *x: subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2slots.py"), "search",
+                                      os.path.join(d, "s.big.json")] + list(x), capture_output=True, text=True, cwd=HERE)
+    r0, r1, rh, rk = srch("--orig", fake), srch("--asm", asm + ".no", "--orig", fake), srch("--help"), \
+        srch("--asm", asm, "--orig", fake)
+    check("c2slots search: no --asm / a missing one stops with where the listing comes from (--keep DIR); --help too",
+          (r0.returncode, "--asm OUR.asm is missing" in r0.stderr and "--keep DIR" in r0.stderr,
+           r1.returncode, "no such file" in r1.stderr, "--keep DIR" in rh.stdout, "## search:" in rk.stdout),
+          (1, True, 1, True, True, True))
+    # /I with a wine drive path (/IZ:\...), the header in a directory of its own: the compile server's client gets it
+    # as written (it was Z:\cwd\Z:\..., "Cannot open include file" there); a recording client that declines (76)
+    # stands in for the server, and the local compile then runs
+    z = os.path.realpath(tempfile.mkdtemp())
+    os.makedirs(os.path.join(z, "inc"))
+    os.makedirs(os.path.join(z, "src"))
+    open(os.path.join(z, "inc", "izhdr.h"), "w").write("typedef struct { int a[40]; } BIG;\n")
+    open(os.path.join(z, "src", "iz.c"), "w").write(
+        '#include "izhdr.h"\nint g(int *);\nint f(int n) { BIG b; int x; b.a[n] = n; x = g(b.a); return x + g(&x); }\n')
+    fake = os.path.join(z, "client.py")
+    open(fake, "w").write("import sys\nopen(sys.argv[0] + '.args', 'w').write('\\n'.join(sys.argv[1:]))\nsys.exit(76)\n")
+    zi = "/IZ:" + os.path.join(z, "inc").replace("/", "\\")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "slots", os.path.join(z, "src", "iz.c"),
+                        "--func", "_f", "--quiet", "--", zi], capture_output=True, text=True, cwd=HERE,
+                       env=dict(os.environ, C2TRACE_REMOTE=fake, CCACHE="0"))
+    sent = open(fake + ".args").read().split("\n") if os.path.exists(fake + ".args") else []
+    check("slots /IZ:\\ include: passed to the compile server as written; the local compile finds the header",
+          ([a for a in sent if a.startswith("/I")], "model: exact" in r.stdout), ([zi], True))
 
 
 slots_tests()

@@ -2673,7 +2673,9 @@ def run_remote(args, cfg, log):
 def _run_remote_client(client, args, cfg, log):
     # not msvc.winpath: it resolves symlinks, and the client tells a toolchain header (already on the server) from a
     # file to ship by the path as written
-    wp = lambda q: "Z:" + os.path.abspath(q).replace("/", "\\")
+    # A path that already has a drive (`/IZ:\...`, as a caller that runs cl under wine itself spells it) is passed as
+    # written: abspath would glue it under the cwd (Z:\cwd\Z:\...) and the client then misses the directory.
+    wp = lambda q: q if re.match(r"[A-Za-z]:[\\/]", q) else "Z:" + os.path.abspath(q).replace("/", "\\")
     w = []
     for a in args:
         if a[:3] in ("/Fd", "-Fd"):

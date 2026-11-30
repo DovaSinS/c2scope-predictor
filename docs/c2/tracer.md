@@ -28,6 +28,10 @@ this holds for every subcommand, which all go through `run_trace`), except that 
 `--keep` outside `work/` goes to `work/keep/` (the root is not a scratch place), and a missing source stops the run
 before any directory is made. Earlier, `src --keep d -- /O2` could fail
 in argparse and a relative `--keep` did not reach the compile under wine or on the compile server.
+An include path after `--` may be a Unix path (`/I/abs/dir`, relative or absolute) or a wine drive path
+(`/IZ:\abs\dir`, as a caller that runs cl under wine itself spells it); both work locally and on the compile server.
+Earlier the server's client got a drive path glued under the cwd (`Z:\cwd\Z:\...`: "Cannot open include file")
+while c2force compiles, which never go to the server, took it.
 `install` writes the patched c2.dll and c2trace.dll by rename, so compiles that are running keep the old copy.
 
 The traced toolchain is `work/toolchain/vs2005-trace`, a dereferenced copy (`cp -RL`) of

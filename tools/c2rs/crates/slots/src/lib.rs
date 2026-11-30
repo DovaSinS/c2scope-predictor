@@ -39,7 +39,7 @@ pub fn what(s: &Snap, edits: &[String], out: &mut dyn Write) -> Result<(), Err> 
     let py_bool = |b: bool| if b { "True" } else { "False" };
     let _ = writeln!(out, "# what-if {}: T {} -> {}, {} colours -> {}{}; {} elements moved", edits.join(" "), base.t, res.t,
                      base.ncols(), res.ncols(),
-                     if base.sort == res.sort { String::new() } else { format!(" (sorted {} -> {})", py_bool(base.sort), py_bool(res.sort)) },
+                     if base.sort == res.sort { format!(" (sorted {})", py_bool(base.sort)) } else { format!(" (sorted {} -> {})", py_bool(base.sort), py_bool(res.sort)) },
                      moved.len());
     let rx = Regex::new(r"#\d+").unwrap();
     let named: BTreeSet<i64> = edits.iter().flat_map(|e| rx.find_iter(e).map(|m| m.as_str()[1..].parse::<i64>().unwrap_or(-1))

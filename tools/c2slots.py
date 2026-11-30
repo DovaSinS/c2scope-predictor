@@ -5,7 +5,8 @@ Doc: docs/c2/slots.md
 usage: c2trace.py slots <src> --func F [--export SNAP.json] [--keep DIR] [--all] [--tried N]
                         [--what EDIT ...] [--orig ORIG.s | --image EXE --va VA] [--search] [--top K] [-- <cl args>]
        c2slots.py what SNAP.json EDIT [EDIT ...]          what-if on an exported snapshot (no compile)
-       c2slots.py search SNAP.json (--orig ORIG.s | --image EXE --va VA) [--top K] [--limit N]
+       c2slots.py search SNAP.json --asm OUR.asm (--orig ORIG.s | --image EXE --va VA) [--top K] [--limit N]
+                                                          (OUR.asm: DIR/<stem>.asm of the snapshot's compile with --keep DIR)
        c2slots.py orig (--orig ORIG.s | --image EXE --va VA)   the original's frame slots alone (push depth removed)
 
 The traced compile hooks ColorStackElements, colorElemental and the offset loop (hooks key `slots` in the build
@@ -960,7 +961,8 @@ def what(s, edits, out=sys.stdout):
              if base["offs"].get(i) != res["offs"].get(i)]
     out.write("# what-if %s: T %d -> %d, %d colours -> %d%s; %d elements moved\n" % (
         " ".join(edits), base["T"], res["T"], len(base["cols"]), len(res["cols"]),
-        "" if base["sort"] == res["sort"] else " (sorted %s -> %s)" % (base["sort"], res["sort"]), len(moved)))
+        " (sorted %s)" % base["sort"] if base["sort"] == res["sort"] else " (sorted %s -> %s)" % (base["sort"], res["sort"]),
+        len(moved)))       # the sort state always (an add: or size: edit that keeps T on its side of 128 included)
     # the elements the edits name by number, spelled out (the source edit should not need the ranked list)
     for i in sorted({int(t[1:]) for ed in edits for t in re.findall(r"#\d+", ed)}):
         e = s["elems"].get(i)
@@ -1757,16 +1759,31 @@ def run_one(F, info, asm, a):
 
 
 def offline(argv):
-    ap = argparse.ArgumentParser(prog="c2slots.py " + argv[0])
+    SEARCH = ("search needs the snapshot (--export), our listing (--asm) and the original (--orig or --image/--va). "
+              "The listing is not in the snapshot: it is the /FAsc listing DIR/<source stem>.asm that the same "
+              "compile kept with --keep DIR, e.g. `c2trace.py slots SRC --func F --export SNAP.json --keep DIR`, "
+              "then `c2slots.py search SNAP.json --asm DIR/SRC.asm --orig ORIG.s`")
+    ap = argparse.ArgumentParser(prog="c2slots.py " + argv[0], epilog=SEARCH if argv[0] == "search" else None)
     ap.add_argument("snap", nargs="?" if argv[0] == "orig" else None)
     ap.add_argument("edits", nargs="*")
-    ap.add_argument("--orig")
-    ap.add_argument("--image")
+    ap.add_argument("--orig", help="the original function: 'VA mnemonic operands' lines")
+    ap.add_argument("--image", help="the original image (with --va VA, hex)")
     ap.add_argument("--va")
-    ap.add_argument("--asm", help="our listing (default: the snapshot's listing names only)")
+    ap.add_argument("--asm", metavar="OUR.asm",
+                    help="search: required; our /FAsc listing, DIR/<source stem>.asm from the snapshot's compile with "
+                         "--keep DIR (the snapshot alone has no instructions to align)")
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--limit", type=int, default=800)
     a = ap.parse_args(argv[1:])
+    if argv[0] == "search" and not a.asm:
+        sys.exit("search: --asm OUR.asm is missing. " + SEARCH)
+    if argv[0] == "search" and not os.path.isfile(a.asm):
+        sys.exit("search: --asm %s: no such file. %s" % (a.asm, SEARCH))
+    if argv[0] in ("orig", "search") and not (a.orig or (a.image and a.va)):
+        sys.exit("%s needs the original: --orig ORIG.s or --image EXE --va VA" % argv[0])
+    for p in (a.orig, a.image):
+        if p and not os.path.isfile(p):
+            sys.exit("%s: %s: no such file" % (argv[0], p))
     if argv[0] == "orig":
         ins = read_orig(a.orig, a.image, int(a.va, 16) if a.va else None)
         slots, info = orig_slots(ins)
@@ -1782,8 +1799,6 @@ def offline(argv):
     if argv[0] == "what":
         what(s, a.edits)
         return 0
-    if not a.asm:
-        sys.exit("search needs --asm OUR.asm (the listing the snapshot was made from; c2trace.py slots --keep DIR)")
     ins = read_orig(a.orig, a.image, int(a.va, 16) if a.va else None)
     om, oi = orig_map(s, a.asm, ins, image_callee_pop(a.image) if a.image else None)
     print_orig_info(oi)

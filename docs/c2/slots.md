@@ -120,6 +120,13 @@ uv run tools/c2slots.py search SNAP.json --asm OUR.asm --orig ORIG.s
 uv run tools/c2slots.py orig --orig ORIG.s                  # (or --image EXE --va VA) the original's slots alone
 ```
 
+`c2slots.py search` needs our listing as well as the snapshot: the snapshot holds the packer's elements and
+conflicts but no instructions, and the original's operands are aligned with our listing's. `--asm` is the `/FAsc`
+listing the same compile keeps with `--keep DIR` (`DIR/<source stem>.asm`), so export and keep in one run:
+`c2trace.py slots SRC --func F --export SNAP.json --keep DIR -- FLAGS`, then
+`c2slots.py search SNAP.json --asm DIR/SRC.asm --orig ORIG.s`. Without `--asm` (or with a missing file), or without
+`--orig` / `--image --va`, it stops with a message saying so (`--help` says the same).
+
 The report (`tests/data/slots.c`, `--func big`, 14.00):
 
 ```
@@ -162,7 +169,8 @@ and every member offset with the trace; `model:` prints the differences (none on
 **What-if** (`--what` or `c2slots.py what`): `uses:NAME=N[^]`, `size:NAME=N`, `pos:NAME=P`, `conf+:A,B`, `conf-:A,B`,
 `add:NAME,SIZE,USES[,POS][,conf=A;B]`. A changed use count or size re-sorts the element to the end (`^`: the front)
 of its new run, which is where AddStackElement puts an element that reaches the count last (first). Output: the new T,
-colour count and every element whose offset moves.
+colour count, the colour sort (`(sorted False)` when it stays as it was, `(sorted False -> True)` when the edit flips
+it: T past 128, or /GS), for every kind of edit, `add:` included, and every element whose offset moves.
 
 **The original's slot map** (`--orig ORIG.s` or `--image EXE --va VA`): the original's frame operands, keyed by
 their address relative to the return-address slot (esp: displacement minus the push depth tracked through push/pop,
