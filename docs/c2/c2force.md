@@ -27,8 +27,9 @@ uv run tools/c2force.py --c2 15.00 tests/data/c2force/sched.c --func args --forc
 ```
 
 Options: `--force reg:VAR=REG` / `slot:VAR=OFF` / `scratch:tN[#k]=REG[:keep]` / `order:R:L1<L2[<..]` /
-`corder:A<B[<..]` / `cwidth:VAR=N` (repeatable), `--derive KINDS` (with `--asm-vs`, default
-`reg,slot,colour,scratch,order`; given with `--directives` / `--force` it
+`corder:A<B[<..]` / `cwidth:VAR=N` / `swap:K` / `fpreg:VAR=st|mem` (repeatable; the last two: "x87" below),
+`--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,scratch,order,fpreg`; given with `--directives` /
+`--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
 DRIVER.c`, `--keep DIR`, `--c2 BUILD`, and cl arguments after `--`. Compiles run locally (a compile server's
@@ -166,9 +167,9 @@ scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spor
 
 ## Limits
 
-- `reg`: integer and XMM webs coloured by ChoosePhysReg only (scratch picks: `scratch` below). Riscify (13.10) and x87
-  (FPColor on 13.10, the stack mapping elsewhere) are not forced; a regmap WANTS row for such a value is
-  listed as skipped with its phase.
+- `reg`: integer and XMM webs coloured by ChoosePhysReg only (scratch picks: `scratch` below). Riscify (13.10) is not
+  forced; x87 values are `fpreg` on 13.10 (FPColor's stack-or-memory choice, "x87" below) and not forced on 14.00 /
+  15.00 (the stack mapping); a regmap WANTS row for such a value is listed as skipped with its phase.
 - `--asm-vs` without directives takes regmap's single-register WANTS rows and does not iterate: a forced choice can
   move other values (00700ff0), and a second round (regmap on the forced compile) is not run.
 - Directives are keyed by name; a name shared by several webs applies to each (use `#k`).
@@ -345,9 +346,11 @@ ready head, entry, exit, lex / unit / flags offsets).
 **Legality [C].** Correctness is the DAG's: a node is only ever issued when ready, so every true, anti, output,
 memory, volatile and control edge holds; a pair the DAG orders the other way can never be forced and is reported
 `not-ready` with the unissued predecessors it waits on (`schedwant.py --dagdiff` lists every edge of the region
-that blocks the original's order, memory edges first: sched.md "The DAG diff"). Refused also: `x87` (either node is an x87 instruction,
-unit 2: the FP stack order and `SchmdBadForFPSch` are not re-checked), `missing` (no node of that lex in the
-region), `passed` (X was ready but another chain's forced pick or an x87 refusal issued first). Every issue in a
+that blocks the original's order, memory edges first: sched.md "The DAG diff"). x87 nodes (unit 2) are forced with
+c2's two x87 rules re-checked ("x87" below, T35 M3c): refused `x87-order` (an x87 X with an unissued x87 node of
+lower lex: c2 issues x87 instructions in IL order) and `fpsch` (SchmdBadForFPSch, c2's own call, says an integer X
+must wait after an fxch). Refused also: `missing` (no node of that lex in the region), `passed` (X was ready but
+another chain's forced pick or a refusal issued first). Every issue in a
 region with directives is logged (`# c2force pick FUNC R lex`), and c2force reports per chain how many pairs hold
 in the order that came out: applied, PARTLY (with each refused pair and why) or REFUSED.
 
@@ -398,8 +401,7 @@ checks with M1's): identical on 15.00, 14.00, 13.10.3077 and 13.10.3052.
   locals swap slots (both applied as one layout), one alone refused `overlap`.
 - schedule: `args` the `[p+4]` load before the `[p+8]` one applied; `mov eax,[eax]` before them refused not-ready
   (it overwrites the eax lex 2 reads); `stores` gx's store before gy's applied; the `*p` load before gx's store
-  refused (memory edge: p may point at gx); region 3 not reached; `fp` an integer load before an x87 `fld` refused
-  `x87`; a chain 4<6<2 PARTLY.
+  refused (memory edge: p may point at gx); region 3 not reached; a chain 4<6<2 PARTLY (x87 cases: "x87" below).
 - scratch: `shl` the temp alive while ecx holds the shift count: `=ecx` refused `conflict`, `=ebx` applied; `args`
   the first load's temp into edx applied (cursor moved), the second into eax refused `busy`; a missing temp not
   reached.
@@ -432,10 +434,160 @@ ways): that file, the source and retail are all a CI check needs.
 **Limits (M2, M4, scratch).** Slots: only moves into bytes the frame already has (no new colour, no frame-size
 change: the colour form `slot VAR new` / `with OTHER` at colorElemental is not built; the order and width of whole
 colours are `corder` / `cwidth`, "Colours" above); not in /GS-buffer functions.
-Schedule: integer nodes only (x87 refused); names are region / lex numbers of the current compile, derived afresh
+Schedule: names are region / lex numbers of the current compile, derived afresh
 from the original by `--asm-vs` (no address-in-the-original form in the file yet). Scratch: integer temps; the
 funclet runs share the function's `#k` count. Derivation is one pass per kind (no second round on the forced
 compile).
+
+## x87 (ticket T35 M3): operand swaps, FPColor's stack choice, `order` on x87 nodes
+
+Three knobs, each a choice c2 itself makes between correct alternatives, each checked by c2's own test where one
+applies. As everywhere here, a forced build is an equivalent, never a match.
+
+```sh
+# (a) the K-th operand sort of prod the other way round (`symkeys.py events` numbers the sorts; --asm-vs derives it)
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func prod --force swap:5 --run tests/data/c2force/x87drv.c
+# (b) 13.10: keep c on the x87 stack (it pops first; FPCheckColorability decides), or b in memory
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func nest3 --force fpreg:c=st --force fpreg:b=mem
+# (c) an x87 faddp before an integer load in region 0
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func dot2 --force 'order:0:7<9'
+```
+
+### (a) Operand swaps: `swap FUNC K`
+
+**What it chooses [C].** OptLeftWeightTree merge-sorts the operand list of every commutative node by weight,
+descending (x87.md rule 2, symkeys.md): for x87 the first operand is the one `fld` loads and the second the memory
+operand of `fmul` / `fadd` (`fld [p+4]; fmul [q+8]` against `fld [q+8]; fmul [p+4]`). Its opcode switch (13.10.3052
+table 10770140 indexed by op - 0x278) sends exactly OPADD, OPMUL, OPAND, OPOR, OPXOR, OPEQ and OPNE to the sort; the
+weight is a heuristic over keys and shapes, so either order of two operands is one c2 makes for another source.
+`swap FUNC K` puts the first two operands of FUNC's K-th sort (0-based, all OptFuncExpr passes, the order of
+symkeys.py's `sort` events) the other way round. Pass 1's order is re-sorted in pass 2, so the swap that counts is
+the pass-2 sort's.
+
+**Where, per build [C].** After the sorted list is stored back (node+0x28) and before OptHashNode hashes the node from
+it, so the node's own weight, the later passes and lowering see the swapped list as if the sort had made it. On 14.00
+and 15.00 the path that skips the sort joins there, so a second hook on the sort path (`pre`, its `push comparator`)
+marks a sort. Table key `force.swap`:
+
+| build | `at` | node | `pre` | x87 type class |
+|---|---|---|---|---|
+| 13.10.3052 | 107712e9 (`jmp` after `call MscMergeSort; mov [edi+0x28], eax`) | edi | - | 0x4000 |
+| 13.10.3077 | 1075eead (the same) | edi | - | 0x4000 |
+| 14.00 | 10bb6637 (`call OptHashNode`) | ebp | 10bb6628 | 0x5000 |
+| 15.00 | 51103977 (`call OptHashNode`) | ebx | 51103968 | 0x5000 |
+
+**Legality.** Exact for two operands (one commutative IEEE operation; integer and/or/xor/add/imul alike). Refused:
+`assoc` (an x87 node of three or more operands: 13.10 flattens `p->x + p->y + p->z` into one OPADD and sorts it,
+`fld z; fadd y; fadd x`; another order is another rounding, so it is not an equivalent; it is a source lever,
+symkeys.md section 3), `single` (one operand). Log: `# c2force N applied FUNC swap K op OP n N w W1 W2 [x87]`,
+`# c2force sort FUNC K op OP` for every sort of a function with swap lines.
+
+**Derive (kind `swap`, first: everything else is derived on the swap-forced compile).** opsites.analyse (symkeys.md
+section 13: a value graph over both listings pairs every commutative instruction by its operand values) gives the
+pass-2 sorts whose order the original shows the other way round (`swap`); each becomes `swap FUNC K` by its ordinal.
+Sorts opsites cannot read (`hidden`: an operand held on the x87 stack from before the block; `n-ary`; `memory`) are
+not derived.
+
+**Not built: fsub / fdiv / fcom reversed forms.** OPSUB, OPDIV and OPCMP are not sorted (the switch above sends
+them to the no-sort case), for two memory leaves lowering always loads the first operand (`fld a; fsub b`), and the
+order of two float subtrees is OptRebuildTuples', which reorders only non-float nodes (symkeys.md 11.7, 13.00.9044).
+So `fld b; fsubr a` for `a - b` is another IL shape, not a pick among c2's own alternatives at a point found so far;
+the decision point (the float exception in OptRebuildTuples, or the load choice in lowerflt) is not located on
+13.10 / 14.00 / 15.00. Demand: none of the M&B batch's 138 forced diffs pairs fsub with fsubr, fdiv with fdivr or
+reverses a compare (counted over `work/c2force/out` of mountandblade-decomp).
+
+### (b) FPColor's stack-or-memory choice on 13.10: `fpreg FUNC VAR st|mem`
+
+**What there is to choose [C].** On 13.10 FPColor decides which x87 webs stay on the stack (x87.md section 11): it
+pops webs from a list ordered by prio (+0xc) then defOrd (+0x44), FPSpillWorthless first drops every web with
+benefit (+0x40) <= 0 to memory, and a popped web is coloured only if FPCheckColorability says its lifetime nests
+with the webs already there (and FPUpdateRegisterPressure's 8-deep count holds). A coloured web gets the marker
+`&RegSym[0x1f]`, not a slot number: its stack position follows from the instruction order. So there is no `ST(i)`
+to pick; the choices are the list order and the worthless drop, both heuristics, and the directive's third field is
+`st` or `mem`.
+
+**Where [C].** FPAddToPriorityList's insertion of one web (edi), before its prio is compared: 3052 1071195a, 3077
+10711967 (table key `force.fpreg`). It runs for the first list and for every round's split pieces, so a directive
+applies to every web named VAR (a `regs` row name), its pieces included.
+
+- `st`: prio 0x7fffff00 (less the line's place among the fpreg lines: several pop in file order) and benefit >= 1, so
+  VAR is the next web c2's own FPCheckColorability and FPUpdateRegisterPressure test. Reported `applied` when every
+  piece ends on the stack, `PARTLY` when c2 still split it (FPInitialRegPressure at a call; a lifetime that does not
+  nest with the webs coloured before it), `REFUSED` when no piece is coloured.
+- `mem`: benefit 0, so FPSpillWorthless itself drops VAR to memory: always correct, every x87 value has a home.
+
+Probes: `nest3` (tieorder.c tf_blk's shape: a, b, c; then a+b, b+c, c+a): c, split where b ends, popped first is
+kept and the code is 2 instructions shorter; `b mem` leaves b in memory; `across`: x lives across an external call,
+`x st` PARTLY (split at the call by FPInitialRegPressure whatever its priority; its pieces on the stack).
+
+**Derive (kind `fpreg`, last).** The original's stack code has no names, so this is a search: each x87 web c2 left
+off the stack (temps and constants aside) is tried as `st` on top of everything derived before it, at most 12, one
+forced compile each, kept when bdiff (then rdiff) improves. Not on 14.00 / 15.00, where x87 values are Color's
+class 1 and the mapper places them (x87.md sections 2-5): no table key there.
+
+### (c) `order` on x87 nodes
+
+The DAG already holds every true, anti, output and memory dependence, and x87 instructions read and write ST(0),
+so most pairs of x87 nodes are ordered by edges (`not-ready`). What it does not hold, and the scheduler does, are two
+x87 rules, now checked at the pick instead of refusing every x87 node:
+
+- **The FP stack order** (`x87-order`): an x87 X is forced only when no x87 node of lower lex is unissued. Two x87
+  nodes that only read ST(0) have no edge on 13.10 (`fst a; fst b` in `store3`; 14.00 / 15.00 order them), but c2 issues x87 instructions in IL order
+  (x87.md rule 15), and the order is the stack's.
+- **SchmdBadForFPSch** (`fpsch`): under _Speed, right after an fxch, an integer node waits while an x87 node is ready.
+  The DLL calls c2's own function for X with the arguments SchSelectInstrs gives it. On 14.00 and 15.00 only its
+  `_preSched` branch is left (never set: it returns 0); on 13.10 the fxch test is live.
+
+An applied pick whose unit differs from c2's pick's (an x87 X for an integer B or the reverse) gets X's unit and
+that unit's busy figure in the registers SchSelectInstrs computed them in for B, so the cycle bookkeeping is X's.
+Table key `force.sched` (`bad`, `badkind` 1 = 13.10's ecx / edx / eax / push convention, 0 = edi, `speed`, `last`,
+`unitloc`, `busy`, `busyloc`, `busyloc2`):
+
+| build | SchmdBadForFPSch | _Speed | unit | busy table | busy held in |
+|---|---|---|---|---|---|
+| 13.10.3052 | 10788641 (ecx = SchSelectInstrs' argument, edx = [108a8044], eax = ready head, push node) | 108a9204 | ebp | 108a7d8c | ebx |
+| 13.10.3077 | 107b517f (the same; edx = [108a8048]) | 108a9208 | ebp | 108a7d90 | ebx |
+| 14.00 | 10c60150 (edi = node) | 10d0d71c | esi | 10d0f810 | ebx |
+| 15.00 | 51237940 (edi = node) | 51253d10 | esi | 5125585c | ebx, [ebp-0xc] |
+
+`--hookchk` also checks the swap point (`call MscMergeSort; mov [node+0x28], eax` before it, `pre` a `push; call`),
+the fpreg point (the prio compare within 3 instructions) and, before the pick, the `call` of SchmdBadForFPSch and a
+read of the busy table.
+
+### Validation (T35 M3)
+
+**Probes** (`tests/data/c2force/x87.c`, `x87drv.c`; `tests/probes/c2force.py`, 9 checks, 6 on 14.00 / 15.00):
+`prod` swap of the pass-2 OPMUL applied (`fld [q+8]; fmul [p+4]`), a missing sort not reached, run equal; `sum3`
+refused assoc on 13.10 (14.00 and 15.00 keep the chain as pairs, through the float-to-double conversions: the outer
+add swapped, run equal); the derive path (the forced prod as the original: `swap _prod 5`, bdiff 0); sched.c `fp` 4<2 applied
+(it was refused `x87`); `dot2` the faddp before an integer load applied, run equal, an integer load before an fmul
+not-ready; `store3` refused x87-order on 13.10 (14.00 and 15.00: not-ready, their DAG orders the two fst); 13.10 only: `nest3` c st applied, b mem applied, zz not reached, runs equal;
+the fpreg search finds `c st` against the forced nest3 (bdiff 0); `across` x st PARTLY. x87drv.c prints every
+result with `%.17g`. The probe file: 36 / 36 on 13.10.3052 and 13.10.3077, 33 / 33 on 15.00 and 14.00 (the fpreg group skipped there).
+
+**Real cases (Mount & Blade, cl 13.10.3052).** The near-miss rows of the M&B c2force batch (`work/c2force` of
+mountandblade-decomp) with an x87 refusal, plus 0x43bdb0 and 0x49ebd0, on today's M&B sources; every kind derived from
+the original's bytes (`--asm-vs`), scored by c2force's aligned bdiff; "before" is this branch's base commit (x87
+nodes refused), "order" the first commit of M3 (x87 nodes forced), "all" with `swap` and `fpreg` derived too:
+
+| VA | unforced | before | order | all | what moved |
+|---|---|---|---|---|---|
+| 0x433e40 | 4 | 4 | **0** | **0** | the `fmul [ebx+0x10]` past an integer load (one x87 pick); run_all MATCH as an equivalent |
+| 0x4e85d0 | 12 | 8 | **0** | **0** | x87 order; run_all MATCH as an equivalent |
+| 0x43bdb0 | 17 | 9 | 2 | 2 | region 5's chain 30<16<..<18 applied. Control case: the 2 left are the original's dead `fst [esp+0x3c]` that our cl drops (771 against 770 instructions); its cycle is why the original's fstp is ready before `push 0x3f333333`, so the forced order reproduces a consequence of that instruction, not a scheduling choice of the original's source |
+| 0x49ebd0 | 17 | 17 | 17 | **7** | one swap (line 9, an x87 OPADD of a member load and an inlined rotation's temporary) |
+| 0x4b71e0 | 25 | 12 | 8 | 8 | x87 order |
+| 0x4dc350 | 14 | 10 | 4 | 4 | x87 order |
+| 0x463a80 | 58 | 75 | 74 | 56 | `fpreg a st` (PARTLY: split at a call) |
+| 0x439d60, 0x47c6b0 | 16, 13 | 16, 13 | 12, 9 | 12, 9 | x87 order |
+| 0x43cb30, 0x463610, 0x438360, 0x43df60, 0x4832b0 | 42, 33, 42, 42, 60 | 40, 33, 42, 42, 60 | 35, 31, 38, 40, 57 | 35, 31, 38, 40, 57 | x87 order, the rest not-ready (memory edges) or other causes (0x43cb30's "all": swap derives nothing, fpreg not run; its batch compile was killed, see below) |
+| 0x43f560 | 24 | 24 | 24 | 24 | nothing x87 left to force |
+
+No `x87-order` or `fpsch` refusal came up in these rows; swaps: 1 derived (0x49ebd0), the other rows' commutative x87
+sorts read `same`, `fixed`, `hidden` or `gone` by opsites; fpreg: 1 kept (0x463a80) of 44 candidates (at most 12 tried per row). The
+swap derive traces every function of the unit (opsites' bundle): on M&B's agent_logic.cpp a 256 MB log, and in
+the three-way batch that compile was killed (rc -15); such a killed compile was cached and replayed as an empty
+trace, which c2trace no longer does (a compile with rc < 0 is not cached).
 
 ## x64: cl 17.00 NColor (milestone 3)
 

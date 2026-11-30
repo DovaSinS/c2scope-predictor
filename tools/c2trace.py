@@ -91,13 +91,25 @@ FORCE14["slot"] = {"at": "10beb703", "nelem": "10d0faac", "num2sym": "10d0faa4",
 # ready-list unlink; `region` a point in SchSchedGraph after the region's entry / exit nodes are stored (globals
 # `entry`, `exit`); `ready` the ready-list head; DAGNODE offsets of the lexical index, the unit and the flags byte.
 FORCE14["sched"] = {"pick": "10c72378", "region": "10c720f6", "ready": "10d0fb78", "entry": "10d0fb5c", "exit": "10d0fb58",
-                    "lex": "3a", "unit": "3e", "fl": "40"}
+                    "lex": "3a", "unit": "3e", "fl": "40",
+                    # x87 picks (T35 M3c): SchmdBadForFPSch 10c60150 (edi = node; only its _preSched branch), _Speed,
+                    # the unit in esi, busy 10d0f810 (ebx = max(busy[unit], 0))
+                    "bad": "10c60150", "badkind": "0", "speed": "10d0d71c", "last": "0", "unitloc": "esi",
+                    "busy": "10d0f810", "busyloc": "ebx", "busyloc2": "-"}
+# c2force operand swaps (T35 M3a): OptLeftWeightTree after the sorted operand list is stored (node+0x28; `tup` where
+# the node is), before `call OptHashNode`; 14.00 joins the unsorted path there, so `pre` (the sort path's `push
+# comparator`) marks a sort: 10bb6637 / 10bb6628 (node in ebp).
+FORCE14["swap"] = {"at": "10bb6637", "tup": "ebp", "pre": "10bb6628", "fpcls": "5000"}
 # c2force scratch picks: RegAssign's preference test (regalloc.md 6.3), `tmp` / `leaf` where the temp's SYM and the
 # operand leaf are there; the globals force_scratch reads. 14.00: 10bda895 (`mov eax, [ebp+0x30]`).
 FORCE14["scratch"] = {"at": "10bda895", "tmp": "ebp", "leaf": "s10", "regmap": "10d0fd10", "regavail": "10d0f9f0",
                       "conflicts": "10d0fba0", "regsym": "10d09f70", "next": "10d0f854", "list": "10d0cfd0"}
 SCRATCH_KEYS = ("tmp", "leaf", "regmap", "regavail", "conflicts", "regsym", "next", "list")
 SCHED_KEYS = ("ready", "entry", "exit", "lex", "unit", "fl")
+# x87 picks (T35 M3c): SchmdBadForFPSch, its call kind (1: 13.10's ecx / edx / eax / push; 0: edi = node), _Speed, the
+# last-issued global 13.10 passes it (0 elsewhere), where SchSelectInstrs holds the pick's unit, the busy table (12-byte
+# rows) and where it holds max(busy[unit], 0) ("-": a second copy not kept)
+SCHED2_KEYS = ("bad", "badkind", "speed", "last", "unitloc", "busy", "busyloc", "busyloc2")
 SLOT_KEYS = ("nelem", "num2sym", "lod", "colours", "ncolours", "func", "cap", "flags", "alloca", "nohome", "cookie",
              "gscopy", "overlays")
 # x64 (17.00, kind "stackpack"): `this` (StackPack) where the point has it, TLS offsets of FUNC / the overlay list / the
@@ -822,6 +834,8 @@ static void fsload(char *line, int n);        /* c2force slots (T32 M2), below *
 static void foload(char *line, int n);        /* c2force schedule (T32 M4), below */
 static void fcload(char *line, int n);        /* c2force scratch picks, below */
 static void fkload(char *line, int n);        /* c2force colour order / width, below */
+static void fwload(char *line, int n);        /* c2force operand swaps (T35 M3a), below */
+static void ffload(char *line, int n);        /* c2force x87 stack or memory (T35 M3b), below */
 static void fload(void) {
     char path[MAX_PATH], line[512], fn[256], var[80], rg[16], kw[16];
     FILE *fp;
@@ -836,6 +850,8 @@ static void fload(void) {
         if (!strcmp(kw, "corder") || !strcmp(kw, "cwidth")) { fkload(line, nfdir); nfdir++; continue; }   /* colours */
         if (!strcmp(kw, "order")) { foload(line, nfdir); nfdir++; continue; }  /* T32 M4 */
         if (!strcmp(kw, "scratch")) { fcload(line, nfdir); nfdir++; continue; }  /* scratch picks */
+        if (!strcmp(kw, "swap")) { fwload(line, nfdir); nfdir++; continue; }  /* operand swaps (T35 M3a) */
+        if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
         h = c && c > line ? c : NULL;             /* '#k' after VAR is not a comment: a comment starts after a blank */
         while (h && !(h > line && (h[-1] == ' ' || h[-1] == '\t'))) h = strchr(h + 1, '#');
@@ -1662,8 +1678,14 @@ static void force_slot64(Regs *r, DWORD *stk) {
  * earlier node X of a chain through B is not issued yet: if X is in the ready list (every DAG predecessor issued, or
  * only breakable ones left: c2's own notion of ready) X issues instead (the earliest such X of the chain); if not, B
  * issues and the pair is reported refused (X not ready: the DAG orders something X needs after B, or B before X).
- * Refused too: x87 (either node is an x87 instruction: the FP stack order is not checked here). The cfg:
+ * x87 nodes (unit class 2; ticket T35 M3c) are forced with c2's own two x87 rules re-checked: the FP stack order (c2
+ * issues x87 instructions in IL order, x87.md rule 15; an x87 X with an unissued x87 node of lower lex is refused
+ * x87-order) and SchmdBadForFPSch (under _Speed, right after an fxch an integer node waits while an x87 node is ready:
+ * SchSelectInstrs' own call, made for X; refused fpsch). An applied pick whose unit differs from B's gets X's unit
+ * (2 x87, 0 integer) and that unit's busy figure in the registers SchSelectInstrs computed them in for B. The cfg:
  *     fsched <pick hook> <region hook> <ready head> <entry node> <exit node> <lex off> <unit off> <flags off>
+ *     fsched2 <SchmdBadForFPSch> <call kind: 1 13.10 (ecx esi, edx [last], eax ready head, push node), 0 edi = node>
+ *             <_Speed> <last> <unit loc> <busy table> <busy loc> <busy loc 2 or ->
  * Every issue in a region with directives is logged ("# c2force pick FUNC R lex"), so the front end checks each
  * pair against the order that came out. */
 #define MAXFO 64
@@ -1671,6 +1693,8 @@ typedef struct { int n; char func[256]; int region; int nlex; int lex[96]; } FOD
 static FODir fodir[MAXFO]; static int nfodir;
 static int FQPICKID = -1, FQREGID = -1, FQPICK = -1, FQREG = -1, FQREGION = -1;
 static DWORD FQ_READY, FQ_ENTRY, FQ_EXIT; static int FQ_LEX, FQ_UNIT, FQ_FL;
+static DWORD FQ_BAD, FQ_SPEED, FQ_LAST, FQ_BUSY; static int FQ_BADKIND = -1, fqnbusy, fqhasunit;
+static FLoc fqunit, fqbusy[2];
 static char fqfunc[1024];
 static void foload(char *line, int n) {           /* order FUNC R L1 < L2 [< ..] */
     char fn[256], *p, *h, *e; FODir *d; int r;
@@ -1717,12 +1741,43 @@ static int fqready(DWORD node) {
     for (; x && k++ < 100000; x = rd(x + 0x10)) if (x == node) return 1;
     return 0;
 }
+static int fqbad(DWORD node, Regs *r) {           /* c2's SchmdBadForFPSch for node, called as SchSelectInstrs calls it */
+    DWORD fn = FQ_BAD + delta, a1, a2, a3, res = 0;
+    if (FQ_BADKIND < 0 || !FQ_BAD) return 0;
+    if (FQ_SPEED && !rd(FQ_SPEED + delta)) return 0;   /* SchSelectInstrs calls it only under _Speed */
+    if (FQ_BADKIND == 1) {
+        a1 = r->esi; a2 = rd(FQ_LAST + delta); a3 = rd(FQ_READY + delta);
+        __asm push node
+        __asm mov ecx, a1
+        __asm mov edx, a2
+        __asm mov eax, a3
+        __asm call fn
+        __asm mov res, eax
+    } else {
+        __asm push edi
+        __asm mov edi, node
+        __asm call fn
+        __asm pop edi
+        __asm mov res, eax
+    }
+    return res != 0;
+}
+static int fqx87before(DWORD node) {              /* lex of an unissued x87 node of lower lex in the region, or -1 */
+    DWORD x = rd(FQ_ENTRY + delta), ex = rd(FQ_EXIT + delta); int k = 0, l = (int)(rd(node + FQ_LEX) & 0xffff), lx, best = -1;
+    for (; x && k++ < 100000; x = rd(x)) {
+        if (x == ex) break;
+        if (x == node || (rb(x + FQ_FL) & 0x10) || (rd(x + FQ_UNIT) & 0xff) != 2) continue;
+        lx = (int)(rd(x + FQ_LEX) & 0xffff);
+        if (lx < l && (best < 0 || lx < best)) best = lx;
+    }
+    return best;
+}
 static int fqmatch(FODir *d) {
     return d->region == FQREGION && (!strcmp(d->func, fqfunc) || (fqfunc[0] == '_' && !strcmp(d->func, fqfunc + 1)));
 }
-static void force_pick(Regs *r) {
+static void force_pick(Regs *r, DWORD *stk) {
     DWORD b, a = 0, x, ex;
-    int i, q, pb, lb, any = 0, da = -1, ua, ub;
+    int i, q, pb, lb, any = 0, da = -1, ua, ub, xb;
     if (!nfodir || FQREGION < 0) return;
     for (i = 0; i < nfodir; i++) if (fqmatch(&fodir[i])) any = 1;
     if (!any) return;
@@ -1740,13 +1795,31 @@ static void force_pick(Regs *r) {
     }
     if (a) {
         ua = (int)(rd(a + FQ_UNIT) & 0xffff); ub = (int)(rd(b + FQ_UNIT) & 0xffff);
-        if ((ua & 0xff) == 2 || (ub & 0xff) == 2) {
-            out("# c2force %d refused %s r %d lex %d < %d: x87 (an x87 instruction: the FP stack order is not checked)\n",
+        (void)ub;
+        if ((ua & 0xff) == 2 && (xb = fqx87before(a)) >= 0) {
+            out("# c2force %d refused %s r %d lex %d < %d: x87-order (lex %d, an x87 instruction before it, is not issued: "
+                "c2 issues x87 instructions in IL order, the FP stack order)\n",
+                fodir[da].n, fqfunc, FQREGION, (int)(rd(a + FQ_LEX) & 0xffff), lb, xb);
+            a = 0;
+        } else if ((ua & 0xff) != 2 && fqbad(a, r)) {
+            out("# c2force %d refused %s r %d lex %d < %d: fpsch (SchmdBadForFPSch: right after an fxch an integer "
+                "instruction waits while an x87 one is ready)\n",
                 fodir[da].n, fqfunc, FQREGION, (int)(rd(a + FQ_LEX) & 0xffff), lb);
             a = 0;
         } else {
             out("# c2force %d applied %s r %d lex %d < %d\n", fodir[da].n, fqfunc, FQREGION, (int)(rd(a + FQ_LEX) & 0xffff), lb);
             r->edi = a;
+            if (fqhasunit) {                       /* X's unit (and its busy figure) where B's are, when they differ */
+                DWORD *pu = flocp(&fqunit, r, stk); int nu = (ua & 0xff) == 2 ? 2 : 0, cu = (int)(short)*pu;
+                if (cu != nu && (nu == 2 || cu == 2)) {
+                    *pu = (DWORD)nu;
+                    if (FQ_BUSY) {
+                        int bz = (int)rd(FQ_BUSY + delta + 12 * nu), j;
+                        if (bz < 0) bz = 0;
+                        for (j = 0; j < fqnbusy; j++) *flocp(&fqbusy[j], r, stk) = (DWORD)bz;
+                    }
+                }
+            }
         }
     }
     if (a) lb = (int)(rd(a + FQ_LEX) & 0xffff);
@@ -1781,6 +1854,117 @@ static void force_pick(Regs *r) {
         }
     }
     out("# c2force pick %s %d %d\n", fqfunc, FQREGION, (int)(rd(r->edi + FQ_LEX) & 0xffff));
+}
+
+/* c2force operand swaps (ticket T35 M3a, docs/c2/c2force.md "Operand swaps"): OptLeftWeightTree's sort of a commutative
+ * node's operand list (OPADD, OPMUL, OPAND, OPOR, OPXOR, OPEQ, OPNE: the only opcodes it sorts) by weight, descending
+ * (x87.md rule 2: for x87 the first operand is the one loaded, the second the memory operand). Directive
+ * `swap FUNC K`: the K-th sort of FUNC (0-based, every OptFuncExpr pass, in the order symkeys.py numbers its `sort`
+ * events) puts its first two operands the other way round. The point is right after the sorted list is stored back
+ * (node+0x28, linked by +0) and before the node's own hash is computed from it, so everything after (that hash and
+ * weight, the later passes, lowering) sees the swapped list as if the sort had made it. Where the point is shared
+ * with nodes that were not sorted (14.00, 15.00: the path that skips the sort joins there), a second hook on the sort
+ * path (`pre`) marks the sort. Refused: assoc (an x87 node with more than two operands: another order of a
+ * floating-point chain is another rounding), single (one operand). The cfg:
+ *     fswap <hook id> <tuple loc> <pre hook id or -1> <x87 type class> */
+#define MAXFW 64
+typedef struct { int n; char func[256]; int k; int seen; } FWDir;
+static FWDir fwdir[MAXFW]; static int nfwdir;
+static int FWHOOKID = -1, FWHOOK = -1, fwcount = -1, FWPREID = -1, FWPRE = -1, fwmark; static DWORD FWFPCLS = 0x4000;
+static FLoc fwtup;
+static char fwfunc[1024];
+static void fwload(char *line, int n) {           /* swap FUNC K */
+    char fn[256], *h; int k; FWDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    if (nfwdir >= MAXFW || sscanf(line, "swap %255s %d", fn, &k) != 2 || k < 0) { out("# c2force %d bad\n", n); return; }
+    d = &fwdir[nfwdir++];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn); d->k = k;
+    out("# c2force %d directive swap %s %d\n", n, d->func, d->k);
+}
+static void force_swap(Regs *r, DWORD *stk) {
+    char fn[1024]; int i, nops = 0, fp; DWORD tup, a, b, c, x, op;
+    if (FWPRE >= 0) {                              /* the point is shared: only a node the sort path marked */
+        if (!fwmark) return;
+        fwmark = 0;
+    }
+    if (!nfwdir || !fcurname(fn, sizeof fn)) return;
+    if (strcmp(fn, fwfunc)) { strcpy(fwfunc, fn); fwcount = -1; }
+    fwcount++;
+    out("# c2force sort %s %d op %x\n", fn, fwcount, rd(*flocp(&fwtup, r, stk) + 4) & 0xffff);
+    for (i = 0; i < nfwdir; i++) {
+        FWDir *d = &fwdir[i];
+        if (d->k != fwcount || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        tup = *flocp(&fwtup, r, stk);
+        op = rd(tup + 4) & 0xffff;
+        r->eax = rd(tup + 0x28);                  /* the sorted list, as stored */
+        fp = (rd(tup + 8) >> 16 & 0xf000) == FWFPCLS;     /* the node's type (+0xa): x87 class (13.10 0x4000, else 0x5000) */
+        for (x = r->eax; x && nops < 1000; x = rd(x)) nops++;
+        a = r->eax; b = a ? rd(a) : 0; c = b ? rd(b) : 0;
+        if (nops < 2) {
+            out("# c2force %d refused %s swap %d op %x n %d: single (one operand)\n", d->n, fn, d->k, op, nops);
+        } else if (fp && nops > 2) {
+            out("# c2force %d refused %s swap %d op %x n %d: assoc (a floating-point chain of %d operands: another order is "
+                "another rounding)\n", d->n, fn, d->k, op, nops, nops);
+        } else {
+            out("# c2force %d applied %s swap %d op %x n %d w %x %x%s\n", d->n, fn, d->k, op, nops, rd(a + 0x10),
+                rd(b + 0x10), fp ? " x87" : "");
+            *(DWORD *)b = a; *(DWORD *)a = c; *(DWORD *)(tup + 0x28) = b;   /* (a b c..) -> (b a c..) */
+        }
+    }
+}
+
+/* c2force x87 stack or memory on 13.10 (ticket T35 M3b, docs/c2/c2force.md "x87"): FPColor (x87.md section 11) keeps
+ * an x87 web on the stack only when it pops from its priority list (prio +0xc descending, then defOrd +0x44) and
+ * FPCheckColorability says its lifetime nests with the webs already there; FPSpillWorthless first drops every web with
+ * benefit +0x40 <= 0 to memory. There is no slot choice: a coloured web gets the marker &RegSym[0x1f] and its stack
+ * position follows from the instruction order. So the choices are the list order and the worthless drop, both
+ * heuristics, and the directive `fpreg FUNC VAR st|mem` sets them for every web named VAR (its split pieces too) as
+ * FPAddToPriorityList inserts it: `st` puts it at the head of the list (prio 0x7fffff00 less its place among the
+ * fpreg lines, so several pop in file order) with benefit >= 1, so it is
+ * the next one c2's own FPCheckColorability and FPUpdateRegisterPressure test (a web that fails stays split or in
+ * memory as c2 decides); `mem` sets benefit 0, so FPSpillWorthless itself drops it to memory (always correct: memory
+ * is where every x87 value has a home). The point is FPAddToPriorityList's insertion of one web (edi), before its
+ * prio is compared. The cfg:
+ *     ffp <hook id> <web loc> */
+#define MAXFF2 64
+typedef struct { int n; char func[256]; char var[80]; int st; } FFDir;
+static FFDir ffdir[MAXFF2]; static int nffdir;
+static int FFHOOKID = -1, FFHOOK = -1;
+static FLoc ffweb;
+static void ffload(char *line, int n) {           /* fpreg FUNC VAR st|mem */
+    char fn[256], var[80], w[16], *h; FFDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    if (nffdir >= MAXFF2 || sscanf(line, "fpreg %255s %79s %15s", fn, var, w) != 3 || (strcmp(w, "st") && strcmp(w, "mem"))) {
+        out("# c2force %d bad\n", n); return;
+    }
+    d = &ffdir[nffdir++];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn); strcpy(d->var, var); d->st = !strcmp(w, "st");
+    out("# c2force %d directive fpreg %s %s %s\n", n, d->func, d->var, w);
+}
+static void force_fpreg(Regs *r, DWORD *stk) {
+    char fn[1024], nm[80]; int i; DWORD gr; int pr, be;
+    if (!nffdir || !fcurname(fn, sizeof fn)) return;
+    gr = *flocp(&ffweb, r, stk);
+    if (!gr) return;
+    fgrname(gr, nm, sizeof nm);
+    for (i = 0; i < nffdir; i++) {
+        FFDir *d = &ffdir[i];
+        if (strcmp(d->var, nm) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        pr = (int)rd(gr + 0xc); be = (int)rd(gr + 0x40);
+        if (d->st) {
+            *(DWORD *)(gr + 0xc) = 0x7fffff00 - (DWORD)i;   /* the st directives pop in file order */
+            if (be < 1) *(DWORD *)(gr + 0x40) = 1;
+        } else {
+            *(DWORD *)(gr + 0x40) = 0;
+        }
+        out("# c2force %d applied %s fpreg %s gr %x web %x prio %d benefit %d -> %s\n", d->n, fn, nm, gr, rd(gr + 0x1c),
+            pr, be, d->st ? "st" : "mem");
+        break;
+    }
 }
 
 /* c2force scratch picks (ticket T32, docs/c2/c2force.md "Scratch"): RegAssign's register for a named tmpreg (regalloc.md
@@ -1894,7 +2078,10 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FKHOOK) { force_colours(r, stk); return; }  /* c2force colour order / width */
     if (i == FQREG) { force_region(); return; }        /* c2force schedule (T32 M4) */
     if (i == FCHOOK) { force_scratch(r, stk); return; }  /* c2force scratch picks */
-    if (i == FQPICK) { force_pick(r); return; }
+    if (i == FQPICK) { force_pick(r, stk); return; }
+    if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
+    if (i == FWPRE) { fwmark = 1; return; }
+    if (i == FFHOOK) { force_fpreg(r, stk); return; }  /* c2force x87 stack or memory (T35 M3b) */
     for (k = 0; k < MAXDEPTH; k++)    /* this thread's frames abandoned by longjmp */
         if (frames[k].tid == tid && frames[k].esp <= esp0) { frames[k].tid = 0; tdep[me]--; }
     depth = tdep[me];
@@ -2104,6 +2291,21 @@ static void install(BYTE *base) {
                        &v[5]) == 8) {
                 FQ_READY = v[0]; FQ_ENTRY = v[1]; FQ_EXIT = v[2]; FQ_LEX = (int)v[3]; FQ_UNIT = (int)v[4]; FQ_FL = (int)v[5];
             } else FQPICKID = FQREGID = -1;
+        } else if (!strcmp(a, "fswap")) {          /* c2force operand swaps (T35 M3a): the sort's return point */
+            char l1[32];
+            if (!(sscanf(line, "fswap %d %31s %d %lx", &FWHOOKID, l1, &FWPREID, &FWFPCLS) == 4 && floc(l1, &fwtup))) FWHOOKID = -1;
+        } else if (!strcmp(a, "ffp")) {            /* c2force x87 stack or memory (T35 M3b) */
+            char l1[32];
+            if (!(sscanf(line, "ffp %d %31s", &FFHOOKID, l1) == 2 && floc(l1, &ffweb))) FFHOOKID = -1;
+        } else if (!strcmp(a, "fsched2")) {        /* c2force schedule, x87 picks (T35 M3c): SchmdBadForFPSch, units */
+            unsigned long v[4], bz; char lu[32], l1[32], l2[32]; int kind;
+            if (sscanf(line, "fsched2 %lx %d %lx %lx %31s %lx %31s %31s", &v[0], &kind, &v[1], &v[2], lu, &bz, l1, l2) == 8) {
+                FQ_BAD = v[0]; FQ_BADKIND = kind; FQ_SPEED = v[1]; FQ_LAST = v[2]; FQ_BUSY = bz;
+                fqhasunit = floc(lu, &fqunit);
+                fqnbusy = 0;
+                if (floc(l1, &fqbusy[0])) fqnbusy = 1;
+                if (fqnbusy && strcmp(l2, "-") && floc(l2, &fqbusy[1])) fqnbusy = 2;
+            }
         } else if (!strcmp(a, "fslot")) {          /* c2force slots (T32 M2): force_slot's globals */
             unsigned long v[14];
             if (sscanf(line, "fslot %d %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx", &FSHOOKID, &v[0], &v[1], &v[2],
@@ -2162,6 +2364,15 @@ static void install(BYTE *base) {
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FSHOOKID) FSHOOK = i;
         out("# c2force slotpoint %d\n", FSHOOK);
         if (FSHOOK >= 0 && FHOOK < 0 && !(FQPICK >= 0 && FQREG >= 0)) fload();
+    }
+    if (FFHOOKID >= 0) {                                /* c2force x87 stack or memory (T35 M3b) */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FFHOOKID) FFHOOK = i;
+        out("# c2force fppoint %d\n", FFHOOK);
+    }
+    if (FWHOOKID >= 0) {                                /* c2force operand swaps (T35 M3a) */
+        for (i = 0; i < nhooks; i++) { if (hooks[i].id == FWHOOKID) FWHOOK = i; if (hooks[i].id == FWPREID) FWPRE = i; }
+        if (FWPREID >= 0 && FWPRE < 0) FWHOOK = -1;
+        out("# c2force swappoint %d\n", FWHOOK);
     }
     if (FKHOOKID >= 0) {                                /* c2force colour order / width (needs the fslot globals) */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FKHOOKID) FKHOOK = i;
@@ -2623,10 +2834,17 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None):
                 f.write("fcolour64 %d %s\n" % (k, h["fcolour"]["cthis"]))
             elif h.get("fcolour"):              # c2force colour order / width: after the colour sort
                 f.write("fcolour %d %s %s\n" % (k, h["fcolour"]["nparams"], h["fcolour"]["step"]))
+            if h.get("ffp"):                    # c2force x87 stack or memory (T35 M3b): where the web is
+                f.write("ffp %d %s\n" % (k, h["ffp"]["web"]))
+            if h.get("fswap"):                  # c2force operand swaps (T35 M3a): where the sorted node is
+                f.write("fswap %d %s %d %s\n" % (k, h["fswap"]["tup"], k + 1 if h["fswap"].get("pre") else -1,
+                                                h["fswap"].get("fpcls", "4000")))
             if h.get("fscratch"):               # c2force scratch picks: force_scratch's locations and globals
                 f.write("fscratch %d %s\n" % (k, " ".join(h["fscratch"][x] for x in SCRATCH_KEYS)))
             if h.get("fsched"):                 # c2force schedule (T32 M4): the pick hook, the region hook (next)
                 f.write("fsched %d %d %s\n" % (k, k + 1, " ".join(h["fsched"][x] for x in SCHED_KEYS)))
+                if h["fsched"].get("bad"):      # x87 picks (T35 M3c): SchmdBadForFPSch and where the unit / busy are
+                    f.write("fsched2 %s\n" % " ".join(h["fsched"][x] for x in SCHED2_KEYS))
             if h.get("force"):                  # c2force's decision point (force_point): no events of its own
                 fp = h["force"]
                 if fp.get("kind") == "ncol":    # x64 NColor (17.00, T32 M3): force_ncol's locations and functions
@@ -2771,6 +2989,23 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
             ch = parse_hook(img, cp["at"])
             ch["fscratch"] = cp
             fhooks = fhooks + [ch]
+        xp = force_point("fpreg")       # T35 M3b: FPAddToPriorityList's insertion of one web (13.10)
+        if xp and not [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(xp["at"], 16)) < 7]:
+            xh = parse_hook(img, xp["at"])
+            xh["ffp"] = xp
+            fhooks = fhooks + [xh]
+        wp = force_point("swap")        # T35 M3a: the operand sort's return (OptLeftWeightTree)
+        if wp:
+            lo = int(wp["at"], 16)
+            clash = [h for h in hooks if h.get("va") is not None and any(
+                abs(h["va"] - int(x, 16)) < 5 for x in (wp["at"], wp.get("pre") or wp["at"]))]
+            if clash:                   # a probe in its displaced bytes (symkeys' sort3 on 14.00 / 15.00): no swaps
+                print("c2force: the swap point %s overlaps a traced hook; operand swaps are off in this compile"
+                      % wp["at"], file=sys.stderr)
+            else:
+                wh = parse_hook(img, wp["at"])
+                wh["fswap"] = wp
+                fhooks = fhooks + [wh] + ([parse_hook(img, wp["pre"])] if wp.get("pre") else [])
         qp = force_point("sched")       # T32 M4: the scheduler's pick and region points
         if qp:
             qh, rh = parse_hook(img, qp["pick"]), parse_hook(img, qp["region"])
@@ -2820,7 +3055,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         rc, out = r or \
             run_tool(args, extra_env=dict({"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)},
                                           **({"C2FORCE": msvc.winpath(ff)} if ff else {})))
-        if os.path.exists(log):
+        if os.path.exists(log) and rc >= 0:     # a compile killed by a signal (rc < 0) left a partial log: not a result
             ccache.put(k, {"log": log, "asm": asm, "obj": obj}, {"rc": rc, "out": out, "src": os.path.abspath(src)})
     if not os.path.exists(log):
         sys.stdout.write(out)

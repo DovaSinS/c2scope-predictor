@@ -88,6 +88,11 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     slot    FUNC VAR OFF            # frame element VAR at OFF, inside the frame c2 already built (x64: OFF pI =
                                     # parameter home I, or a packed local offset)
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
+                                    # (x87 nodes too: c2's FP stack order and SchmdBadForFPSch are re-checked)
+    swap    FUNC K                  # x86: the K-th commutative operand sort (OptLeftWeightTree; add, mul, and, or,
+                                    # xor, ==, !=, x87 too) the other way round; a float chain of 3+ is refused `assoc`
+    fpreg   FUNC VAR st|mem         # 13.10: FPColor keeps the float value VAR on the x87 stack (st, if c2's own
+                                    # colourability test passes) or drops it to memory (mem)
     corder  FUNC A < B [< ..]       # frame: the colours (slots) of elements A, B in this address order, in the
                                     # positions they hold (when slot lines are refused overlap / noslot as a group;
                                     # x64: local colours only, a frame size change is refused `frame`)
@@ -135,7 +140,7 @@ yours, and none of them is guaranteed to find one):
 | an `order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have) | `schedwant.py ... --dagdiff` names the edge; `schedwant` levers `unalias:X` / `alias:X` / `cut:X>Y` say which source change removes it |
 | an instruction the original holds back while it is the only ready one (c2 never leaves a cycle idle) | `schedwant.py SRC --func F --asm-vs orig.s`: a different dependence, or an earlier instruction count, made the original's ready set differ; if it finds nothing (x87 regions often), compare counts with `icount` |
 | an instruction in another basic block (a store past a join, a tail duplicated into both arms or shared) | `c2trace.py merges` (each jump pair: merged, or the first difference), then `c2trace.py il --diff` for the pass that moved it; rules in docs/c2/layout.md, il_fg.md sections 6-8 |
-| x87 operand / stack order (`order` refuses x87 nodes) | the source's operand order and temporaries (docs/c2/x87.md); `schedwant` for the issue order |
+| x87 reversed forms (`fsub` / `fsubr`, `fdiv` / `fdivr`, an inverted compare: c2 never chooses between them), `fpreg` on 14.00 / 15.00 | the source's operand order and temporaries (docs/c2/x87.md); x87 issue order, commutative operand order and 13.10 stack-or-memory are forceable (`order`, `swap`, `fpreg`) |
 | SIB base/index order, which operand a two-address op overwrites | the source's operand order (`a + b` vs `b + a`, `x ^= y` vs `y ^= x`) |
 | copy-propagated base registers | `c2trace.py il --diff` between passes; often a named local vs a re-read |
 | 13.10's Riscify registers | `rasim` / `realize --from-rasim auto` |

@@ -231,10 +231,10 @@ def c2force_sched_tests():
     """T32 M4: the list scheduler's pick forced (tests/data/c2force/sched.c, scheddrv.c): applied picks, the DAG's
     refusals (not ready), x87, a missing region; applied cases linked with scheddrv.c and run (outputs equal)."""
     if lacking("regs") or X64 or ARCH:
-        skip("c2force schedule (4 checks)", lacking("regs") or "x86 only")
+        skip("c2force schedule (3 checks)", lacking("regs") or "x86 only")
         return
     if not (_c2b.get("force", {}).get("sched") if _c2b.table() is not None else True):
-        skip("c2force schedule (4 checks)", "no schedule decision point in this build's table (force.sched)")
+        skip("c2force schedule (3 checks)", "no schedule decision point in this build's table (force.sched)")
         return
     src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
     drv = os.path.join(HERE, "tests", "data", "c2force", "scheddrv.c")
@@ -250,8 +250,6 @@ def c2force_sched_tests():
           "region 3 not reached; run equal",
           (_orders(out), bool(_re.search(r"outputs EQUAL", out))),
           ({"0:2<4": "applied", "0:6<2": "REFUSED not-ready", "3:1<2": "not reached"}, True))
-    out = _c2force(src, "--func", "fp", "--force", "order:0:4<2")
-    check("c2force order fp: an integer load before an x87 fld refused x87", _orders(out), {"0:4<2": "REFUSED x87"})
     out = _c2force(src, "--func", "args", "--force", "order:0:4<6<2")
     check("c2force order args: a chain 4<6<2 holds in part (4<6), 6<2 refused", _orders(out),
           {"0:4<6<2": "PARTLY not-ready"})
@@ -310,3 +308,119 @@ def c2force_scratch_tests():
 
 
 c2force_scratch_tests()
+
+
+def _x87dirs(out, kind):
+    """{name: outcome word(s)} from c2force's swap / fpreg lines."""
+    d = {}
+    for m in _re.finditer(r"^  %s (\S+(?: \d+)?)\s+(?:(st|mem)\s+)?(applied|REFUSED|PARTLY|not reached)(.*)$" % kind, out,
+                          _re.M):
+        k = m.group(1) + ("=" + m.group(2) if m.group(2) else "")
+        w = _re.search(r": (\w[\w-]*) \(", m.group(4)) if m.group(3) == "REFUSED" and kind == "swap" else None
+        d[k] = m.group(3) + (" " + w.group(1) if w else "")
+    return d
+
+
+def c2force_x87_tests():
+    """T35 M3 (docs/c2/c2force.md "x87"): tests/data/c2force/x87.c and x87drv.c. (a) operand swaps of OptLeftWeightTree's
+    sorts (all four builds), (c) `order` on x87 nodes with the FP stack order re-checked (all four), (b) FPColor's
+    stack-or-memory choice (`fpreg`, 13.10 only); every applied case linked with x87drv.c and run (outputs equal)."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force x87 (9 checks)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("swap") if _c2b.table() is not None else True):
+        skip("c2force x87 (9 checks)", "no swap decision point in this build's table (force.swap)")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "x87.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "x87drv.c")
+    def sorts(func):                     # [(ordinal, pass, opcode, operands)] from symkeys.py events
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "events", src, "--func", func],
+                    capture_output=True, text=True, cwd=HERE)
+        out = []
+        for m in _re.finditer(r"^\s+\d+ sort  pass (\d) line \d+ (\w+): (.*)$", r.stdout, _re.M):
+            out.append((len(out), int(m.group(1)), m.group(2), m.group(3).count(" | ") + 1))
+        return out
+    mul = [k for k, p, op, n in sorts("prod") if p == 2 and op == "OPMUL"]
+    import tempfile as _tf
+    keep = _tf.mkdtemp(prefix="c2force_x87_")
+    out = _c2force(src, "--func", "prod", "--force", "swap:%d" % (mul[-1] if mul else 999), "--force", "swap:999",
+                   "--run", drv, "--keep", keep)
+    lst = open(os.path.join(keep, "forced", "x87.asm")).read() if os.path.isfile(os.path.join(keep, "forced", "x87.asm")) else ""
+    lst = lst[lst.find("_prod\tPROC"):lst.find("_prod\tENDP")]
+    check("c2force swap prod: the pass-2 OPMUL's operands swapped (q->z loaded, p->y the fmul operand), run equal; "
+          "a sort the function has not: not reached",
+          (_x87dirs(out, "swap"), bool(_re.search(r"fld\s+DWORD PTR \[\w+\+8\]", lst)),
+           bool(_re.search(r"fmul\s+DWORD PTR \[\w+\+4\]", lst)), bool(_re.search(r"outputs EQUAL", out))),
+          ({"sort %d" % (mul[-1] if mul else 999): "applied", "sort 999": "not reached"}, True, True, True))
+    ss = sorts("sum3")
+    three = [k for k, p, op, n in ss if p == 2 and n == 3]
+    if three:                            # 13.10 flattens the float chain into one OPADD of three
+        out = _c2force(src, "--func", "sum3", "--force", "swap:%d" % three[-1])
+        check("c2force swap sum3: a three-operand float chain refused assoc",
+              _x87dirs(out, "swap"), {"sort %d" % three[-1]: "REFUSED assoc"})
+    else:                                # 14.00 / 15.00 keep it as pairs: the outer add swaps exactly
+        two = [k for k, p, op, n in ss if p == 2 and n == 2]
+        out = _c2force(src, "--func", "sum3", "--force", "swap:%d" % (two[-1] if two else 999), "--run", drv)
+        check("c2force swap sum3: the float chain is pairs here (no three-operand sort); the outer add swapped, run equal",
+              (_x87dirs(out, "swap"), bool(_re.search(r"outputs EQUAL", out))),
+              ({"sort %d" % (two[-1] if two else 999): "applied"}, True))
+    import capstone as _cs, coff as _coff
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    secs, syms, _ = _coff.parse_coff(os.path.join(keep, "forced", "x87.obj"))
+    si, off = syms["_prod"]
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
+    orig = os.path.join(keep, "orig_prod.s")
+    with open(orig, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    out = _c2force(src, "--func", "prod", "--asm-vs", orig)
+    m = _re.findall(r"^#   swap \S+ (\d+)   \(", out, _re.M)
+    check("c2force swap --asm-vs: the swap derived from the forced prod (opsites) reproduces it (bdiff 0)",
+          (m, bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), ([str(mul[-1]) if mul else "?"], True))
+    out = _c2force(os.path.join(HERE, "tests", "data", "c2force", "sched.c"), "--func", "fp", "--force", "order:0:4<2")
+    check("c2force order fp: an integer load before an x87 fld applied (x87 nodes are no longer refused)",
+          _orders(out), {"0:4<2": "applied"})
+    out = _c2force(src, "--func", "dot2", "--force", "order:0:7<9", "--force", "order:0:8<6", "--run", drv)
+    check("c2force order dot2: the faddp before an integer load applied; the integer load before an fmul refused "
+          "not-ready (eax); run equal",
+          (_orders(out), bool(_re.search(r"outputs EQUAL", out))),
+          ({"0:7<9": "applied", "0:8<6": "REFUSED not-ready"}, True))
+    out = _c2force(src, "--func", "store3", "--force", "order:0:5<4")
+    fp13 = bool(_c2b.get("force", {}).get("fpreg")) if _c2b.table() is not None else False
+    check("c2force order store3: the second fst first: 13.10 refused x87-order (its DAG leaves two fst unordered, the "
+          "FP stack order does not); 14.00 / 15.00 not-ready (their DAG orders them)", _orders(out),
+          {"0:5<4": "REFUSED x87-order" if fp13 else "REFUSED not-ready"})
+    if not (_c2b.get("force", {}).get("fpreg") if _c2b.table() is not None else False):
+        skip("c2force fpreg (3 checks)", "FPColor is 13.10's (force.fpreg)")
+        return
+    out = _c2force(src, "--func", "nest3", "--force", "fpreg:c=st", "--run", drv)
+    out2 = _c2force(src, "--func", "nest3", "--force", "fpreg:b=mem", "--force", "fpreg:zz=st", "--run", drv)
+    check("c2force fpreg nest3: c (split where b ends) popped first stays on the stack; b=mem in memory; zz not "
+          "reached; runs equal",
+          (_x87dirs(out, "fpreg"), _x87dirs(out2, "fpreg"), bool(_re.search(r"forced: x87 stack$", out, _re.M)),
+           bool(_re.search(r"outputs EQUAL", out)), bool(_re.search(r"outputs EQUAL", out2))),
+          ({"c=st": "applied"}, {"b=mem": "applied", "zz=st": "not reached"}, True, True, True))
+    k3 = _tf.mkdtemp(prefix="c2force_x87n_")
+    _c2force(src, "--func", "nest3", "--force", "fpreg:c=st", "--keep", k3)
+    secs, syms, _ = _coff.parse_coff(os.path.join(k3, "forced", "x87.obj"))
+    si, off = syms["_nest3"]
+    orig = os.path.join(k3, "orig_nest3.s")
+    with open(orig, "w") as f:
+        for i in md.disasm(secs[si]["data"][off:], off):
+            f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
+            if i.mnemonic == "ret":
+                break
+    out = _c2force(src, "--func", "nest3", "--asm-vs", orig)
+    check("c2force fpreg --asm-vs: the search finds c st against the forced nest3 (bdiff 0)",
+          (_re.findall(r"^#   fpreg \S+ (\S+ \w+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
+          (["c st"], True))
+    out = _c2force(src, "--func", "across", "--force", "fpreg:x=st", "--run", drv)
+    check("c2force fpreg across: x lives across an external call: FPInitialRegPressure still splits it there (PARTLY: "
+          "its pieces on the stack); run equal",
+          (_x87dirs(out, "fpreg"), bool(_re.search(r"forced: split \(call\)", out)),
+           bool(_re.search(r"outputs EQUAL", out))), ({"x=st": "PARTLY"}, True, True))
+
+
+c2force_x87_tests()

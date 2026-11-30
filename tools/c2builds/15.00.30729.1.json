@@ -699,6 +699,12 @@
    "nparams": "51255af4",
    "step": "ebp-20"
   },
+  "swap": {
+   "at": "51103977",
+   "tup": "ebx",
+   "pre": "51103968",
+   "fpcls": "5000"
+  },
   "sched": {
    "pick": "511da323",
    "region": "511da06c",
@@ -707,7 +713,15 @@
    "exit": "51255ba4",
    "lex": "3a",
    "unit": "3e",
-   "fl": "40"
+   "fl": "40",
+   "bad": "51237940",
+   "badkind": "0",
+   "speed": "51253d10",
+   "last": "0",
+   "unitloc": "esi",
+   "busy": "5125585c",
+   "busyloc": "ebx",
+   "busyloc2": "ebp-c"
   },
   "scratch": {
    "at": "51128987",

@@ -941,6 +941,14 @@
    "nparams": "108a7898",
    "step": "ecx"
   },
+  "fpreg": {
+   "at": "1071195a",
+   "web": "edi"
+  },
+  "swap": {
+   "at": "107712e9",
+   "tup": "edi"
+  },
   "sched": {
    "pick": "107886ce",
    "region": "1078893e",
@@ -949,7 +957,15 @@
    "exit": "108a8020",
    "lex": "36",
    "unit": "3a",
-   "fl": "3c"
+   "fl": "3c",
+   "bad": "10788641",
+   "badkind": "1",
+   "speed": "108a9204",
+   "last": "108a8044",
+   "unitloc": "ebp",
+   "busy": "108a7d8c",
+   "busyloc": "ebx",
+   "busyloc2": "-"
   },
   "scratch": {
    "at": "10794e8a",
