@@ -513,8 +513,14 @@ both assignments. The result is `d = s1; j!cc L2; d = s2; L2:`. CONFIRMED in cod
   identical leading instructions of two targets above the branch. They use a linear forward match and
   have no size check. CONFIRMED in code.
 * `FgTryEpilogMerge` 10b321e0 (mode 1) runs the two tail-merge functions on epilogue code.
-* `FgEarlyTailDup` 10b2bad0 (before register allocation, /O2 only) duplicates small tails, with a
-  size/predecessor ratio check (`(_Speed+1)*4 <= ...`). INFERRED details.
+* `FgEarlyTailDup` 10b2bad0 (before register allocation; returns at once when `_Speed` is 0) looks at one
+  block per function: the one lexically before the exit block. It needs a label there, a predecessor block not
+  ending in kinds 0x12 / 0x14 (mask 0x140000), then counts the block's instructions (flag +9 bit 0; one pseudo
+  opcode not counted; a call, kind 0x0f, or two other opcodes end it with nothing done): 1 or 2 pass (`cmp count,
+  2; jg`), and predecessors x count <= (_Speed + 1) * 4 (13.10.3052 10781eb8, the product at 1074fa41: the
+  literal 8). Then the block is copied into its predecessors
+  (FgInsertAirlockBlock for a jcc predecessor). CONFIRMED in code (14.00, 13.10.3052); traced on two M&B functions
+  where it found no candidate (c2force.md "Mount & Blade F18").
 * `FgReturnValueMerge` 10b2be20 (dop2_Codegen) and tail-recursion-to-loop (`FgEliminateTailRecursions`
   10b2aed0 → `FgConvertTailRecursionToLoop` 10b2b270, at setup) are not mapped in detail.
 

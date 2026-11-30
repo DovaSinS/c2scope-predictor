@@ -128,6 +128,10 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     headmerge  FUNC L<a>[,L<b>][#k] off    # small join copied over a jmp or not (FgCodeMotion), a block not pulled to
     ftail      FUNC L<a>[#k] off           # its jump, a head / fall-through tail merge or a cross jump not made.
     crossjump  FUNC L<a>[#k] off           # `flowlog FUNC` lists every site; `--derive ...,flow` tries the flips
+                                           # (nearest the differing code first; --flow-cap N, --flow-time SEC). No
+                                           # `on` for headmerge / crossjump / ftail / blockmove: they have no size
+                                           # rule, so a site they skipped has code that differs (refused; `c2trace.py
+                                           # merges SRC --func F --pairs` says per site which test failed)
 
 Workflow:
 
@@ -170,14 +174,23 @@ Workflow:
      register from t1211, a Color web`), whose `reg` line moves the whole chain;
    - the original keeps a constant in a register where ours has the immediate (`mov byte [esi+0x188], bl` against
      `, 0`) and the regs row is `spill/defer`: `unspill FUNC k0` (kind `unspill`, derived); a `reg k0` line reaches
-     only the coloured webs and says how many others were spilled;
+     only the coloured webs and says how many others were spilled. The reverse (ours holds the zero in a register
+     the original gives a variable): `spill FUNC k0` reaches coloured constant webs too, but usually what is missing
+     is the variable: a member re-read after calls (`cmp [esi+N], 3`) where the original keeps a local copy in that
+     register (`int mode = kind;`: a source spelling; then `reg FUNC mode REG`, M&B 0x4b7460);
+   - `spill VAR#k` / `unspill VAR#k` count regs rows (pop order); `not reached: k0 has 1 web(s) in the regs report,
+     not #2; SpillObvious looked at 2 web(s)`: the extra web was cut before its pop and only plain `spill k0` names it;
    - the original has one frame element more or fewer (frame 4 bytes larger with two elements apart that share in
      ours, or the reverse): `csplit` / `cjoin` (kind `colour`: `# colour membership search`). A `cjoin` refused
-     `conflict` or `size` means the original's liveness or sizes differ (a source question: slotwant);
+     `conflict` or `size` means the original's liveness or sizes differ (a source question: slotwant). A slot skip
+     `their bytes overlap at different offsets` is never a cjoin: the original's lower element is smaller (M&B
+     0x51a420: `vector4 pt` where the original's is an 8-byte pair; slotwant's model says `size:_pt$=8`);
    - `# pad/alignment difference at +X`: a loop or label pad one side has (npad); no directive changes it;
    - a tail shared on one side and duplicated on the other, a join copied or not, a block pulled up to its jump:
      `--derive ...,flow` (not in the default set) lists the flow sites (`flowlog`) and tries each flip on top of the
-     rest, one forced compile each (c2force.md "Flow");
+     rest, one forced compile each, nearest the differing code first (c2force.md "Flow"); a kept flip that moves
+     the scheduling regions renames the given `order` / `hold` chains to its regions (or drops them for the order
+     derive to redo), so a second round's chains name the compile they run on;
    - an `order` chain refused `not-ready` whose node waits on a predecessor c2 has not issued: `hold` (same syntax);
      the derive tries it when the chain closed over our DAG is worse;
    - write directives by hand from `c2sched.py --log K/sched/c2trace.log --all` (region, lex, temps) and
@@ -199,7 +212,7 @@ yours, and none of them is guaranteed to find one):
 |---|---|
 | an `order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have; `hold` covers a node that waits only on a predecessor not issued yet, and reports `it waits on this node through the DAG` otherwise) | `schedwant.py ... --dagdiff` names the edge; `schedwant` levers `unalias:X` / `alias:X` / `cut:X>Y` say which source change removes it. Every M&B not-ready left (0x479980, 0x479e20, 0x4b7460, 0x492530, 0x4832b0) is such an edge |
 | an instruction the original holds back while it is the only ready one (c2 never leaves a cycle idle) | `schedwant.py SRC --func F --asm-vs orig.s`: a different dependence, or an earlier instruction count, made the original's ready set differ; if it finds nothing (x87 regions often), compare counts with `icount` |
-| an instruction in another basic block decided before allocation: a test range analysis folds, a value hoisted or sunk across a branch, loop strength reduction (two induction pointers or one), jump threading, the early tail duplication, the block order (DFS successor order) | `c2trace.py il --diff` for the pass that moved it; rules in docs/c2/layout.md, il_fg.md sections 1-6. The post-allocation choices are forceable: `tailmerge`, `codemotion`, `blockmove`, `headmerge`, `ftail`, `crossjump` (c2force.md "Flow"; `c2trace.py merges` says why a pair merged or not) |
+| an instruction in another basic block decided before allocation: a test range analysis folds, a value hoisted or sunk across a branch, loop strength reduction (two induction pointers or one), jump threading, the early tail duplication, the block order (DFS successor order) | `c2trace.py il --diff` for the pass that moved it; rules in docs/c2/layout.md, il_fg.md sections 1-6. The post-allocation choices are forceable: `tailmerge`, `codemotion`, `blockmove`, `headmerge`, `ftail`, `crossjump` (c2force.md "Flow"; `c2trace.py merges` says why a pair merged or not). A cross jump or head merge c2 did not make is not one of them: no size rule decides it, `merges --pairs` names the shape test that failed (M&B 0x4c25e0: `different destinations`, a store the original's source made before the `if`). FgEarlyTailDup only copies the 1-2 instruction block before the exit (c2force.md "Mount & Blade F18") |
 | x87 reversed forms (`fsub` / `fsubr`, `fdiv` / `fdivr`, an inverted compare: c2 never chooses between them), `fpreg` on 14.00 / 15.00 | the source's operand order and temporaries (docs/c2/x87.md); x87 issue order, commutative operand order and 13.10 stack-or-memory are forceable (`order`, `swap`, `fpreg`) |
 | which operand a two-address op overwrites (`x = x op y` is `op x, y` whatever the sort); a SIB order the derive cannot read: a scaled index (`[p + i*4]`: codegen's), an address of three or more registers' sum, a line whose folded adds and addresses do not pair, an add whose result reaches the address through a copy (M&B 0x4caa40 `swap 844`: give it by hand; an add folded straight into its address is `swap`, derived) | the source's operand order (`a + b` vs `b + a`, `x ^= y` vs `y ^= x`) |
 | an add materialised before its first use (`lea esi, [edx+eax]; mov eax, [esi+0x30]`) against folded into it (`mov eax, [esi+edx+0x30]; add esi, edx`, 13.10; opsites says `gone`): the pointer is a single-use temp copied into a local (SubsumePseudos merges it into the index's register, legality tests only), then the scheduler breaks the add's dependence (`order` keeps the use after the add, but the add stays two-address) | the source: read the address once more as an expression (`if ((troops[ids[j]].flags30 & 0x10) != 0)` with the pointer kept for the rest), so the optimiser numbers it as a value of its own that the add defines directly (`lea`). M&B 0x5181c0: 0 / 0 with that one edit; c2force.md "Mount & Blade F17" |

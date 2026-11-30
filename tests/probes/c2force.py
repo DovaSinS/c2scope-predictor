@@ -725,6 +725,32 @@ def c2force_unspill_tests():
 c2force_unspill_tests()
 
 
+def c2force_spill_ordinal_tests():
+    """`spill VAR#k` numbering (offline, no compile; M&B 0x4b7460 F18): the DLL counts every SpillObvious sighting of
+    a name, a constant's under k<value>; spill_ordinals maps the k-th regs row to that count. GLOBREGs are reused
+    across Color passes (pass 1's g_game web at the address of pass 2's zero), so a constant's k-name comes from the
+    sighting's pass, and a web cut before its pop (pass 1's zero, no regs row) still counts. The derive's overlap skip
+    tells a shared offset from a partial overlap (a smaller element: M&B 0x51a420's pt)."""
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    import c2force as _cf
+    k0 = {"kind": "const", "value": 0}
+    fn = {"dec": [dict(t="so", npass=1, gr=0x100, num=1, name="imm0"),        # pass 1's zero: no row (split)
+                  dict(t="so", npass=1, gr=0x200, num=35, name="g_game"),     # its GLOBREG reused below
+                  dict(t="so", npass=2, gr=0x200, num=35, name="imm0")],
+          "rows": [dict(name="imm0", gr=0x200, id=35, npass=2, cls=0, imm=k0, out="ebp")],
+          "immof": {(1, 0x100): k0, (2, 0x200): k0}}
+    o = _cf.spill_ordinals(fn)
+    fn2 = dict(fn, dec=fn["dec"][1:])                                         # the reused GLOBREG alone
+    o2 = _cf.spill_ordinals(fn2)
+    check("c2force spill ordinals: k0#1 is the DLL's 2nd k0 sighting with pass 1's row-less zero, its 1st without "
+          "it (g_game's sighting at the reused GLOBREG is not a k0 one: it counted before, and k0#1 was sent as #2, "
+          "never reached); 2 k0 sightings for 1 row (the not-reached note)",
+          (o.get(("k0", 1)), o.get(("_seen", "k0")), o2.get(("k0", 1)), o2.get(("_seen", "k0"))), (2, 2, 1, 1))
+
+
+c2force_spill_ordinal_tests()
+
+
 def c2force_pad_tests():
     """`pad FUNC OFF N`, TEST ONLY (docs/c2/c2force.md "pad"): a hole of N bytes below OFF, never an equivalent: the
     report counts it as `test-only pad`, prints the PAD note instead of the oracle line, and exits 3."""
@@ -921,6 +947,33 @@ def c2force_flow_tests():
           "(bdiff 0) and writes it",
           (bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M)),
            [x.strip() for x in open(wfile) if x.startswith("tailmerge ")]), (True, ["tailmerge _tlong %s off" % tl]))
+    # M&B F18: the derive ranks the flips by their distance from the differing code and says how far each is
+    check("c2force flow derive: each trial says its distance from the differing code (`N from a difference`)",
+          bool(_re.search(r"tailmerge \S+ %s off +\(\d+ matched, \d+ from a difference: bdiff" % tl, out)), True)
+    # no `on` where c2 makes no size test: refused with the reason, nothing compiled
+    o = _c2force(src, "--func", "skips", "--force", "crossjump:L5=on")
+    o2 = _c2force(src, "--func", "skips", "--force", "headmerge:L3=on")
+    check("c2force flow: `crossjump on` / `headmerge on` refused (no size or profitability rule in FgCrossJumpRemove / "
+          "FgTryHeadMerge)", ("refused: FgCrossJumpRemove has no size" in o, "refused: FgTryHeadMerge" in o2),
+          (True, True))
+    # c2trace.py merges --pairs: every cross jump c2 did not make and every jcc head with nothing matched says why
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "merges", "--func", "tshort", "--pairs",
+                 src], capture_output=True, text=True, cwd=HERE)
+    cx = _re.findall(r"^cross jump \(FgCrossJumpRemove\) at .*: no(.*)$", r.stdout, _re.M)
+    hd = _re.findall(r"^head of a jcc \(FgTryHeadMerge\) at .*: no, 0 instruction\(s\) matched(.*)$", r.stdout, _re.M)
+    check("c2trace.py merges --pairs (tshort): a reason on each cross jump not made and each jcc head with nothing "
+          "matched", (bool(cx and hd), all(x.startswith(": ") for x in cx + hd)), (True, True))
+    # the order chains of one compile renamed to the regions of another (a flow flip added a region before them)
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    import c2force as _cf
+    before = [(0, {0: "a", 1: "b"}), (1, {0: "x", 1: "y", 2: "x"}), (2, {0: "p", 1: "q"})]
+    after = [(0, {0: "a", 1: "b"}), (1, {0: "z", 1: "w"}), (2, {0: "x", 1: "x", 2: "y"}), (3, {0: "p", 1: "q"})]
+    got, gone = _cf.remap_orders([("f", 1, [2, 1]), ("f", 2, _cf.Hold([1, 0])), ("f", 0, [1, 0]), ("f", 9, [0, 1])],
+                                 before, after, say=lambda s: None)
+    check("c2force remap_orders: a chain follows its region's instructions (r1 -> r2, lex by text and rank; a hold stays a "
+          "hold); a chain of no known region is dropped",
+          ([(f, r, list(c), type(c).__name__) for f, r, c in got], [x[1] for x in gone]),
+          ([("f", 2, [1, 2], "list"), ("f", 3, [1, 0], "Hold"), ("f", 0, [1, 0], "list")], [9]))
 
 
 def _keep_obj(src, site, keep):

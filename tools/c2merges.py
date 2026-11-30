@@ -200,6 +200,7 @@ def parse(log, hooks):
     for g in funcs:
         lines, blk = {}, 0
         g["nblk"] = max([sum(1 for l in d if l.startswith("B ")) for d in g.get("_dumps", [])] or [0])
+        g["seq"] = g.get("_dumps", [])            # the dumps in order, one per FgDoLateFlowOptsOnce iteration
         for dump in g.pop("_dumps", []):
             blk = 0
             for l in dump:
@@ -327,6 +328,94 @@ def tail_pair(g, r):
     return dict(j1=j1, j2=j2, n=nmatch, verdict=verdict, merged=bool(r["ret"]), cmps=cmps, last=last)
 
 
+NOT_ASSIGN = re.compile(r"^(_?jcc|jmp|call|ret|_?switch|_epush|_epop|push|pop)$", re.I)
+
+
+def _dump(g, it):
+    """The IL lines of the dump at the start of iteration `it` of FgDoLateFlowOptsOnce, in order: [(kind, key, d)],
+    kind 'I' (d: the ILINE fields: op, dst, src, target label), 'L' (a label) or 'B' (a block boundary)."""
+    seq = g.get("seq") or []
+    if not 0 < it <= len(seq):
+        return []
+    out = []
+    for l in seq[it - 1]:
+        m = ILINE.match(l)
+        if m:
+            dst, _, src = m.group(5).partition("<-")
+            tgt = re.search(r"\bs0=L([0-9a-f]+)", m.group(6) or "")
+            out.append(("I", m.group(1), dict(op=m.group(2), line=int(m.group(3)), dst=dst.strip(),
+                                              src=src.split("->")[0].strip(), tgt=tgt.group(1) if tgt else None,
+                                              text=m.group(2) + " " + m.group(5).strip())))
+        elif l.startswith("L "):
+            out.append(("L", l.split()[1], None))
+        elif l.startswith("B "):
+            out.append(("B", l.split()[1], None))
+    return out
+
+
+def _prev(seq, i):
+    """TupFindPrevLabelOrInstrBB: the instruction or label before seq[i] (pseudo-instructions skipped), None at the
+    block's start."""
+    for j in range(i - 1, -1, -1):
+        if seq[j][0] in ("I", "L"):
+            return j
+        if seq[j][0] == "B":
+            return None
+    return None
+
+
+def cross_why(g, r):
+    """Why FgCrossJumpRemove (il_fg.md 7.3) returned 0 at the jmp of event r, read off the IL dump at the start of
+    its iteration, in the order c2 tests (14.00 10b2e700, 13.10 the same tests): every one is a shape or legality
+    test (no size or profitability rule; the last is ItfPartialInterf between the arms' operands, or POGO's biased
+    branch). The dump is the one at the iteration's start: what the same iteration changed before the call is not
+    seen."""
+    seq = _dump(g, r["it"])
+    key = "%x" % r["args"][0] if isinstance(r["args"][0], int) else str(r["args"][0])
+    j = next((i for i, x in enumerate(seq) if x[1] == key and x[0] == "I"), None)
+    if j is None:
+        return "(the jmp is not in the dump)"
+    tgt = seq[j][2]["tgt"]
+    i1 = _prev(seq, j)
+    if i1 is None or seq[i1][0] != "I":
+        return "the jmp's arm is empty (%s before the jmp)" % ("a label" if i1 is not None else "nothing")
+    l2 = next((i for i, x in enumerate(seq) if x[0] == "L" and x[1] == tgt), None)
+    i2 = _prev(seq, l2) if l2 is not None else None
+    if i2 is None or seq[i2][0] != "I":
+        return "nothing but a label before the jmp's target L%s" % tgt
+    a, b = seq[i1][2], seq[i2][2]
+    if NOT_ASSIGN.match(a["op"]) or NOT_ASSIGN.match(b["op"]) or not a["dst"] or not b["dst"]:
+        return "not two assignments: `%s` before the jmp, `%s` before its target" % (a["text"], b["text"])
+    da, db = [_bare(x) for x in _tokens(a["dst"])], [_bare(x) for x in _tokens(b["dst"])]
+    if da[:1] != db[:1]:
+        return "different destinations: `%s` before the jmp, `%s` before its target L%s" % (a["text"], b["text"], tgt)
+    lab = _prev(seq, i2)
+    if lab is None or seq[lab][0] != "L" or _prev(seq, lab) != j:
+        return "the target's arm is not one instruction right after the jmp (`%s` before L%s, entered by more code)" % (
+            b["text"], tgt)
+    jc = _prev(seq, i1)
+    if jc is None or seq[jc][0] != "I" or "jcc" not in seq[jc][2]["op"] or seq[jc][2]["tgt"] != seq[lab][1]:
+        return "no jcc to the label after the jmp right before the jmp's arm"
+    return "the arms interfere (an operand of one is the other's destination: ItfPartialInterf), or a biased branch"
+
+
+def head_why(g, r):
+    """The first instructions of the two successors of the jcc FgTryHeadMerge found nothing to hoist from (it hoists
+    instructions FgMdInstrsMatch finds identical among the heads, DAG-ready, that do not interfere with the branch's
+    flags; it also needs the target reached by this branch only, FgOnePathToLabel): no size rule."""
+    seq = _dump(g, r["it"])
+    key = "%x" % r["args"][0] if isinstance(r["args"][0], int) else str(r["args"][0])
+    j = next((i for i, x in enumerate(seq) if x[1] == key and x[0] == "I"), None)
+    if j is None:
+        return "(the jcc is not in the dump)"
+    fall = next((x for x in seq[j + 1:] if x[0] == "I"), None)
+    l = next((i for i, x in enumerate(seq) if x[0] == "L" and x[1] == seq[j][2]["tgt"]), None)
+    take = next((x for x in seq[l + 1:] if x[0] == "I"), None) if l is not None else None
+    if not fall or not take:
+        return "(a successor is not in the dump)"
+    return "the successors start `%s` / `%s`" % (fall[2]["text"], take[2]["text"])
+
+
 def _offs(g, ts):
     out = set()
     for t in ts:
@@ -380,8 +469,10 @@ def _report(g, evs, pairs_all, offs=None):
             n = sum(1 for s in r["sub"] if s["kind"] == "match" and s["ret"] and s["ret"] & 0xff)
             name = {"ftail": "fall-through tail (FgTryTailMerge)", "cross": "cross jump (FgCrossJumpRemove)",
                     "jcchead": "head of a jcc (FgTryHeadMerge)"}[k]
-            out.append("%s at %s: %s%s" % (name, where(g, r["args"][0]), "merged" if r["ret"] else "no",
-                                           ", %d instruction(s) matched" % n if k != "cross" else ""))
+            why = "" if r["ret"] else ": " + cross_why(g, r) if k == "cross" else \
+                ": " + head_why(g, r) if k == "jcchead" and not n else ""
+            out.append("%s at %s: %s%s%s" % (name, where(g, r["args"][0]), "merged" if r["ret"] else "no",
+                                             ", %d instruction(s) matched" % n if k != "cross" else "", why))
         elif k == "tryhead":
             subs = [s for s in r["sub"] if s["kind"] == "dohead"]
             for s in subs:

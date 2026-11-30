@@ -1347,6 +1347,80 @@ fields in ours and not in the original: a points-at difference of what the call 
 
 **4b2c00 (`spill this#k`, every k worse):** not looked at further; nothing in the two items above bears on it.
 
+## Mount & Blade F18 (2026-11-30): a constant's register the original gives a variable, a frame element too large
+
+Two papercuts from lane F18 (cl 13.10.3052; aligned bdiff / rdiff of the forced listing against the original; the
+sources copied to a scratch directory, M&B's tree untouched).
+
+### 0x4b7460 Party::update_nav: ebp holds the zero where the original holds `mode`
+
+**`spill k0` reaches coloured constant webs [C].** It did when M&B ran it (c2scope cd36099 printed `no web named k0
+went through SpillObvious` only because the DLL's spill point did not know k-names yet). SpillObvious looks at every
+web after Spillcosts, coloured or not, so `spill FUNC kV` is the same rule as `spill` for any web: the benefit set
+below every load cost, a choice c2 makes itself for any web whose benefit is not positive (section "Spill"). Nothing
+new was needed. On today's party_map.cpp it applies to two zero webs (web 1: nrefs 15, benefit 4; web 0x23: nrefs
+15, benefit 2) and makes the row worse: **46 / 24 -> 59 / 29**. The zero is not the difference.
+
+**What the original has [C].** At the `tf` selection the original loads `kind` once into ebp (`mov ebp, [esi+0x5998];
+cmp ebp, 1 .. cmp ebp, 2 .. cmp ebp, 3`) and keeps it across the `is_live` / `get` calls of the `kind == 2` arm;
+ours re-reads the member each time (`mov eax, [esi+22936]; cmp eax, 1; cmp eax, 2 .. cmp dword ptr [esi+22936], 3`):
+a call may change `this->kind`, so c2 cannot keep the member in a register over it. There is no value `mode` in our
+source (`reg mode ebp`: `not reached: no web named mode`): the original's is a local copy, `int mode = kind;` before
+the three tests, a source spelling. With it (scratch copy, one line added) the local is a Color web; unforced it gets
+eax (pop 24, benefit 8), and **`reg mode ebp` applies**, after which Color finds no register for the zero's second
+web and spills it by itself (regs: `imm0 None -> spill/defer`): the original's `test eax, eax` and `mov [..], 0`
+immediates follow with no spill line. Rounds on the copy:
+
+| source / directives | bdiff / rdiff |
+|---|---|
+| today's source, unforced | 46 / 24 |
+| today's, `spill k0` | 59 / 29 |
+| `int mode = kind;`, unforced | 63 / 41 |
+| + `reg mode ebp` + 2 derived orders | 29 / 19 |
+| + `tailmerge L77,L91 off` (`--derive flow`: ours merged the `kind == 2` / `kind == 3` arms, identical code; the original keeps both) | 13 / 4 |
+| + `Party* q = m->get(d); tx = q->pos.x; ty = q->pos.y;` (ours had a dead `add eax, 48` from `float* q = &..->pos.x`) and `target_pos = dest;` (a two-dword copy: both loads, then both stores, as the original; the two member stores ordered by a memory edge otherwise), directives `reg mode ebp`, `order 14 5 < 4 < 6 < 7`, `tailmerge L77,L91 off` | **5 / 1** |
+
+Left: one instruction, the start_path-failed exit's `pop edi` before its two stores in the original (after them in
+ours). The line numbers in `tailmerge` are the copy's (one line more than today's file).
+
+**`spill VAR#k` numbering for constants (fixed).** `k0#k` is the k-th regs row (pop order), sent to the DLL as the
+sighting number SpillObvious gives that web (spill_ordinals). Two traps, both here: (1) a constant's k-name was read
+from the regs rows' GLOBREG -> name map, and GLOBREGs are reused across Color passes (pass 1's g_game web sat at the
+address of pass 2's zero), so a g_game sighting counted as a k0 one and `k0#1` could go out as #2, never reached; the
+name now comes from the sighting's own pass (Spillcosts' candidate, `immof[(pass, gr)]`), the rows' map only as the
+fallback for a constant's sighting, and the row is matched by (pass, GLOBREG, web); (2) pass 1's zero web (nrefs 15)
+was marked at InsertSplitPoints and removed before its pop: SpillObvious saw it, the regs report has no row for it.
+Plain `spill k0` reaches it, `k0#2` cannot name it: `not reached: k0 has 1 web(s) in the regs report, not #2;
+SpillObvious looked at 2 web(s) of k0: 1 of them have no regs row (no pop: a web cut into pieces before it, as
+InsertSplitPoints does), so no #k (`spill k0` without #k reaches them too)`. A `#k` line's fates are read from the
+rows of its (GLOBREG, web), not every row at that GLOBREG. Probe: c2force.py `c2force_spill_ordinal_tests`
+(offline).
+
+### 0x51a420 MapScreen::set_label: frame 72 against 60, `cjoin _pt$ _pos$` refused conflict
+
+**What the original's frame is [C].** Reading its accesses with the push depth (sub esp 0x3c, push esi/edi, later
+ebx/ebp): `show` at frame +3, `this`'s home at +4, `pos` (16 bytes) at +0xc, the two tstrings at +0x1c and +0x2c, and
+`project(&pt, &pos)` passes `lea [esp+0x14]` at depth 16: `pt` at +4, `this`'s home. `project` writes `out->x`,
+`out->y` only and `set_pos` reads `p[0]`, `p[1]`: the original's pt is an 8-byte pair in the colour of `this` (dead
+by then), where ours declares `vector4 pt` (16 bytes) and opens a colour for it. So it is not a membership choice:
+pt and pos are live together in both (the call takes both), cjoin is right to refuse, and the derive's old reason
+("the original has it at -52 with _pos$ (16 bytes at -44) ... shares that slot ... slotwant --want with:_pt$,_pos$")
+misread a partial overlap as a share.
+
+**slotwant agrees:** `--want frame=60 --want with:_pt$6952,_this$`: `_pt$6952 (size 16 ...) colour 2 is refused for
+size (16 > 2 x the colour's size then)`; the model's best edit meeting both is `size:_pt$6952=8` (frame 60). No
+catalogue lever (size levers are for arrays); the spelling is a pair type: `struct pt2 { float x, y; }` for `pt` and
+`project`'s `out` (scratch copy): **frame 60, every element at the original's offset**; full derive 187 / 124 -> 61 /
+56 (today's declaration, full derive: 80 / 71, frame 72). The rest is registers and the pos copy's interleave.
+
+**Messages (fixed).** The slot derive now tells a share from a partial overlap: `skip _pt$6952 -> -52: ...; not
+derived: the original has it at -52 and _pos$ (16 bytes) at -44: their bytes overlap at different offsets, which no
+colouring makes (a colour's members share its base; not a `cjoin`, and ours keeps them live at the same time); the
+original's _pt$6952 is at most 8 bytes (ours 16): its type or size differs, a source question: slotwant --want
+frame=60 (its model's size:_pt$6952 edits)` (with a `--want with:X,M` when another element is read at the lower
+offset). A `cjoin` refused `conflict` / `size` adds: colorElemental's own test, no colouring of our elements joins
+them, `slotwant.py ... --diag` for the wants, and that partly overlapping offsets mean a smaller element, not a share.
+
 ## Flow: cross-block placement after allocation (M&B papercut 3, 2026-11-30)
 
 ```sh
@@ -1411,7 +1485,8 @@ jg`. Builds: 13.10.3052, 13.10.3077, 14.00, 15.00 (17.00 x64: not ported; its ta
 **What it does not cover, and why.** The placement decided before register allocation is not a post-allocation
 choice: range analysis folding a test (M&B 0x464f10, 0x4552c0), a value hoisted out of both arms or sunk below a
 branch by the optimiser (0x494e40, 0x471040, 0x4556d0's `or eax,-1`), loop strength reduction (0x492530: two induction
-pointers or one), jump threading (0x42b080, 0x44c210), FgEarlyTailDup (0x518d70: the loop body per branch) and the
+pointers or one), jump threading (0x42b080, 0x44c210), a duplication before allocation (0x518d70: the loop body per branch;
+not FgEarlyTailDup, which only copies the block before the exit, "Mount & Blade F18" below) and the
 block order, which is the reverse postorder of a DFS that visits a block's successors in reverse lexical order
 (il_fg.md rule 1): it follows the source's order of the arms, not a choice (invert the `if` instead). A forced
 register or slot changes which tails match (the compare is by physical register), so derive the flow lines after
@@ -1463,7 +1538,7 @@ read from the table's evidence only).
   22-instruction duplicate is no post-allocation site, x87 / load-fold residue), 0x494e40 (headmerge; left: the x87
   factor hoisted out of the second loop's arms by the optimiser), 0x49b630 (codemotion; left: frame 0x38 / 0x24 and
   the early-exit block placed last, block order), 0x49f7c0 (small; isel: `inc dword [eax]`), 0x518d70 (small; the
-  per-branch loop body is FgEarlyTailDup's, before allocation), 0x4ef9f0 (tail merges of the per-page blocks; the
+  per-branch loop body is duplicated before allocation, not by FgEarlyTailDup: F18 below), 0x4ef9f0 (tail merges of the per-page blocks; the
   original's copies differ in registers, so registers too).
 - Allocation decides the merge (a register makes two tails identical or not; reg / scratch directives, not flow):
   0x51a420 (the `jp` early-out's epilogue: separate once the registers are derived), 0x5063e0 and 0x503ed0 (g_game's
@@ -1477,6 +1552,85 @@ read from the table's evidence only).
   if-chain), 0x44c210 (the null arm threaded to the exit), 0x4c25e0 (the `-1` store's block: no flow site; the source
   statement before the `if`), 0x52ba10 (block order: the mode != 0 block first, the arms' source order, plus the split
   entry).
+
+### Mount & Blade F18 (2026-11-30): no `on` for cross jumps and head merges, FgEarlyTailDup, derive cost, regions
+
+**`crossjump on` / `headmerge on` (also `ftail on`, `blockmove on`) are refused, with the reason [C].** An `on` form
+exists where c2 weighs bytes against a jump: the tail merge's size rule and the copy's size test. The four others make
+no size or profitability test (read in 14.00 and 13.10.3052): `FgCrossJumpRemove` (10b2e700) returns 0 unless the
+code is `jcc L1; d = s1; jmp L2; L1: d = s2; L2:`: the instruction before the jmp and the one before its target are
+both plain instructions (kind 0x0d, not 0x298, both operand lists, not leaf classes 5 / 0xd / 0xe / 0xf) with the same
+final leaf (`TupAreSameFinalLeaf`), the second right after the jmp's label, a jcc to that label right before the first,
+then `ItfPartialInterf` between the arms (and POGO's biased branch, only with profile data). `FgTryHeadMerge`
+(10b2eb00) needs the target reached by this branch only (`FgOnePathToLabel`), then hoists the DAG-ready head nodes
+`FgMdInstrsMatch` pairs that do not interfere with the branch's flags (`FgTupInterferesWithJcc`); no count or size.
+A site where one of them did nothing is a site whose code differs or has the wrong shape: hoisting or crossing there
+makes code c2 cannot make, often wrong code (the other path reads the old value). c2force refuses such a line (file or
+`--force`) and says which tests exist; **`c2trace.py merges SRC --func F --pairs` now says per site why** (read off the
+IL dump at the start of the iteration): a cross jump `no: different destinations: ... / ...`, `not two assignments`,
+`the target's arm is not one instruction right after the jmp`, `no jcc ...`, `the arms interfere`; a jcc head
+`no, 0 matched: the successors start A / B`.
+
+- 0x4c25e0 (the `forced = true` byte store above the `jne` in the original): its 12 cross-jump sites all fail a shape
+  test; the one at the store, `l57` (`goto chosen`), is `different destinations: mov _forced <- 1 before the jmp, mov
+  edi=_sel <- _best before its target`: the jmp goes to `chosen:`, not over a one-instruction else arm, so it is no
+  cross jump. The original's code is `cmp edi,-1; mov [next],-1; mov forced,1; jne chosen`: the store is done on the
+  fall-through path too (a == -1, unreachable after a >= 0), which c2 never does for an assignment the other path can
+  read; the source had `forced = true` before `if (a != -1)`. That spelling (one line moved; a copy in the scratchpad)
+  compiles the store above the branch (`cmp eax,-1; mov [next],-1; mov forced,1; je`). Aligned bdiff / rdiff against
+  the original: today's source unforced 51 / 5, F18's best forced 10 / 4; the moved line unforced 59 / 7 (a in eax),
+  every kind derived 26 / 1, then round 2 with `reg a#2 edx` (F18's) on top: **4 / 1** (`reg a#2 edx`, `reg a#1
+  edi`, 4 scratch, 2 order; t482 / k-1 are c2's own choice there). The 4 left are bdiff fields outside the region.
+- 0x494e40 (the `mov [esp+N],edx` before the second loop's `jne`, in each arm in the original): after `headmerge L35
+  off` (kept) the x87 prefix is per arm as in the original; the store left above the branch is `r = rand() % 15817`
+  itself: r has no web (`unspill r`: `not reached: ... no globreg was made (5 references left at Color; a cheap
+  symbol, GrgSpillCheapSyms)`), so r lives in its frame slot and the store is its definition. The original keeps r in
+  edx and stores a conversion temp per arm: a globreg decision before Color, no flow site.
+
+**FgEarlyTailDup is not the copy these rows need, and has no 20-byte limit [C].** It runs once per function at
+dop2_GlobalRegAlloc (before allocation) on one block: the block lexically before the exit block. That block is
+duplicated into its predecessors when it holds 1 or 2 counted instructions (`cmp count, 2; jg`) and predecessors x
+instructions <= 8 (13.10: `imul eax, ebp; cmp eax, 8`; 14.00: `(_Speed + 1) * 4`), and nothing at /O1 or below. Both
+tests are size heuristics, so a directive would be legal, but only for that block; traced on M&B 0x4fc820 and
+0x518d70 (`-H @FgEarlyTailDup@4 -H 1074f9ae=ebp`, 13.10.3052) the call returns without counting: no candidate, a
+directive would never be reached, so none is built. The 20-byte limit is FgCodeMotion pass 2's (`codemotion on`
+forces it; legal). It copies the code at L up to the first branch or return, so on 0x4fc820 `codemotion L95 on`
+copies the whole 21-byte join (the `i = 0` and the loop test too). The original instead has `xor eax,eax; lea eax,
+[eax+eax*2]; mov [esp+0x1c],eax; jmp` in the zero arm and `sar eax,4; lea eax,[eax+eax*2]; mov [esp+0x1c],eax` falling
+into the loop: the multiply was in each arm before allocation (the zero arm's `lea` of a known 0 is unfolded), and
+FgTryTailMerge did not merge the two tails back because their last instruction is an esp store (`_FCantMergeStackRef`).
+Not a flow choice. 0x518d70's per-branch inner loop body is not FgEarlyTailDup's either (open: the pass that
+duplicates it; `c2trace.py il --diff` between the passes).
+
+**Derive cost: candidates ranked, a compile and a time cap.** `--derive ...,flow` scores the given lines on the
+`flowlog` compile itself (one compile fewer), ranks the candidate flips by the distance, in instructions of our
+listing, from the jump(s) of the site (the source lines L<a>[,L<b>] past the function's base line, the line before a
+`{` alone on the first commented line) to the nearest instruction bdiff's alignment leaves unmatched or differing,
+and tries them nearest first (ties in flow_candidates' order: tail and copy flips first). `--flow-cap N` (default 24)
+bounds the trial compiles and `--flow-time SEC` stops starting trials after SEC seconds; what is not tried is listed
+with its distance (`# flow: K candidate(s) not tried (stopped at the cap of 24 compiles; ...), nearest first: ...`).
+Each trial line says how far its site is (`17 from a difference`). M&B 0x4556d0 (4870 sites, 150 candidates, `--derive flow --flow-time 900`, 13.10.3052 in local wine): 25
+compiles in 683 s, the 24 nearest tried (distances 9 to 285 instructions: `codemotion L517 on` first, at the `or
+eax,-1` difference), none closer than 13 / 6; the 126 left are listed (the farthest tail pairs, 375 away). The
+original's `or eax,-1` in the entry block is no flow site (above).
+
+**Order chains across flow flips (the bug of 0x494e40).** An order / hold line names region R (the R-th SchSchedGraph
+call) and lex numbers of one compile. A flow flip adds or removes scheduling regions, so after `headmerge L19 off`
+was kept in a later round the round-1 chain `order 46 11 < 12 < 15 < 13` named other instructions (0 of 3 pairs), and
+the order derive skipped region 46 because a chain for it was given. Now the flow derive takes the chains apart from
+the other lines: a trial whose chain regions issue another number of nodes than before is compiled with c2sched's
+hooks with and without the flip, each chain's region is found again by its instructions (the multiset of node texts,
+the nearest region number among equal ones) and each node by its text and rank, the trial is scored again with the
+chains renamed, and a kept flip keeps the renamed chains (`#   order 46 11 < 12 < 15 < 13 -> order 47 ...   (the flow
+lines' regions)`). A chain whose instructions no region of the new compile has is dropped (`dropped: ...`), so the
+order derive after it derives that region afresh. 0x494e40: round 1 (every kind) 82 / 26 -> 31 / 11 with `headmerge
+L35 off`, `order 46 11 < 12 < 15 < 13` applied; the round-1 lines plus `headmerge L19 off` forced: r46 REFUSED (0 of
+3, `missing`), r18 issues 12 nodes instead of 7, 42 / 15. Round 2 (`scratch,flow,order` on the round-1 file): the
+L19 trial is now seen to move the regions and scored again with the chains renamed, 42 / 15 -> 39 / 14 (still not
+kept: un-hoists the first loop's `fild`, which the original hoists); 4 more trials (L68, L84, the L21,L23 and L37,L39
+merges with copies off) were renamed and scored again; the round ends at 31 / 11 with its own chains applied. Also fixed: `--write-directives` lost every flow line
+when another line was dropped as dead (the rewrite wrote only the other kinds): M&B's round-2 input of 0x494e40 had
+no `headmerge L35 off`.
 
 ## x64: cl 17.00 NColor (milestone 3)
 
