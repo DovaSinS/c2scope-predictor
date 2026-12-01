@@ -803,7 +803,7 @@ def main(argv):
                 bd.append(res["bdiff"])
     print("\n%d rows: %s" % (len(rows), ", ".join("%s %d" % kv for kv in tally.most_common())))
     if bd:
-        print("compiled: %d; byte-identical (bdiff 0): %d; bdiff <= 2: %d; median bdiff %d" % (
+        print("compiled: %d; the same instruction stream (bdiff 0): %d; bdiff <= 2: %d; median bdiff %d" % (
             len(bd), sum(1 for x in bd if x == 0), sum(1 for x in bd if x <= 2), sorted(bd)[len(bd) // 2]))
     return 0
 

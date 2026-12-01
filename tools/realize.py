@@ -48,7 +48,8 @@ edit     EDIT is one abstract edit in the syntax `rasim need` / `rasim want` pri
          after Color). Differences also list `tie:A>B` (equal priorities whose defOrd order flipped).
 --from-rasim   the pipeline. ANSWERS.txt is the output of `rasim need SNAP reg:..` / `rasim want SNAP regmap.txt`
          (`-`: stdin); `auto` makes it (regmap --all against --asm-vs, then rasim want). Three stages, stopping at
-         the first variant that matches (bdiff 0 with --asm-vs, otherwise the wanted registers with bag 0):
+         the first variant that reaches the goal (bdiff 0 with --asm-vs, tsweep's instruction compare and not the
+         CI rule; otherwise the wanted registers with bag 0):
            1. each answer made of source-level edits, each edit through its code-neutral constructs;
            2. every structural code-neutral construct that touches a block an answer names (an order answer
               `before:A:B` is turned into blocks by `rasim need 'A>B'`), singly, then those that changed the

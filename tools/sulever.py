@@ -24,7 +24,8 @@ This tool says which component decides and by how much, and what would satisfy t
   4. --spell TEXT: TEXT is the source text of operand A (or B), e.g. `(uint32)lo`, on --src-line N (default: the one
      line of <src> that holds it). Every catalogue spelling that applies is written into a tsweep template
      (`work/sulever/<stem>-<hash>/sweep.cpp`); each is traced again to read the site's new order, and with --asm-vs
-     tsweep ranks them by bdiff. A spelling that satisfies the site with bdiff 0 is a match.
+     tsweep ranks them by bdiff. A spelling that satisfies the site with bdiff 0 is a candidate (tsweep's
+     instruction compare; the CI rule, rwsweep --ci / lbench, decides a match).
 
 Example (Spore 0x0068c6d0, cl 15.00; the 3-operand OR `(hi<<8) | lo | (mGroup & 0xffff0000)`; lo, a zero-extended
 byte parameter, is SU0 and the mask term SU1, so lo sorts last whatever its key):

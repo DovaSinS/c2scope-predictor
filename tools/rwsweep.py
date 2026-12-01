@@ -3,7 +3,7 @@
 
 usage: rwsweep.py <tu.cpp> --func DECORATED [--asm-vs ORIG.s] [--want 'A>B'] [--pass K] [--families a,b,...] [--vars v,w]
                   [--jobs 8] [--max-combo 2] [--verify 8] [--limit N] [--list] [--cheap auto|full|pch|trim|pch+trim]
-                  [--budget SEC] [-- <cl args>]
+                  [--budget SEC] [--ci CORPUS:VA] [-- <cl args>]
 
 Every compile of a run reads a snapshot of the unit's headers taken at its start (tools/incsnap.py), so the tree may
 be edited while it runs.
@@ -74,7 +74,10 @@ Measures per variant:
            its bdiff is higher (a renaming ripple is not distance)
   bdiff    (--asm-vs) the byte-faithful score against the original (tsweep.bdiff: whole instructions, with
            displacements and immediates; relocations, call/jump targets and padding masked): the number to bring
-           to 0; the tie-break
+           to 0; the tie-break. bdiff 0 is not a match: no size check, our instructions after the last aligned one
+           are not counted, relocations are not checked. --ci CORPUS:VA compiles each bdiff-0 variant again as the
+           whole unit and scores it under the CI rule (lbench.ci_verify; `ci: <id> MATCH|DIFF ...` lines); the run
+           must use the row's compiler build
   regdiff  (--asm-vs) the same alignment over mnemonic + registers only (tsweep.regdiff)
   dgap     (--want A>B) change of prio(B) - prio(A); the constraint holds when the gap is <= 0
 
@@ -606,8 +609,10 @@ def stmt_end(B, i):
         e = stmt_end(B, i + 1)
         return _pclose(B, e + 1) + 2
     k = i
-    while B.toks[k][0] != ";":
+    while k < len(B.toks) and B.toks[k][0] != ";":
         k += 1
+    if k == len(B.toks):        # no `;` before the body's end (a label, a try block): not a statement read here
+        raise ValueError("no statement end after token %d" % i)
     return k + 1
 
 
@@ -638,7 +643,10 @@ def gen_cflow(B):
                 yield ("cflow", "empty then, body in else, if at body line %d" % line,
                        [(a, z, "if (!(%s)) { } else { %s }" % (cond, s1))])
             if B.toks[i - 1][0] != "else" and e2 < n and B.toks[e2][0] not in ("}", "else") and B.paren[i] == 0:
-                e3 = stmt_end(B, e2)
+                try:
+                    e3 = stmt_end(B, e2)
+                except ValueError:      # Mount & Blade 0x513b40: the whole sweep died here (IndexError) as 0 variants
+                    continue
                 tail = _txt(B, e2, e3)
                 if not DECL.match(B.text, B.toks[e2][1]) and B.toks[e2][0] not in ("case", "default", "break", "continue"):
                     yield ("cflow", "statement after if at body line %d copied into both arms" % line,
@@ -1284,6 +1292,9 @@ class Run:
         self.shape = [_mask(x) for x in self.instrs]
         self.keys = [tsweep._key(x) for x in self.instrs]
         self.code = cheapunit.code_bytes(asm, func)    # (offset, bytes, mnemonic): what a cheap unit must reproduce
+        # ... and which of those bytes the object relocates (the CI rule's other half: a relocation on a byte retail
+        # does not fix up, or none where it does, fails it whatever the bytes)
+        self.relocs = cheapunit.code_relocs(asm, func)
         if not keep:
             shutil.rmtree(os.path.join(work, "r"), ignore_errors=True)
 
@@ -1556,6 +1567,9 @@ def pick_unit(a, text, fn, variants, base, g0, A, Bn, build, cl, out, UNIT):
             u.why = "DIFFERENT code (%d instructions against %d; first change at %s)" % (
                 len(r.code), len(base.code), next(("%x" % x[0] for x, y in zip(r.code, base.code) if x != y),
                                                   "the end"))
+        elif getattr(r, "relocs", None) != getattr(base, "relocs", None):
+            u.why = "DIFFERENT relocations (same bytes; relocated offsets %s against %s)" % (
+                sorted(set(r.relocs or ()) ^ set(base.relocs or ()))[:6], "the full unit's")
         elif A and r.gap(A, Bn, a.k) != g0:
             u.why = "same code, another --want gap (%s against %s)" % (r.gap(A, Bn, a.k), g0)
         return u
@@ -1572,6 +1586,32 @@ def pick_unit(a, text, fn, variants, base, g0, A, Bn, build, cl, out, UNIT):
     else:
         print("unit: full (%.1f s per compile; %s)" % (base.secs, "no cheaper unit reproduces its bytes" if not ok else
               "the cheapest, %s at %.1f s, is not clearly faster" % (ok[0].kind, ok[0].secs)), flush=True)
+
+
+def ci_verify(ci, todo, out, jobs, secs):
+    """Score each (id, tag) of todo under the CI rule (lbench.ci_verify: <tag>.cpp, the variant as a whole with the
+    live include paths, compiled again by this process's toolchain, the row's build). Prints `ci: <id> <STATUS> ...:
+    <path>` per variant, in todo's order (converge reads these lines)."""
+    import lbench
+    print("ci: verifying %d variants under the CI rule (the full unit, ~%.1f s each)" % (len(todo), secs), flush=True)
+
+    def one(t):
+        vid, tag = t
+        p = os.path.join(out, tag, tag + ".cpp")
+        try:
+            sc = lbench.ci_verify(p, ci["flags"], ci["row"], ci["corp"].image(), sym=ci["sym"],
+                                  tag="ci_%s_%s" % (ci["row"]["va"], tag))
+        except RuntimeError as e:
+            sc = dict(status="ERROR", err=str(e))
+        return vid, p, sc
+    with ThreadPoolExecutor(max(1, min(jobs, len(todo)))) as ex:
+        for vid, p, sc in ex.map(one, todo):
+            st = sc.get("status")
+            print("ci: %-12s %-8s %s: %s" % (
+                vid, st, "bdiff %s osz %s of %d%s" % (sc.get("bdiff"), sc.get("osz"), ci["row"]["size"],
+                                                     " stray %s bare %s" % (sc.get("stray"), sc.get("bare"))
+                                                     if sc.get("stray") or sc.get("bare") else "")
+                if "bdiff" in sc else " ".join(str(sc.get("err", "")).split())[-200:], p), flush=True)
 
 
 def build_pch(u, d, cl):
@@ -1617,8 +1657,28 @@ def main():
     ap.add_argument("--budget", type=float, help="seconds from the start: no variant is started after this (nor "
                     "after twice the time the measured compiles predict); what was measured is reported, with how far "
                     "it got")
+    ap.add_argument("--ci", metavar="CORPUS:VA", help="score every variant at bdiff 0 (and every such combination) "
+                    "under the CI rule against that corpus row (lbench.ci_verify: the full unit compiled again with "
+                    "these cl args by the row's own compiler build; size, every unmasked byte, relocations, fixups) "
+                    "and print `ci: <id> MATCH|DIFF ...`")
     a = ap.parse_args(argv)
     T0 = time.time()
+    ci = None
+    if a.ci:
+        # the row and its build first: a run whose compiler is not the row's would verify with another compiler
+        # (2026-12-01, converge on Mount & Blade 0x43f6d0: 13.10.3052 matches scored DIFF by 14.00)
+        import corpus as corpusmod, msvc
+        cpath, _, cva = a.ci.rpartition(":")
+        corp = corpusmod.Corpus(cpath)
+        cva = cva.lower().replace("0x", "").zfill(8)
+        row = next((r for r in corp.rows if r["va"] == cva), None)
+        if row is None:
+            sys.exit("--ci: %s has no row at %s" % (corp.path, cva))
+        try:
+            msvc.check_build(row["c2"])
+        except RuntimeError as e:
+            sys.exit("--ci: %s (--c2 %s)" % (e, row["c2"]))
+        ci = dict(row=row, corp=corp, sym=row.get("sym") or a.func, flags=" ".join(cl))
     A, Bn = a.want.split(">") if a.want else (None, None)
     text = open(a.tu).read()
     hdr = os.path.dirname(os.path.abspath(a.tu))
@@ -1669,6 +1729,9 @@ def main():
     if a.list:
         for i, v in enumerate(variants):
             print("  v%04d %-6s %s" % (i, v[0], v[1]))
+        return
+    if not variants:            # nothing these families can change: no baseline, no compile (converge: next stage)
+        print("no variant: the families %s have no site in the body; nothing compiled" % a.families, flush=True)
         return
     print("include snapshot: %s" % snap.summary(), flush=True)
     if ncolsim.is_x64():               # cl 17.00 x64: NColor, predicted with ncolsim (docs/c2/ncolor.md 10)
@@ -1807,11 +1870,17 @@ def main():
         print("%d variants that change the code improve the score (rdiff, then bdiff; combined too)" % len(better))
     # a variant that reaches the original is the answer whatever its shape against the draft (Spore 0073afb0: a wrap
     # with shape 2 and bdiff 0, which the line above does not count)
+    # bdiff is tsweep's instruction compare against the listing (whole instructions, relocated fields, call targets
+    # and padding masked, our instructions after the last aligned one not counted, no size): bdiff 0 is not the CI
+    # rule's MATCH (same size, every unmasked byte, relocations, fixups), which only --ci (or converge) decides
+    ci_todo = []
     if orig is not None:
         for r in rows:
             if r["bd"] == 0:
-                print("  v%04d %s: bdiff 0 against the original (MATCH candidate: check the bytes)" % (
-                    r["i"], variants[r["i"]][1]))
+                print("  v%04d %s: bdiff 0 against the listing (%s)" % (
+                    r["i"], variants[r["i"]][1], "CI rule below" if ci else
+                    "an instruction compare, not the CI rule: score it with --ci CORPUS:VA or converge"))
+                ci_todo.append(("v%04d" % r["i"], "v%04d" % r["i"]))
     for pred, n, ids in combos[:a.verify]:
         if deadline is not None and time.time() > deadline:
             print("CUT OFF: the deadline passed before the combinations (%d left unverified)" % (
@@ -1827,6 +1896,10 @@ def main():
             "+".join("v%04d" % i for i in ids), adiff(r.shape, base.shape), adiff(r.keys, base.keys),
             "" if orig is None else "  rdiff %d bdiff %d regdiff %d" % (rv(r), bd(r), rd(r)),
             "" if g0 is None else "  gap predicted %+d real %s" % (pred, r.gap(A, Bn, a.k))))
+        if orig is not None and bd(r) == 0:
+            ci_todo.append(("+".join("v%04d" % i for i in ids), tag))
+    if ci and ci_todo:
+        ci_verify(ci, ci_todo, out, a.jobs, full_secs)
     print("variants: %s/v<id>/v<id>.cpp" % out)
 
 

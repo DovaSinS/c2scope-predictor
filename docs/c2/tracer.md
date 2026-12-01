@@ -1670,10 +1670,11 @@ does not have to compile the whole unit each time (`tools/cheapunit.py`; `--chea
   constructors and destructors through their class name; operators always kept), before and after it.
 
 Neither is trusted. With `auto` (the default, from 4 variants on) every candidate compiles the unmodified function
-first, and a candidate is used only when its code bytes and instruction keys (and the `--want` gap) are the full
-unit's, and it is clearly faster (under 0.8 x the full unit's measured time). Lines: `unit trial: KIND same bytes,
+first, and a candidate is used only when its code bytes (every instruction of the PROC with its offset: the whole
+extent, so the size too), instruction keys, relocated offsets (since 2026-12-01; `DIFFERENT relocations` otherwise)
+and the `--want` gap are the full unit's, and it is clearly faster (under 0.8 x the full unit's measured time). Lines: `unit trial: KIND same bytes,
 S s per compile` or `DIFFERENT code (...; first change at OFFSET)`, then `unit: KIND ...` or `unit: full (...)`.
-A compile server cannot take `/Yu` (c2s_client refuses `/Y*`), so a pch unit compiles locally; with the server up
+A compile server cannot take `/Yu` (it refuses `/Y*` options), so a pch unit compiles locally; with the server up
 the full unit is usually the faster one and `auto` keeps it. Each variant directory keeps `vNNNN.cpp` (the whole
 variant, include paths pointing at the live tree: what converge compiles again and a reader diffs) and
 `vNNNN.unit.cpp` (what was compiled: snapshot paths, the cheap form).
@@ -1691,19 +1692,59 @@ reproduced the full unit's bytes; `trim` alone saves almost nothing (13.6 s agai
 
 A function whose body the unit does not have (a class template's member instantiated from a header, an inline
 member of a header's class) stops before the snapshot and any compile: `not rewritable here: body in <header>
-(template class hash_map (the member operator[] is inside the class body))` (Mount & Blade 0x4d92c0).
+(template class hash_map (the member operator[] is inside the class body))` (Mount & Blade 0x4d92c0). Families with
+no site in the body stop it the same way, after the enumeration and before any compile: `no variant: ...`.
+
+#### bdiff 0 is not a MATCH; `--ci` scores under the CI rule (2026-12-01)
+
+rwsweep's `bdiff` is tsweep's instruction compare of our listing against ORIG.s: whole instructions with relocated
+fields, call targets and padding masked, our instructions after the last aligned one not counted (EH funclets), no
+size check and no check of where the relocations are. bdiff 0 is necessary for a match, not sufficient, so a variant
+at bdiff 0 is printed as `bdiff 0 against the listing (...)`, never as a match. `--ci CORPUS:VA` decides: each
+variant (and combination) at bdiff 0 is compiled again as the whole unit (`vNNNN.cpp`, live include paths) and
+scored by lbench.ci_verify, the CI rule converge and lbench use (same size; every byte outside the mask equal; each
+of our relocations on a masked byte; each retail fixup covered), one line per variant:
+`ci: v0089 MATCH bdiff 0 osz 658 of 658: <path>` or `ci: v0012 DIFF bdiff 3 osz 640 of 658: <path>`. The run must
+use the row's compiler build (`--c2` / C2_BUILD); otherwise `--ci` refuses before any compile.
+
+Why: converge's mb3 run printed 7 variants of Mount & Blade 0x43f6d0 (cl 13.10.3052) as `bdiff 0 against the
+original (MATCH candidate)` and then scored them `DIFF bdiff 268 osz 646` (658 bytes). Neither compare was wrong
+about its own compile: converge compiled the variants in its own process, and tools/msvc.py chooses its toolchain
+when it is imported, from C2_BUILD as it was then (unset: cl 14.00); converge set C2_BUILD only for the rwsweep
+child. Compiled by 13.10.3052, all 7 are MATCH under the CI rule; by 14.00 they are 646 bytes. Now msvc.BUILD records
+the build of the toolchain, `msvc.check_build()` (w8_score.compile_one) refuses a compile when C2_BUILD has changed
+since, `msvc.check_build(row["c2"])` (lbench.ci_verify) refuses a row of another build, and the CI verdict comes from
+rwsweep's own process, which runs with the row's build. The cheap unit was not the cause (its baseline check had
+reproduced the full unit's 173 instructions byte for byte; the re-run's `ci:` lines are MATCH from the full unit).
 
 ### converge: the rewrite search over a corpus
 
-`tools/converge.py run CORPUS --from RUNDIR [--classes ...] [--jobs J] [--timeout S] [--cheap ...] [--tag T]` runs
-rwsweep in stages (alias first, then the wider families when a stage moved something closer) over the DIFF rows of an
-lbench `--task src` run and verifies every bdiff-0 variant under the CI rule (lbench.score); a match is written to
+`tools/converge.py run CORPUS --from RUNDIR [--classes ...] [--vas VA,..] [--jobs J] [--timeout S] [--cheap ...]
+[--all-stages] [--tag T]` runs rwsweep in stages (alias first, then the wider families when a stage moved something
+closer) over the DIFF rows of an lbench `--task src` run; rwsweep runs with the row's build and `--ci`, so every
+bdiff-0 variant and combination is verified under the CI rule there (lbench.ci_verify; see "bdiff 0 is not a MATCH"
+above; before 2026-12-01 converge compiled them itself, with its own process's compiler, and combinations were never
+found on disk); `<va>.verify` lists each verdict; a match is written to
 `work/converge/<corpus>/<tag>/<va>.cpp` and `.diff`, never into the project's tree. Per row: a function the unit does
 not define is `SKIP` with rwsweep's `not rewritable here: ...` reason, found without a compile; `--timeout` (default
 1800) caps the row, each stage gets the rest as rwsweep's `--budget`, and the process is killed only when it overruns
 that by more than three of its compiles; stage 1's chosen unit is passed to the later stages (`--cheap KIND`: one
 baseline check, no trials). rwsweep's `unit:`, `estimate:`, `progress:` and `CUT OFF` lines are relayed as they come;
-results.jsonl records `unit`, `compile_s` and `cut` (how far a cut-off stage got).
+results.jsonl records `unit`, `compile_s`, `cut` (how far a cut-off stage got) and `ci` (the CI verdicts at bdiff
+0, counted). A stage with no variant is skipped without a compile and does not stop the row (before, an empty
+`alias` stage ended it as "no improvement": M&B 0x463cc0 has 34 variants in stage 3 only); a crash of rwsweep is
+`ERROR` with its last line, not "no improvement" with 0 variants (0x513b40, a `cflow` IndexError, now fixed).
+The stop after a stage that moved nothing closer is a heuristic, not a proof: `--all-stages` runs every stage.
+
+What can be skipped soundly (no variant of the enabled families could MATCH), 2026-12-01: only a row whose body is
+not in its unit (`SKIP`) and a stage whose families have no site (`no variant`). Both follow from what the families
+are: rewrites of the target's body (plus file-scope helpers before it), so with no body or no site there is no
+variant to compile. Nothing about the residue is a sound reason: the families change scheduling, allocation, frame
+layout, inlining of the identity helpers and, through `touch`'s `__assume`, which code survives, so the size, the
+instructions and the relocations a variant compiles to are only known by compiling it, and the CI rule compares no
+relocation targets (a call set would not decide it either). On M&B's 73 rows of ne2all (schedule, copies, regalloc,
+frame): 3 not rewritable (0x427590, 0x4d92c0, 0x4d9450), 0 without a variant in every stage, 1 with an empty first
+stage (0x463cc0, which the old stop skipped).
 
 Shell note: pass cl flags literally (`-- /TP /MT /GS /EHsc /Gy`). In zsh an unquoted `$F` holding several flags
 is one argument, cl then compiles with other settings, and the traces silently describe a different compile.

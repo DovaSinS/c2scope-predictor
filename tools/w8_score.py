@@ -55,6 +55,7 @@ class Orig:
 def compile_one(args):
     src, flags, tag = args
     import ccache, msvc
+    msvc.check_build()          # C2_BUILD set after msvc chose its toolchain: that build is not what compiles here
     obj = os.path.join(ROOT, "work", "scratch", "w8_obj", tag + ".obj")
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     if os.path.exists(obj):

@@ -150,6 +150,20 @@ def score(obj, row, img, sym=None):
                 stray=len(stray), bare=len(bare))
 
 
+def ci_verify(src, flags, row, img, sym=None, tag=None):
+    """Compile `src` with `flags` and score the row's function under the CI rule (score), with the row's own compiler
+    build: this process's toolchain must be that build (msvc.check_build raises otherwise; msvc.py picks its toolchain
+    at import, so a row of another build is verified in a child process with C2_BUILD set). The one verdict converge
+    and rwsweep --ci give; a CL-ERROR carries the compiler's last lines."""
+    import msvc, w8_score
+    msvc.check_build(row["c2"])
+    tag = tag or "ci_%s_%s" % (row["va"], hashlib.md5(open(src, "rb").read() + flags.encode()).hexdigest()[:10])
+    obj, log = w8_score.compile_one((src, flags, tag))
+    if not obj:
+        return dict(status="CL-ERROR", err=log[-300:])
+    return score(obj, row, img, sym=sym)
+
+
 ASM_RE = re.compile(r"\b(?:__asm|_asm|_emit)\b|__declspec\s*\(\s*naked\s*\)")
 
 

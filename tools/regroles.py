@@ -21,7 +21,9 @@ across the definition of the value that would have shared its register, and the 
 Every candidate is compiled with the traced c2 and scored against ORIG.s (tsweep's bdiff, then regdiff); the best one
 becomes the base of the next round. The report first prints, per variable whose register disagrees with the
 original's plurality, what `rasim need reg:V=R` says closes it (the diagnosis), then the ranked candidates, and writes
-the winner to DIR/best.cpp. A MATCH (bdiff 0) stops the search.
+the winner to DIR/best.cpp. bdiff 0 stops the search: the same instruction stream as ORIG.s up to tsweep's masks
+(relocated fields, call targets, padding; no size or relocation check), not the CI rule's MATCH, which lbench /
+converge (rwsweep --ci) or the project's own check decides.
 """
 import argparse, concurrent.futures as cf, os, re, subprocess, sys
 
@@ -267,7 +269,7 @@ def main():
         base = score(c, c.base)
         print("round %d: %s: bdiff %s regdiff %s (%s)" % (rnd + 1, os.path.basename(cur), base[0], base[1], c.func))
         if base[0] == 0:
-            print("MATCH")
+            print("bdiff 0 against the listing (not the CI rule: check it with rwsweep --ci or the project's check)")
             break
         if rnd == 0 and not a.no_diag:
             diagnose(c, regmap_rows(cur, a.func, a.asm_vs, a.asm_func, cl), cl)
@@ -287,7 +289,8 @@ def main():
             break
         cur = best_path = good[0]["path"]
         if good[0]["sc"][0] == 0:
-            print("MATCH: %s" % c2trace.c2build.relpath(cur, ROOT))
+            print("bdiff 0 against the listing (not the CI rule: check it with rwsweep --ci or the project's "
+                  "check): %s" % c2trace.c2build.relpath(cur, ROOT))
             break
         if budget <= 0:
             break

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The convergence driver: written sources that miss only in the back end, searched to a byte-exact rewrite.
 
-usage: converge.py run CORPUS --from RUNDIR [--classes schedule,copies,regalloc,frame] [--limit N] [--jobs J]
+usage: converge.py run CORPUS --from RUNDIR [--classes schedule,copies,regalloc,frame] [--limit N] [--vas VA,VA] [--jobs J]
                          [--tag NAME] [--families F,F] [--max-size B] [--timeout S] [--cheap auto|full|pch|trim|pch+trim]
        converge.py show OUTDIR
 
@@ -10,9 +10,12 @@ For each function of the chosen classes, smallest first:
   1. the original's listing is written from the image (tsweep's `VA mnemonic operands` form);
   2. rwsweep searches the meaning-preserving rewrite families (alias, split, swap, cmp, cflow, subst, touch, wrap, ...)
      of the function's body, scoring each variant against the original (--asm-vs), and combines the helpful ones;
-  3. every variant rwsweep reports at bdiff 0 is compiled again and scored under the CI rule (lbench.score: size, every
-     unmasked byte, relocations on masked bytes, fixups covered); the first that MATCHes, in order of how readable its
-     rewrite family is, is kept.
+  3. every variant (and combination) rwsweep reports at bdiff 0 is compiled again as the full unit and scored under
+     the CI rule by rwsweep itself (--ci: lbench.ci_verify, size, every unmasked byte, relocations on masked bytes,
+     fixups covered), in rwsweep's process, which runs with the row's compiler build (C2_BUILD); the first that
+     MATCHes, in order of how readable its rewrite family is, is kept. (Until 2026-12-01 converge compiled them in its
+     own process, whose toolchain is the one C2_BUILD named when converge started: Mount & Blade's 13.10.3052 rows
+     were verified with 14.00, and 0x43f6d0's 7 matching variants scored DIFF.)
 Output: work/converge/<corpus>/<tag>/{results.jsonl, <va>.cpp (the matching variant), <va>.diff}. Nothing is written
 to the source tree: a match goes into the project through its own check (spore-decomp: tools/contrib/check.py).
 
@@ -39,7 +42,7 @@ READABLE = ["swap", "split", "cmp", "cflow", "subst", "unalias", "reread", "alia
 
 def project_root(path):
     d = os.path.dirname(os.path.abspath(path))
-    while d != "/" and not os.path.isdir(os.path.join(d, ".git")):
+    while d != "/" and not os.path.exists(os.path.join(d, ".git")):      # a worktree's .git is a file
         d = os.path.dirname(d)
     return d
 
@@ -70,12 +73,16 @@ def family_of(rewrite_line):
 
 # the search in stages, cheapest and most productive first (pilot, 2026-11-25: all 6 matches of 40 came from alias);
 # a later stage runs only when the stage before it moved some variant closer to the original (rdiff or bdiff below
-# the baseline's): when no single rewrite of a family helps, wider families rarely do
+# the baseline's): when no single rewrite of a family helps, wider families rarely do. That stop is a heuristic, not a
+# proof (a later family can match where no earlier one helped): --all-stages runs every stage. A stage with no
+# variant at all is no evidence and never stops the row.
 STAGES = ["alias", "split,subst,swap,cmp,unalias,reread", "touch,wrap,paren,cflow,const,guard,byval"]
 
 
 # rwsweep lines relayed to converge's own output while a row runs (the rest goes to <va>.log)
-PROGRESS = re.compile(r"(unit:|unit trial:|baseline:|estimate:|progress:|CUT OFF|not rewritable|\d+ variables, )")
+PROGRESS = re.compile(r"(unit:|unit trial:|baseline:|estimate:|progress:|CUT OFF|not rewritable|\d+ variables, |ci: )")
+# rwsweep --ci's verdict per variant: `ci: <id> <STATUS> <detail>: <variant .cpp>`
+CI_LINE = re.compile(r"^ci: (v\d+(?:\+v\d+)*)\s+(\S+)\s+(.*): (\S+\.cpp)$", re.M)
 
 
 def run_streaming(argv, cwd, env, timeout, va, grace_of):
@@ -118,17 +125,25 @@ def unit_secs(log):
     return float(m.group(1)) if m else None
 
 
-def sweep(a, x, root, lst, families, budget, unit="auto"):
-    """One rwsweep run over the given families: (log, {id: row}, bdiff-0 ids, bdiff-0 combos, vdir, base, improved).
+def ci_secs(log, jobs):
+    """The time rwsweep announced for its CI verification (full-unit compiles; 0 before it says)."""
+    m = re.search(r"^ci: verifying (\d+) variants .*~([\d.]+) s each", log, re.M)
+    return 0 if not m else (int(m.group(1)) + jobs - 1) // jobs * float(m.group(2)) * 1.5
+
+
+def sweep(a, x, root, lst, families, budget, unit="auto", ci=None):
+    """One rwsweep run over the given families: (log, {id: row}, {id: (CI status, detail, .cpp)} of the variants and
+    combinations at bdiff 0, vdir, base, improved). ci: rwsweep's --ci CORPUS:VA.
     budget: rwsweep's --budget (it stops starting variants then and reports how far it got); the process itself is
     killed only when it overruns that by more than a few of its compiles."""
     import lbench
     argv = ["uv", "run", "--project", ROOT, os.path.join(HERE, "rwsweep.py"), os.path.relpath(x["src"], root),
             "--func", x["sym"], "--asm-vs", lst, "--jobs", str(a.jobs), "--families", families,
-            "--budget", "%d" % max(30, budget), "--cheap", unit, "--"] + rel_flags(x["flags"], root)
+            "--budget", "%d" % max(30, budget), "--cheap", unit] + (["--ci", ci] if ci else []) + \
+        ["--"] + rel_flags(x["flags"], root)
     env = dict(os.environ, C2_BUILD=lbench.c2_name(x["c2"]))
     log, killed = run_streaming(argv, root, env, max(30, budget), x["va"],
-                                lambda lg: 60 + 3 * (unit_secs(lg) or 100))
+                                lambda lg: 60 + 3 * (unit_secs(lg) or 100) + ci_secs(lg, a.jobs))
     if killed:
         log += "\nTIMEOUT"
     vdir = re.search(r"variants: (\S+)/v<id>/v<id>\.cpp", log)
@@ -146,29 +161,29 @@ def sweep(a, x, root, lst, families, budget, unit="auto"):
     base = re.search(r"baseline: .*rdiff (\d+), bdiff (\d+)", log)
     base = (int(base.group(1)), int(base.group(2))) if base else None
     improved = bool(base) and any(t["rdiff"] < base[0] or t["bdiff"] < base[1] for t in table.values())
-    cands = [v for v, t in table.items() if t["bdiff"] == 0]
-    combos = re.findall(r"^\s*(v\d+(?:\+v\d+)+)\s+shape.*bdiff 0\b", log, re.M)
-    return log, table, cands, combos, vdir.group(1) if vdir else None, base, improved
+    cis = {m.group(1): (m.group(2), m.group(3), m.group(4)) for m in CI_LINE.finditer(log)}
+    return log, table, cis, vdir.group(1) if vdir else None, base, improved
 
 
-def verify(x, row, corp, outdir, vdir, table, cands, combos):
-    import lbench, w8_score
-    order = sorted(cands, key=lambda v: (READABLE.index(table[v]["family"]) if table[v]["family"] in READABLE else 99, v))
-    for v in order + combos:
-        p = os.path.join(vdir, v, v + ".cpp")
-        if not os.path.exists(p):
+def verify(x, outdir, table, cis):
+    """rwsweep's CI verdicts (cis) written to <va>.verify; the first MATCH, singles by how readable their family is,
+    then combinations, kept as <va>.cpp and <va>.diff. -> dict(variant, family, rewrite) or None."""
+    def rank(v):
+        fam = table.get(v, {}).get("family")
+        return ("+" in v, READABLE.index(fam) if fam in READABLE else 99, v)
+    with open(os.path.join(outdir, x["va"] + ".verify"), "a") as f:
+        for v in sorted(cis, key=rank):
+            f.write("%s %s %s\n" % (v, cis[v][0], cis[v][1]))
+    for v in sorted(cis, key=rank):
+        st, _det, p = cis[v]
+        if st != "MATCH":
             continue
-        obj, _clog = w8_score.compile_one((p, x["flags"], "cv_%s_%s" % (x["va"], v.replace("+", "_"))))
-        sc = lbench.score(obj, row, corp.image(), sym=x["sym"]) if obj else {"status": "CL-ERROR", "err": _clog[-300:]}
-        with open(os.path.join(outdir, x["va"] + ".verify"), "a") as f:
-            f.write("%s %s %s\n" % (v, sc.get("status"), json.dumps({k: sc.get(k) for k in ("bdiff", "osz", "err") if sc.get(k) is not None})))
-        if sc.get("status") == "MATCH":
-            with open(os.path.join(outdir, x["va"] + ".cpp"), "w") as f:
-                f.write(open(p).read())
-            d = subprocess.run(["diff", "-u", x["src"], p], capture_output=True, text=True).stdout
-            with open(os.path.join(outdir, x["va"] + ".diff"), "w") as f:
-                f.write(d)
-            return dict(variant=v, family=table.get(v, {}).get("family", "combo"), rewrite=table.get(v, {}).get("rewrite", v))
+        with open(os.path.join(outdir, x["va"] + ".cpp"), "w") as f:
+            f.write(open(p).read())
+        d = subprocess.run(["diff", "-u", x["src"], p], capture_output=True, text=True).stdout
+        with open(os.path.join(outdir, x["va"] + ".diff"), "w") as f:
+            f.write(d)
+        return dict(variant=v, family=table.get(v, {}).get("family", "combo"), rewrite=table.get(v, {}).get("rewrite", v))
     return None
 
 
@@ -196,17 +211,28 @@ def run_one(a, corp, x, outdir):
         res.update(status="SKIP", stop=why, secs=round(time.time() - t0), best_bdiff=None)
         return res
     row = next(r for r in corp.rows if r["va"] == x["va"])
+    if row["c2"] != x.get("c2", row["c2"]):
+        raise RuntimeError("%s: the lbench run compiled it with %s, the corpus says %s" % (x["va"], x["c2"], row["c2"]))
     root = project_root(x["src"])
     lst = os.path.join(outdir, x["va"] + ".s")
     write_listing(corp.image(), row, lst)
     stages = [a.families] if a.families else STAGES
     logs, best, unit = [], None, a.cheap
     for k, fams in enumerate(stages):
-        log, table, cands, combos, vdir, base, improved = sweep(a, x, root, lst, fams, a.timeout - (time.time() - t0),
-                                                                unit)
+        log, table, cis, vdir, base, improved = sweep(a, x, root, lst, fams, a.timeout - (time.time() - t0), unit,
+                                                      ci="%s:%s" % (os.path.abspath(corp.path), x["va"]))
         logs.append("### stage %d: %s\n%s" % (k + 1, fams, log))
-        res["variants"] += len(table)
         res["stages"] = k + 1
+        if re.search(r"^no variant: ", log, re.M):
+            # no site for these families: no evidence either way, so the next stage runs (until 2026-12-01 an empty
+            # stage 1 stopped the row as "no improvement": M&B 0x463cc0 has no alias site and 34 later variants)
+            res.setdefault("empty", []).append(k + 1)
+            continue
+        if re.search(r"^Traceback \(most recent call last\)", log, re.M):
+            # rwsweep died (M&B 0x513b40, gen_cflow's IndexError, was recorded as 0 variants, "no improvement")
+            res.update(status="ERROR", stop="rwsweep crashed in stage %d: %s" % (k + 1, log.strip().splitlines()[-1][:200]))
+            break
+        res["variants"] += len(table)
         m = re.search(r"^unit: (\S+?)[: ]", log, re.M)
         if m:
             res["unit"] = m.group(1)
@@ -222,12 +248,15 @@ def run_one(a, corp, x, outdir):
         if table:
             b = min(t["bdiff"] for t in table.values())
             best = b if best is None else min(best, b)
-        if vdir and (cands or combos):
-            hit = verify(x, row, corp, outdir, vdir, table, cands, combos)
+        if cis:
+            for st, _d, _p in cis.values():
+                res.setdefault("ci", {})[st] = res.get("ci", {}).get(st, 0) + 1
+            hit = verify(x, outdir, table, cis)
             if hit:
                 res.update(status="MATCH", **hit)
                 break
-        if "TIMEOUT" in log[-20:] or "CUT OFF" in log or not improved or time.time() - t0 > a.timeout:
+        if "TIMEOUT" in log[-20:] or "CUT OFF" in log or (not improved and not a.all_stages) or \
+                time.time() - t0 > a.timeout:
             res["stop"] = "timeout" if "TIMEOUT" in log[-20:] else "cut off: " + res["cut"] if "cut" in res else \
                 "no improvement" if not improved else "budget"
             nr = re.search(r"^not rewritable here.*", log, re.M)
@@ -237,6 +266,8 @@ def run_one(a, corp, x, outdir):
     with open(os.path.join(outdir, x["va"] + ".log"), "w") as f:
         f.write("\n".join(logs))
     res.setdefault("status", "NONE")
+    res.setdefault("stop", "no variant in any stage" if res.get("empty") and len(res["empty"]) == res["stages"]
+                   else None)
     res.update(secs=round(time.time() - t0), best_bdiff=best)
     return res
 
@@ -247,6 +278,9 @@ def cmd_run(a):
     classes = set(a.classes.split(","))
     todo = sorted((x for x in rows if x.get("status") == "DIFF" and x.get("cls") in classes and x.get("sym")
                    and (not a.max_size or x["size"] <= a.max_size)), key=lambda x: (x["size"], x["va"]))
+    if a.vas:
+        want = {v.lower().replace("0x", "").zfill(8) for v in a.vas.split(",")}
+        todo = [x for x in todo if x["va"] in want]
     if a.limit:
         todo = todo[:a.limit]
     outdir = os.path.join(OUT, corp.name, a.tag or time.strftime("%m%d-%H%M"))
@@ -263,10 +297,13 @@ def cmd_run(a):
         with open(rp, "a") as f:
             f.write(json.dumps(r) + "\n")
         print("%-10s %s %4dB %-9s %4ds %3d variants %s" % (r["status"], r["va"], r["size"], r.get("cls"), r["secs"],
-              r["variants"], r.get("rewrite", "") if r["status"] == "MATCH" else r["stop"] if r["status"] == "SKIP"
-              else "best bdiff %s of %s%s%s" % (r.get("best_bdiff"), r.get("baseline_bdiff"),
+              r["variants"], r.get("rewrite", "") if r["status"] == "MATCH" else r["stop"] if r["status"] in ("SKIP", "ERROR") or \
+              r.get("stop") == "no variant in any stage"
+              else "best listing bdiff %s of %s%s%s%s" % (r.get("best_bdiff"), r.get("baseline_bdiff"),
                                                 "; unit %s %.1f s/compile" % (r["unit"], r.get("compile_s") or 0)
                                                 if r.get("unit") else "",
+                                                "" if not r.get("ci") else "; at bdiff 0, under the CI rule: " +
+                                                " ".join("%s %d" % kv for kv in sorted(r["ci"].items())),
                                                 "; CUT OFF at " + r["cut"] if r.get("cut") else
                                                 "; " + r["stop"] if r.get("stop") == "timeout" else "")), flush=True)
     show(outdir)
@@ -291,9 +328,12 @@ def main():
     r.add_argument("--from", dest="from_", required=True)
     r.add_argument("--classes", default="schedule,copies", help="the pilot matched none of regalloc/frame (5 tried)")
     r.add_argument("--limit", type=int)
+    r.add_argument("--vas", help="comma-separated VAs: only these rows (of the chosen classes)")
     r.add_argument("--max-size", type=int)
     r.add_argument("--jobs", type=int, default=3)
     r.add_argument("--families", help="one family set in place of the staged search (STAGES)")
+    r.add_argument("--all-stages", action="store_true", help="run every stage, also after a stage that moved no "
+                   "variant closer (the default stop is a heuristic: it can skip a row a later family would match)")
     r.add_argument("--timeout", type=int, default=1800, help="seconds per row at most (all stages); within it each "
                    "stage stops at twice what its measured compile time predicts")
     r.add_argument("--cheap", default="auto", help="rwsweep --cheap: auto (the fastest unit that reproduces the full "

@@ -20,6 +20,22 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import c2build                # C2_BUILD / --c2 selects another compiler build's toolchain copy (docs/c2/port-1310.md)
 TC = Path(os.environ.get("VS8_ROOT") or (c2build.toolchain() if c2build.table() else ROOT / "work" / "toolchain" / "vs2005"))
+# the build TC was chosen for, at import (None: VS8_ROOT names a toolchain by hand). A process compiles with this one
+# build: setting C2_BUILD later changes nothing here (check_build), so work for another build goes to a child process
+BUILD = None if os.environ.get("VS8_ROOT") else c2build.name()
+
+
+def check_build(want=None):
+    """Raise when this process's toolchain is not the build `want` (a corpus row's c2, any c2build alias) or, without
+    `want`, not the build C2_BUILD names now (set after this module was imported). 2026-12-01: converge verified
+    Mount & Blade's 13.10.3052 rows with the 14.00 toolchain of its own process (C2_BUILD was set only for rwsweep's
+    child): 7 variants that match under 13.10.3052 scored DIFF bdiff 268, 646 bytes of 658."""
+    if BUILD is None:
+        return
+    w = c2build.name() if want is None else c2build.ALIASES.get(want, want)
+    if w != BUILD:
+        raise RuntimeError("this process compiles with cl %s (C2_BUILD at import); %s needs %s: run it in a process "
+                           "with C2_BUILD=%s" % (BUILD, "the row" if want is not None else "C2_BUILD now", w, w))
 PREFIX = Path(os.environ.get("VS8_PREFIX") or ROOT / "work" / "toolchain" / "wineprefix")
 TOOLS = ("cl", "link", "lib", "dumpbin", "undname", "ml")
 OPTS = ["/LIBPATH:", "/OUT:", "/DEF:", "/IMPLIB:", "/PDB:", "/MAP:", "/Fo", "/Fa", "/Fe", "/Fd", "/Fp", "/I"]

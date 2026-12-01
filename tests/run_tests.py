@@ -3191,6 +3191,108 @@ def cheapunit_tests():
 cheapunit_tests()
 
 
+def civerify_tests():
+    """converge / rwsweep --ci: a variant at bdiff 0 is scored under the CI rule with the row's own compiler build.
+    2026-12-01, Mount & Blade 0x43f6d0 (cl 13.10.3052): rwsweep printed 7 variants at bdiff 0 and converge scored them
+    DIFF bdiff 268, 646 bytes of 658, because converge compiled them in its own process with cl 14.00 (msvc.py picks
+    its toolchain at import). Here the "original" is tests/data/civerify/unit.cpp's scan() by 13.10.3052 in a DLL:
+    64 bytes, where 14.00 makes 68. Also: the cheap unit's baseline check compares relocated offsets; a stage without a
+    variant compiles nothing and does not stop the row; gen_cflow survives a statement without `;` (M&B 0x513b40)."""
+    import types, io, contextlib, rwsweep, converge, lbench, msvc, w8_score
+    import corpus as corpusmod
+    # the cheap unit's baseline check: same bytes but other relocated offsets is another unit (no compile)
+    src_cu = os.path.join(HERE, "tests", "data", "cheapunit", "unit.cpp")
+    text = open(src_cu).read()
+    fn = rwsweep.body_of(text, "target")
+    mk = lambda rel, secs: types.SimpleNamespace(code=[(0, "e800000000", "call")], keys=["call"], relocs=rel, secs=secs,
+                                                 gap=lambda *x: None)
+    full = mk([1, 2, 3, 4], 10.0)
+    outs = {"unit_pch_trim": mk([], 1.0), "unit_pch": mk([1, 2, 3, 4], 2.0), "unit_trim": mk([1, 2, 3, 4], 9.0)}
+    U, buf, saved = [None], io.StringIO(), rwsweep.build_pch
+    rwsweep.build_pch = lambda u, d, cl: setattr(u, "pch", os.path.join(d, "unit.pch"))
+    try:
+        with contextlib.redirect_stdout(buf):
+            rwsweep.pick_unit(types.SimpleNamespace(cheap="auto", jobs=1, k=2), text, fn,
+                              [("split", "x", [(fn[2] + 3, fn[2] + 4, " ")])] * 5, full, None, None, None,
+                              lambda tag, t, keep=False, unit=False: outs[tag], [], tempfile.mkdtemp(), U)
+    finally:
+        rwsweep.build_pch = saved
+    check("civerify: the cheap unit's baseline check refuses a unit with the same bytes but other relocated offsets",
+          (U[0] and U[0].kind, "unit trial: pch+trim DIFFERENT relocations" in buf.getvalue()), ("pch", True))
+    t2 = "void g();\nvoid f(int a)\n{\n    if (a) g();\n    lbl: { }\n}\n"
+    B = rwsweep.Body(t2, rwsweep.body_of(t2, "f"), None)
+    check("civerify: cflow's `statement after if` skips a statement without `;` (M&B 0x513b40 died: IndexError)",
+          len(list(rwsweep.gen_cflow(B))) >= 1, True)
+
+    tc = os.path.join(HERE, "work", "toolchain")
+    if _c2b.name() != _c2b.DEFAULT or not all(os.path.isdir(os.path.join(tc, "c2-13.10.3052" + s)) for s in ("", "-trace")):
+        print("  skip civerify compiles: needs the default build and the 13.10.3052 toolchains")
+        return
+    src = os.path.join(HERE, "tests", "data", "civerify", "unit.cpp")
+    sym, flags = "?scan@@YAHPBHHH@Z", "/O2 /MT /Gy /TP"
+    d = tempfile.mkdtemp(prefix="civ_")
+    # the process's toolchain is 14.00: a 13.10.3052 row, or C2_BUILD changed since the import, is refused
+    try:
+        lbench.ci_verify(src, flags, dict(va="00000000", c2="13.10.3052"), None, sym=sym)
+        refused = False
+    except RuntimeError as e:
+        refused = "needs 13.10.3052" in str(e)
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = "3052"
+    try:
+        w8_score.compile_one((src, flags, "civ_refused"))
+        refused2 = False
+    except RuntimeError:
+        refused2 = True
+    finally:
+        os.environ.pop("C2_BUILD") if old is None else os.environ.__setitem__("C2_BUILD", old)
+    check("civerify: a row of another build, or C2_BUILD set after msvc's import, is refused before any compile",
+          (refused, refused2), (True, True))
+    # the original: the unit by 13.10.3052 (a child process), linked into a DLL (a .reloc table, as corpus.Image reads)
+    code = ("import sys; sys.path.insert(0, %r); import w8_score; o, l = w8_score.compile_one((%r, %r, 'civ_orig')); "
+            "print(o or 'FAIL ' + l[-300:].replace(chr(10), ' '))" % (os.path.join(HERE, "tools"), src, flags))
+    p = subprocess.run([sys.executable, "-c", code], env=dict(os.environ, C2_BUILD="3052"), capture_output=True, text=True)
+    obj = (p.stdout.strip().splitlines() or ["FAIL " + p.stderr[-300:]])[-1]
+    dll = os.path.join(d, "civ.dll")
+    rc, lout = msvc.run("link", ["/nologo", "/DLL", "/NOENTRY", "/NODEFAULTLIB", "/INCREMENTAL:NO", "/EXPORT:" + sym,
+                                 "/OUT:" + dll, obj], capture=True)
+    if obj.startswith("FAIL") or rc or not os.path.exists(dll):
+        check("civerify: the 13.10.3052 image builds", (obj[:300], rc, lout[-300:]), "built")
+        return
+    import pefile
+    pe = pefile.PE(dll)
+    va = pe.OPTIONAL_HEADER.ImageBase + pe.DIRECTORY_ENTRY_EXPORT.symbols[0].address
+    size = len(bytes(lbench.obj_function(obj, sym)[0]).rstrip(b"\xcc"))
+    img = corpusmod.Image(dll)
+    cp = os.path.join(d, "civ.jsonl")
+    with open(cp, "w") as f:
+        f.write(json.dumps(dict(corpus="civerify", image=dll, arch="x86", c2="13.10.3052", flags=flags)) + "\n")
+        f.write(json.dumps(dict(va="%08x" % va, size=size, status="nonmatching", src=src, sym=sym,
+                                mask=corpusmod.pack(img.mask(va, size)), fixups=img.fixups(va, size))) + "\n")
+    corp = corpusmod.Corpus(cp)
+    x = dict(va="%08x" % va, size=size, cls="schedule", sym=sym, src=src, flags=flags, c2="13.10.3052")
+    a = types.SimpleNamespace(families="cmp", jobs=2, timeout=900, cheap="full", all_stages=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        res = converge.run_one(a, corp, x, d)
+    vf = os.path.join(d, x["va"] + ".verify")
+    ver = open(vf).read() if os.path.exists(vf) else ""
+    log = open(os.path.join(d, x["va"] + ".log")).read()
+    if VERBOSE:
+        print(log[-3000:], ver)
+    check("civerify: converge verifies a 13.10.3052 row with 13.10.3052 (rwsweep --ci): MATCH at 64 bytes (14.00: 68)",
+          (size, res.get("status"), bool(re.search(r"^v\d+ MATCH bdiff 0 osz 64 of 64", ver, re.M)),
+           "bdiff 0 against the listing" in log, "MATCH candidate" in log), (64, "MATCH", True, True, False))
+    a.families = "guard"                        # no `delete` in scan(): no variant, nothing compiled
+    with contextlib.redirect_stdout(io.StringIO()):
+        res = converge.run_one(a, corp, x, d)
+    log = open(os.path.join(d, x["va"] + ".log")).read()
+    check("civerify: a stage without a variant compiles nothing and is not `no improvement`",
+          (res.get("status"), res.get("stop"), "baseline:" in log), ("NONE", "no variant in any stage", False))
+
+
+civerify_tests()
+
+
 def untraced_tests():
     """Temps with no Color pop and no RegAssign pick (Mount & Blade 0x529c30 t437, 0x43c9c0 t385/t386, 0x524420 t814),
     commutative two-address votes in regmap (0x524420 t728), and a closed stdout (rasim / c2trace | head)."""

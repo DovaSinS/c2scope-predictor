@@ -15,6 +15,6 @@ check("regroles: the base differs from the original's code (first in a callee-sa
       bool(_m) and int(_m.group(1)) > 0, True)
 check("regroles: regmap's plurality names the wanted register for `first` (the diagnosis line)",
       bool(re.search(r"^# first: ours e(?:si|di|bx|bp), original's votes .*eax", _rr.stdout, re.M)), True)
-check("regroles: the induction-pointer rewrite (`char* rg_p = (char*)first + 36`) gives the original's bytes (bdiff 0)",
+check("regroles: the induction-pointer rewrite (`char* rg_p = (char*)first + 36`) gives the original's instruction stream (bdiff 0)",
       bool(re.search(r"^\s+bdiff 0\s+regdiff 0\s+ptrfield char\* rg_p = \(char\*\)first \+ 36", _rr.stdout, re.M))
-      and "MATCH" in _rr.stdout, True)
+      and "bdiff 0 against the listing" in _rr.stdout, True)

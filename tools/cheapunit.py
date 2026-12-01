@@ -271,6 +271,16 @@ def code_bytes(asm_path, func):
     return out
 
 
+def code_relocs(asm_path, func):
+    """Sorted function-relative offsets of the bytes the object next to the listing relocates in the function (None
+    without the object): with code_bytes, what the CI rule compares (bytes and where the relocations are)."""
+    import c2trace, tsweep
+    text = open(asm_path, errors="replace").read()
+    i, _j = c2trace.listing_proc(text, func)
+    rel = tsweep._obj_relocs(asm_path, re.match(r"(\S+)", text[i:]).group(1))
+    return None if rel is None else sorted(rel)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # where a body lives when the unit has none
 

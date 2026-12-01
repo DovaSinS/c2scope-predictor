@@ -173,8 +173,9 @@ def tcpath(base, *parts):
     return p
 
 
-def toolchain(trace=False):
-    return os.path.join(ROOT, "work", "toolchain", "c2-" + name() + ("-trace" if trace else ""))
+def toolchain(trace=False, build=None):
+    """work/toolchain/c2-<build>[-trace] of the selected build (or of `build`)."""
+    return os.path.join(ROOT, "work", "toolchain", "c2-" + (build or name()) + ("-trace" if trace else ""))
 
 
 def orig_c2():
