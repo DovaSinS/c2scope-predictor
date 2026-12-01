@@ -152,7 +152,12 @@ def parse(log, hooks):
             continue
         head, _, rest = ln.partition("|")
         f = head.split()
-        k = kind[int(f[3])]
+        k = kind.get(int(f[3]))
+        if k is None:
+            raise SystemExit("this log was not traced with merges' hooks (event hook %s is not one of its %d): a "
+                             "c2force or other tool's c2trace.log cannot be read with --from. Trace the merges "
+                             "instead: `c2trace.py merges SRC --func F [--keep DIR] -- FLAGS`, with "
+                             "C2FORCE=FILE.c2force in the environment for the forced build" % (f[3], len(KEYS)))
         vals = c2trace._split(rest)
         if f[0] == "E":
             ildst = None
