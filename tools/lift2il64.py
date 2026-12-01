@@ -240,6 +240,8 @@ class Lifter:
             rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # the value kept when the condition fails
         if m in ("cmp", "test", "bt", "comiss", "ucomiss", "comisd", "ucomisd", "push") or m.startswith("j"):
             wn = set()                       # (capstone lists the first operand of test / cmp as written)
+        if m in ("cmp", "test"):             # and leaves out a register operand of `test word ptr [m], dx`
+            rn |= {canon(self.md.reg_name(op.reg)) for op in i.operands if op.type == X.X86_OP_REG}
         if m == "call":
             wn |= CLOBBER
         for op in i.operands:                # a partial write keeps the rest of the register
@@ -827,7 +829,10 @@ class Lifter:
         kinds = []
         for p in range(4):
             r, x = ARGR[p], ARGX[p]
-            if self.explicit(k, x):
+            if self.explicit(k, x) and self.explicit(k, r) and self.arg_only(k, r) and not self.arg_only(k, x):
+                self.xleft = True                # rcx set for the call alone, xmm0 also read by other work
+            if self.explicit(k, x) and not (self.opts.get("xleft") and self.explicit(k, r) and
+                                            self.arg_only(k, r) and not self.arg_only(k, x)):
                 kinds.append("x")
                 arity = p + 1
             elif self.explicit(k, r):
@@ -884,6 +889,19 @@ class Lifter:
             else:
                 toks.append("%s:%s" % (self.var_read(k, r), self.width_at(k, r)))
         return toks
+
+    def arg_only(self, k, r):
+        """Is every value of r reaching k read by calls alone (set for an argument, not left over from other work)?"""
+        ds = self.reach_defs.get((k, r), set())
+        for (kk, rr), dd in self.reach_defs.items():
+            if rr != r or not isinstance(kk, int) or not dd & ds:
+                continue
+            i = self.ins[kk]
+            if i.mnemonic == "call" or self.is_tailjmp(i) or self.is_ret(i):
+                continue
+            if r in self.acc[kk][0]:
+                return False
+        return True
 
     def passes_entry(self, k, r):
         """The caller's argument still in its register at a call: passed on when the callee reads that register
@@ -1744,6 +1762,28 @@ class Lifter:
         if self.ret_reg:
             for k in rets:
                 self.real_maybe.add((k, self.ret_reg))
+        self.ret_byte = self.ret_reg == "rax" and not self.opts.get("retwide") and self.byte_ret(rets)
+
+    def byte_ret(self, rets):
+        """A byte result (bool / unsigned char): some ret's rax is written as al alone (`mov al, 1`, `xor al, al`,
+        setcc) and every other one is that or a zero-extension of a byte (`movzx eax, bl`: cl's return of a bool
+        variable). A 32-bit return of the same values would be `mov eax, 1` / `xor eax, eax`."""
+        kinds = set()
+        for k in rets:
+            for d in self.reach_defs.get((k, "rax"), set()):
+                if d[0] in ("entry", "undef"):
+                    return False
+                i = self.ins[d[0]]
+                ops = i.operands
+                if not ops or ops[0].type != X.X86_OP_REG or canon(self.md.reg_name(ops[0].reg)) != "rax":
+                    return False
+                if ops[0].size == 1:
+                    kinds.add("b")
+                elif i.mnemonic == "movzx" and len(ops) == 2 and ops[1].size == 1:
+                    kinds.add("z")
+                else:
+                    return False
+        return "b" in kinds
 
     def rv_copies(self):
         """`t1999 = <def>` after the IL of every instruction whose rax value reaches a ret (retvar)."""
@@ -1784,8 +1824,11 @@ class Lifter:
                 return False
             if o[0].size == width:
                 return True
+            if width == 1 and i.mnemonic == "xor" and len(o) == 2 and o[1].type == X.X86_OP_REG and \
+                    o[1].reg == o[0].reg:
+                return "zero"            # `xor edi, edi`: cl's 0 arm of a bool built from || / && (mov dil, 1)
             return i.mnemonic == "movzx" and len(o) == 2 and o[1].size == width
-        defs, ok = {}, {}
+        defs, ok, real = {}, {}, set()
         for key in list(self.names):
             if not isinstance(key[0], int):
                 continue
@@ -1794,7 +1837,17 @@ class Lifter:
             if not nm or not nm.startswith("t1"):
                 continue
             defs.setdefault(nm, []).append(key)
-            ok[nm] = ok.get(nm, True) and byte_def(*key)
+            bd = byte_def(*key)
+            ok[nm] = ok.get(nm, True) and bool(bd)
+            if bd is True:
+                real.add(nm)
+        for ds in self.reach_defs.values():      # a byte write (`mov dil, 1`) joins the web of the zero before it
+            for d in ds:
+                if isinstance(d[0], int) and byte_def(*d) is True:
+                    real.add(self.names.get(self.find(d)))
+        for nm in ok:
+            if nm not in real:
+                ok[nm] = False           # a web of 32-bit zeroes only is not a byte web
         for (k, r), ds in self.reach_defs.items():
             if not isinstance(k, int) or not ds:
                 continue
@@ -1811,6 +1864,40 @@ class Lifter:
                     if r in self.acc[k][0] or rd or mem:
                         ok[nm] = False
         return sorted(n for n, v in ok.items() if v)
+
+    def masked_byte_cmp(self, k):
+        """`and eax, 0x8f; cmp al, 9`: a byte compare of a register whose every reaching def is a 32-bit `and` with
+        a mask below 0x100 is the source's 32-bit compare `(x & 0x8f) == 9`; cl compares the low byte because the
+        rest is known zero (shorter). Lifted as a byte compare, cl narrows the load and the `and` as well
+        (`movzx eax, byte ptr [m]; and al, 0x8f`). Only where the low byte and the dword compare alike: the mask
+        and the constant below 0x80, or an equality / unsigned branch after it. Returns the two operands, or None."""
+        i = self.ins[k]
+        ops = i.operands
+        if i.mnemonic != "cmp" or len(ops) != 2 or ops[0].type != X.X86_OP_REG or ops[0].size != 1 or \
+                ops[1].type != X.X86_OP_IMM:
+            return None
+        n = self.md.reg_name(ops[0].reg)
+        if n.endswith("h"):
+            return None
+        r = canon(n)
+        ds = self.reach_defs.get((k, r), set())
+        masks = []
+        for d in ds:
+            if d[0] in ("entry", "undef"):
+                return None
+            j = self.ins[d[0]]
+            o = j.operands
+            if j.mnemonic != "and" or len(o) != 2 or o[0].type != X.X86_OP_REG or o[0].size != 4 or \
+                    o[1].type != X.X86_OP_IMM or not 0 <= o[1].imm < 0x100:
+                return None
+            masks.append(o[1].imm)
+        if not masks:
+            return None
+        nx = self.ins[k + 1] if k + 1 < len(self.ins) else None
+        if (max(masks) >= 0x80 or ops[1].imm & 0x80) and \
+                (nx is None or nx.mnemonic not in ("je", "jne", "ja", "jb", "jae", "jbe")):
+            return None
+        return "%s:2004" % self.var_read(k, r), "%d:1004" % (ops[1].imm & 0xFF)
 
     def zero_reg(self, k, r):
         """Register r at k holds 0: its one reaching def is `xor r, r` (any width)."""
@@ -1939,7 +2026,7 @@ class Lifter:
                 if self.is_ret(i):
                     if self.ret_reg == "rax":
                         self.value_ret = True
-                        w = self.width_at(k, "rax")
+                        w = "2001" if self.ret_byte else self.width_at(k, "rax")
                         self.ret_ty = w if self.ret_ty in (None, w) else "1008"
                         if self.rv_defs:
                             self.emit(k, "OPRET", [], ["t1999:%s" % w])
@@ -1978,6 +2065,9 @@ class Lifter:
                     continue
                 if m in ("cmp", "test"):
                     a, b2 = self.opnd(k, ops[0]), self.opnd(k, ops[1])
+                    wide = self.masked_byte_cmp(k)
+                    if wide:
+                        a, b2 = wide
                     if m == "test":
                         if a == b2:
                             b2 = "0:%s" % a.rsplit(":", 1)[1]
@@ -3403,6 +3493,49 @@ def zero_pairs(text):
     return "\n".join(out)
 
 
+SELARM = re.compile(r"^(\s*)(v\d+) = \(__int64\)\((v\d+|\(__int64\)\(a\d+\)) \+ \(__int64\)(\d+)\);\n"
+                    r"\1if \((.+)\) \{\n"
+                    r"\1    \2 = \(__int64\)\(\*\(__int64\*\)\(\(char\*\)\(\3\) \+ \4\)\);\n"
+                    r"\1\}$", re.M)
+
+
+def select_arms(text):
+    """`p = b + N; if (c) p = *(b + N);` (an inline buffer or a pointer to the heap stored in the same place) as
+    `p = !(c) ? b + N : *(b + N);`. As an if, the assignment dominates the load and cl reads it through p
+    (`lea rdx, [r8 + 0x18]; ..; mov rdx, [rdx]`); as two arms of ?: it loads `[r8 + 0x18]` as the original does."""
+    return SELARM.sub(lambda m: "%s%s = !(%s) ? (__int64)(%s + (__int64)%s) : (__int64)(*(__int64*)((char*)(%s) + %s));"
+                      % (m.group(1), m.group(2), m.group(5), m.group(3), m.group(4), m.group(3), m.group(4)), text)
+
+
+FNEG = re.compile(r"!\(((?:v\d+|\((?:float|double)\)[^;]*?)) (<=?) ([^;]*?)\)\) \{$", re.M)
+
+
+def float_negs(text):
+    """`if (!(a <= b))` / `if (!(a < b))` on floats as `if (a > b)` / `if (a >= b)`: the fall-through of
+    `comiss a, b; jbe` / `jb` is exactly the ordered `>` / `>=` (both branches are taken when unordered).
+    Written negated, cl may compare the other way round (`movss xmm0, b; comiss xmm0, a; jae`)."""
+    flt = set(re.findall(r"^    (?:float|double) (v\d+);$", text, re.M))
+
+    def rep(m):
+        a = m.group(1)
+        if a.startswith("v") and a not in flt:
+            return m.group(0)
+        return "%s %s %s) {" % (a, {"<=": ">", "<": ">="}[m.group(2)], m.group(3))
+    return FNEG.sub(rep, text)
+
+
+PREDEC = re.compile(r"^(\s*)\*\((int|__int64|short|char)\*\)(\(\(char\*\)\(\w+\)(?: \+ \d+)?\)) ([-+])= \(\2\)1;\n"
+                    r"\1if \(\(\2\)\*\(\2\*\)\3 (==|!=) \(\2\)0\) \{$", re.M)
+
+
+def pre_decrements(text):
+    """`*m -= 1; if (*m == 0)` (`dec dword ptr [m]; jne`: the branch on the flags of the dec) as
+    `if (--*m == 0)`. As two statements cl reloads the counter for the test (`cmp dword ptr [m], 0`)."""
+    return PREDEC.sub(lambda m: "%sif (%s*(%s*)%s %s (%s)0) {" % (m.group(1), "--" if m.group(4) == "-" else "++",
+                                                                  m.group(2), m.group(3), m.group(5), m.group(2)),
+                      text)
+
+
 def retslots(text, img, va):
     """A call that fills a local through the callee's hidden return pointer (the callee returns that same pointer:
     frameinfo64.returns_arg) as a class returned by value, initialised in place:
@@ -3524,6 +3657,14 @@ def variants(img, va, size):
         alts = alts + [dict(a, argtrim=1) for a in [{}] + alts]
     if dead_loads(text, va) != text:
         alts = alts + [dict(a, deadload=1) for a in [{}] + alts]   # a kept unused load as a volatile member read
+    if getattr(lf, "xleft", False):            # rcx and xmm0 both set before a call, xmm0 also read elsewhere
+        alts = alts + [dict(a, xleft=1) for a in [{}] + alts]
+    if getattr(lf, "ret_byte", False):
+        alts.append({"retwide": 1})            # the byte result typed by the widest write (the old reading)
+    if select_arms(text) != text:
+        alts = alts + [dict(a, selarm=1) for a in [{}] + alts]   # an inline buffer or its heap pointer as ?:
+    if float_negs(text) != text:
+        alts = alts + [dict(a, fneg=1) for a in [{}] + alts]   # a negated float compare as the ordered one
     if kept_null_joins(lf.ins) and null_join_accessors(text, va) != text:
         alts = alts + [dict(a, nulljoin=1) for a in [{}] + alts]   # an unthreaded null-check join: ?: accessor
 
@@ -3671,6 +3812,10 @@ def unit(img, va, size, opts=None):
         text = retslots(text, img, va)
     if lf.opts.get("zeropair"):
         text = zero_pairs(text)
+    if lf.opts.get("selarm"):
+        text = select_arms(text)
+    if not lf.opts.get("nopredec"):
+        text = pre_decrements(text)
     if lf.opts.get("layout") == "dupret":
         text = layout_dupret(text, va)
     if lf.opts.get("layout") == "elseswap":
@@ -3681,6 +3826,8 @@ def unit(img, va, size, opts=None):
         text = slot_structs(text)
     if lf.opts.get("nulljoin"):
         text = null_join_accessors(text, va)
+    if lf.opts.get("fneg"):
+        text = float_negs(text)
     if not lf.opts.get("nofnptr"):
         text = global_fnptrs(text)
     # INT_MIN: `-2147483648` is unary minus on an unsigned literal (C4146, refused as Q11; +2^31 in an __int64)

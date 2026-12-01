@@ -288,6 +288,47 @@ leaf function (the original's tail is another function); a null-check the origin
 tail call while an address-taken local is in scope; a block-scoped one allows it before a direct call, not before a
 virtual one); `je L; jmp F` where cl writes `jne F` for every if / switch form tried.
 
+## Near-miss causes, second pass
+
+The same sample, its constant, load, compare, width and tail-call groups split by hunk. Rules (always on) and
+variants from it:
+- a byte result (`Lifter.byte_ret`, a rule; variant `retwide` keeps the old reading): when some ret's rax is
+  written as al alone (`mov al, 1`, `xor al, al`, setcc) and every other one is that or `movzx eax, r8` (cl's
+  return of a bool variable), the function returns `unsigned char`. Typed by the widest write the mix was
+  `__int64`, and cl wrote `mov eax, 1` / `xor eax, eax`.
+- byte webs take a 32-bit `xor r, r` def when another def of the web writes the byte (`xor edi, edi` and
+  `mov dil, 1`: the arms of a bool), and count a byte write that joins the web of an earlier def.
+- `and eax, 0x8f; cmp al, 9` (`masked_byte_cmp`, a rule): a byte compare of a register whose every def is a 32-bit
+  `and` with a mask below 0x100 is the source's 32-bit `(x & 0x8f) == 9` (cl compares the low byte, the rest being
+  known zero). Lifted as a byte compare, cl narrows the load and the `and` as well (`movzx eax, byte ptr [m];
+  and al, 0x8f`). Only with a mask and a constant below 0x80, or an equality / unsigned branch after it.
+- `*m -= 1; if (*m == 0)` (`dec dword ptr [m]; jne`, a rule) is `if (--*m == 0)`; as two statements cl reloads
+  the counter for the test (`cmp dword ptr [m], 0`).
+- `test word ptr [m], dx` reads dx: capstone leaves the register operand of a memory `test` out of its reads, and
+  the parameter was lifted as a never-assigned variable.
+- `selarm` (a variant when the form occurs): `p = b + N; if (c) p = *(b + N);` (an inline buffer, or its heap
+  pointer stored in the same place) as `p = !(c) ? b + N : *(b + N);`. As an if, the assignment dominates the load
+  and cl reads through p (`lea rdx, [r8 + 0x18]; .. mov rdx, [rdx]`); as ?: it loads `[r8 + 0x18]`.
+- `fneg` (a variant when a float compare is negated): `if (!(a <= b))` / `!(a < b)` as `a > b` / `a >= b`, the
+  exact fall-through of `comiss a, b; jbe` / `jb`. Negated, cl can compare the other way round
+  (`movss xmm0, b; comiss xmm0, a; jae`); a matching function compiles the negated form to the original, so it is
+  not a rule.
+- `xleft` (a variant when a call has both rcx and xmm0 written): the call takes rcx when only calls read it and
+  xmm0 is also read by other instructions (a `comiss` before the call: a leftover, not the argument). As a rule it
+  won as often as it lost (a float argument that is also stored, a variadic double).
+
+On the 360 (every variant, the best kept): matches 5 -> 7 (one `masked_byte_cmp`, one `xleft` with `pcopy`),
+edits 3668 -> 3577, 26 closer and 1 further (a function whose dx parameter had been the never-assigned variable).
+The byte result applies to 43 of the 360, the masked compare to 5, the decrement to 8 (5 closer); of the 26
+closer, `xleft` is in the best variant of 11, `selarm` of 3, `fneg` of 2.
+
+Looked at and not fixed: `je L; jmp F` (again: switch, if chains, int / __int64 results, /O1, /Ox, /Gy,
+/hotpatch, /Zi, /EHsc all give `jne F`); a bool built from `||` whose 0 arm is `xor edi, edi` (cl writes
+`xor dil, dil` or `xor al, al` for every bool / unsigned char form tried); `n ? data : 0` and `n ? data + n : 0` kept
+as two tests (an inline accessor pair brings the shape closer but not the registers); an `eh vector destructor
+iterator` tail call in a destructor (needs the class rebuilt); `cmp eax, [m2]` where the lift gives
+`cmp [m1], eax` (the operand order of an `==` whose operands are both loads).
+
 ## Layout readings, aligned vector globals
 
 - opts `layout`: `dupret` (a goto to a short tail ending in `return` becomes a copy of the tail: the source's early
