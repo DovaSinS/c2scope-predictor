@@ -2,11 +2,16 @@
 """Lift benchmark: how many functions of a program the lifter turns into C++ that compiles to the original's bytes.
 
 usage: lbench.py run CORPUS [--status matched,residual] [--sample N] [--seed S] [--max-size B] [--jobs J]
-                            [--tag NAME] [--same-as RUNDIR] [--c2 BUILD]
+                            [--tag NAME] [--same-as RUNDIR] [--vas FILE [--flag WORD]] [--c2 BUILD]
+                            [--task lift|src|il2c|lift2il]
        lbench.py show RUNDIR                     the summary of one run
        lbench.py compare RUNDIR_A RUNDIR_B       what changed: per status counts, new and lost matches
 
-CORPUS is a corpus file (tools/corpus.py; work/corpus/<name>.jsonl). For each sampled function the lifter
+CORPUS is a corpus file (tools/corpus.py; work/corpus/<name>.jsonl) or its name (`mb` = work/corpus/mb.jsonl).
+--vas FILE runs exactly the rows whose VAs the file lists (whitespace separated hex; --status / --max-size / --flag
+narrow them, --sample N takes N of them); --c2 BUILD keeps only that compiler build's rows. --task src compiles each
+row's own source instead of the lifter's unit (checks the corpus; rows without a symbol get one from the corpus's
+resolver, its rule in the result's "how"). For each sampled function the lifter
 (w8_emit.emit_one) writes a self-contained unit from the original's machine code; it is compiled with the
 function's own compiler build (C2_BUILD) and flags and scored under spore-decomp's CI rule, with the corpus's mask
 and fixups (tools/ci/fingerprint.py::check):
@@ -167,6 +172,32 @@ def asm_body(src, va, sym):
     return bool(ASM_RE.search(text[m.start():m.end() + (nxt.start() if nxt else len(text))]))
 
 
+def pick_symbol(obj, r, img, found):
+    """The resolver's answer for a row without a symbol -> (sym or None, how or None). A {"syms": [..], "how": H}
+    answer with several candidates keeps the one with the fewest differing unmasked bytes plus the size difference
+    (mountandblade-decomp chk.py's rule for overloads one marker names and for its ~size guess)."""
+    if not isinstance(found, (dict, list)):
+        return found, None
+    syms, how = (found.get("syms") or [], found.get("how")) if isinstance(found, dict) else (found, None)
+    if len(syms) <= 1:
+        return (syms[0] if syms else None), how
+    va, size = int(r["va"], 16), r["size"]
+    theirs, mask = bytes(img.bytes_at(va, size)), corpusmod.unpack(r["mask"])
+    best = None
+    for s in syms:
+        try:
+            mine, rels, _sr, _sp = obj_function(obj, s)
+        except RuntimeError:
+            continue
+        mine = bytes(mine).rstrip(b"\xcc")
+        rm = {o + k for o in rels for k in range(4)}
+        d = sum(1 for i in range(min(len(mine), size)) if i not in mask and i not in rm and theirs[i] != mine[i])
+        d += abs(len(mine) - size)
+        if best is None or d < best[0]:
+            best = (d, s)
+    return (best[1] if best else None), "%s of %d" % (how, len(syms)) if how else None
+
+
 def run_src(a, corp, rows, outdir):
     """--task src: compile each function's own source (once per source and flags) and score it."""
     import w8_score
@@ -192,8 +223,12 @@ def run_src(a, corp, rows, outdir):
                 err = next((l.strip() for l in lines if " error " in l), lines[0] if lines else "cl failed")
                 res[r["va"]] = dict(status="CL-ERROR", err=err[:160])
             else:
-                sym = r.get("sym") or found.get(r["va"])
+                sym, how = r.get("sym"), None
+                if not sym:
+                    sym, how = pick_symbol(obj, r, img, found.get(r["va"]))
                 res[r["va"]] = dict(score(obj, r, img, sym=sym), sym=sym) if sym else dict(status="NO-SYMBOL")
+                if how:
+                    res[r["va"]]["how"] = how
                 if res[r["va"]]["status"] == "MATCH" and asm_body(r["src"], r["va"], sym):
                     res[r["va"]]["status"] = "ASM"        # the bytes match, but the source is assembly, not C++
     out = [dict(va=r["va"], size=r["size"], fstatus=r["status"], c2=r["c2"], src=r.get("src"),
@@ -381,13 +416,8 @@ def cmd_run(a):
     tag = a.tag or time.strftime("%m%d-%H%M")
     outdir = a.out or os.path.join(BENCH, corp.name, tag)
     os.makedirs(outdir, exist_ok=True)
-    if a.c2:                                      # child: one build
+    if a.c2:                                      # only this compiler build's rows (a child gets --same-as-list too)
         rows = [r for r in rows if r["c2"] == a.c2]
-        out = run_group(a, corp, rows, outdir)
-        with open(os.path.join(outdir, "part-%s.jsonl" % a.c2), "w") as f:
-            for x in out:
-                f.write(json.dumps(x) + "\n")
-        return
     builds = sorted({r["c2"] for r in rows})
     ecommit, edirty = emitter_state()
     h_start = lifter_hash()
@@ -530,6 +560,16 @@ def cmd_compare(a):
     return 1 if lost else 0
 
 
+def corpus_path(c):
+    """A corpus file, or a corpus name: work/corpus/<name>.jsonl (`lbench.py run mb`)."""
+    if os.path.exists(c):
+        return c
+    p = os.path.join(corpusmod.OUTDIR, c + ".jsonl")
+    if os.path.exists(p):
+        return p
+    sys.exit("lbench: no corpus %s (neither a file nor %s; build it with tools/corpus.py)" % (c, p))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -552,7 +592,7 @@ def main():
                    "/ --flag narrow them, --sample N takes a random N of them, 0 = all)")
     r.add_argument("--flag", help="with --vas: keep rows whose flags contain this word (e.g. /Od)")
     r.add_argument("--same-as-list", help=argparse.SUPPRESS)
-    r.add_argument("--c2", help=argparse.SUPPRESS)
+    r.add_argument("--c2", help="only the rows of this compiler build (a corpus build name, e.g. 13.10.3052)")
     s = sub.add_parser("show")
     s.add_argument("run")
     c = sub.add_parser("compare")
@@ -562,6 +602,8 @@ def main():
         print(json.dumps(il2c_one(*sys.argv[2:5])))
         return
     a = ap.parse_args()
+    if a.cmd == "run":
+        a.corpus = corpus_path(a.corpus)
     if a.cmd == "run" and a.same_as_list:
         corp = corpusmod.Corpus(a.corpus)
         byva = {x["va"]: x for x in corp.rows}

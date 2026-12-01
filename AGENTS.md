@@ -146,10 +146,16 @@ Workflow:
    `slot FUNC VAR pI` (parameter home I) or `slot FUNC VAR N` (a packed local offset: the listing's `name$` minus the
    argument area); the derive tries them after the registers, on the register-forced compile, and `# frame check:
    the saves moved` is c2's own follow-up, not a problem. Directives that were refused or not
-   reached are left out of the file (kept as `# dropped` comments). With a match, a line applied only in part (an
-   order chain with a refused pair, a PARTLY fpreg / spill) is left out or cut to the part that applied, each
-   re-verified to give the same code (`# trimmed ...`), so a check that requires every line applied passes; one
-   that cannot be trimmed stays with a `# WARNING: kept a directive applied in part`.
+   reached are left out of the file, kept as `# REFUSED: LINE` / `# NOT REACHED: LINE` comments followed by why
+   (`#   refused A<B: not-ready ...` and, for an order chain, the dagdiff's `BLOCKS cut:X>Y` edges). A line applied only
+   in part (an order chain with a refused pair, a PARTLY fpreg / spill) is left out or cut to the part that applied
+   (match or not), each re-verified to give the forced code (`# trimmed ...`), and the kept set is compiled once more
+   (`re-verified (one compile)`), so a replay reproduces the forced bytes and a check that requires every line
+   applied passes; a line that cannot be trimmed stays with a `# WARNING: kept a directive applied in part`.
+   Progress goes to stderr, one line per phase (`c2force: [94.9 s] check 1: ... (7 compile(s), 1 cached)`). Under a
+   shell timeout pass `--budget SEC` (about 20 s under the timeout: no kind starts past it, the forced compile and
+   the file still come, with `# budget: ... not done: ...` naming what was skipped); `--jobs N` (default 2) compiles
+   independent trials at once, `--jobs 1` on a host whose cores are all busy.
 4. Not a match yet? The derive is one pass and a forced register can move other values:
    - derive again on top of what worked: `--directives F.c2force --derive scratch,order` (a second round);
    - drop the registers: `--derive scratch,order` (Spore 00957710 went from 30 to 103 differing bytes with them);
@@ -192,7 +198,20 @@ Workflow:
      the scheduling regions renames the given `order` / `hold` chains to its regions (or drops them for the order
      derive to redo), so a second round's chains name the compile they run on;
    - an `order` chain refused `not-ready` whose node waits on a predecessor c2 has not issued: `hold` (same syntax);
-     the derive tries it when the chain closed over our DAG is worse;
+     the derive tries it when the chain closed over our DAG is worse, and for every pair refused not-ready whose
+     blocking nodes do not wait on the later node (`# hold lines for the refused pairs: ... kept`; `no hold line:
+     every blocking node waits on the later node through our DAG` means a real edge: schedwant's `cut:X>Y`);
+   - `skip VAR: mixed votes (...)`: the line names which coloured web wants which register (`#1,#2 (eax) wants
+     esi`); `reg FUNC VAR#k REG` moves one web, and the derive's web search tries them; one web with mixed votes is a
+     split (`c2trace.py regs --why`, `rasim want`);
+   - `skip VAR -> ebp: the original uses ebp as its frame pointer`: a frame-kind difference (alloca, an aligned
+     stack, __try / setjmp, inline asm, /Oy-), not a register; `reg ... ebp` refused `reserved` or not reached says
+     when ebp is our frame pointer;
+   - `reg tN` not reached, `temp names are per source and per compile`: the file was derived on another source or
+     round; derive again (the line lists the nearest temps that have a web);
+   - `difference is outside these choices` / `still N from the original`: the lines under it name what is left
+     (frame size, frame kind, instructions on one side, block layout, issue order, register reads, displacements,
+     pads), each with the tool from the table below;
    - write directives by hand from `c2sched.py --log K/sched/c2trace.log --all` (region, lex, temps) and
      `c2trace.py scratch`; the derive misses pairs that no chain names (Spore 00bff010 needed `order 0 12 < 13` added).
 5. Try to remove each directive with a real source edit before recording: `schedwant` levers for `order` (a store

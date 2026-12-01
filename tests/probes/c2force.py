@@ -976,6 +976,112 @@ def c2force_flow_tests():
           ([("f", 2, [1, 2], "list"), ("f", 3, [1, 0], "Hold"), ("f", 0, [1, 0], "list")], [9]))
 
 
+def c2force_written_set_tests():
+    """--write-directives keeps no line a replay would refuse: a refused order line is written as a `# REFUSED:`
+    comment with the reason, a chain applied in part is trimmed (with or without a match), and the kept set is
+    re-verified to give the forced code; the derive tries `hold` on order pairs refused not-ready; progress lines on
+    stderr and --budget; the failure messages that name the construct or tool (a stale temp name, ebp as the frame
+    pointer, what kind of difference is left, mixed votes per web). tests/data/c2force/sched.c, force.c."""
+    if lacking("regs") or X64 or ARCH:
+        skip("c2force written sets (6 checks)", lacking("regs") or "x86 only")
+        return
+    if not (_c2b.get("force", {}).get("sched") if _c2b.table() is not None else True):
+        skip("c2force written sets (6 checks)", "no schedule decision point in this build's table (force.sched)")
+        return
+    import tempfile as _tf, json as _json
+    src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
+    keep = _tf.mkdtemp(prefix="c2force_wset_")
+    # (1) a refused line is left out, written as a comment with why; the kept set replays all applied, same code
+    wfile = os.path.join(keep, "w1.c2force")
+    out = _c2force(src, "--func", "args", "--force", "order:0:4<2", "--force", "order:0:6<2", "--keep",
+                   os.path.join(keep, "k1"), "--write-directives", wfile)
+    text = open(wfile).read() if os.path.exists(wfile) else ""
+    orig = _orig_listing(os.path.join(keep, "k1", "forced", "sched.obj"), "_args", os.path.join(keep, "o1.s"))
+    out2 = _c2force(src, "--func", "args", "--directives", wfile, "--asm-vs", orig)
+    check("c2force written set: the refused `order 6<2` is a `# REFUSED:` comment with its not-ready pair, the kept "
+          "set is re-verified (one compile) and replays all applied with the same code (bdiff 0 against the first "
+          "forced compile); progress lines on stderr",
+          ([x for x in text.splitlines() if not x.startswith(("# c2force", "#   order r0", "#   (dagdiff"))],
+           bool(_re.search(r"re-verified \(one compile\)", out)), _orders(out2),
+           bool(_re.search(r"forced bdiff 0 rdiff 0$", out2, _re.M)),
+           bool(_re.search(r"^c2force: \[[\d.]+ s\] forced compile \(\d+ compile\(s\), \d+ cached\)$", out, _re.M))),
+          (["order _args 0 4 < 2", "# REFUSED: order _args 0 6 < 2",
+            "#   refused 6<2: not-ready (lex 6 waits on unissued lex 2)"],
+           True, {"0:4<2": "applied"}, True, True))
+    # (2) a chain applied in part is trimmed without a match too (no --asm-vs): 4<6<2 -> 4<2, re-verified
+    wfile = os.path.join(keep, "w2.c2force")
+    out = _c2force(src, "--func", "args", "--force", "order:0:4<6<2", "--write-directives", wfile)
+    lines = [x.strip() for x in open(wfile)] if os.path.exists(wfile) else []
+    check("c2force written set: a chain applied in part (4<6<2, 6<2 not ready) is trimmed to 4<2 without a match, "
+          "and the trimmed comment says which pair was refused",
+          ([x for x in lines if x.startswith("order ")], "#   refused 6<2: not-ready (lex 6 waits on unissued lex 2)"
+           in lines, bool(_re.search(r"^# trimmed a directive applied in part", out, _re.M))),
+          (["order _args 0 4 < 2"], True, True))
+    # (3) hold on a pair refused not-ready: the "original" is args forced with `hold 5<6` (5, the push of p[1], waits
+    # on the push 3; 6 is not one of 3's predecessors); a derived `order 5<6` is refused, the derive's hold trial
+    # keeps it as hold (bdiff 4 -> 0)
+    _c2force(src, "--func", "args", "--force", "hold:0:5<6", "--keep", os.path.join(keep, "k3"))
+    orig = _orig_listing(os.path.join(keep, "k3", "forced", "sched.obj"), "_args", os.path.join(keep, "o3.s"))
+    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
+            "regs = c2force.sched_regions(%r, [], %r, '_args', %r, '_args')\n"
+            "dags = {x[0]: x[5] for x in regs}\n"
+            "o = [('_args', 0, [5, 6])]\n"
+            "out = c2force.drop_worse(%r, [], %r, '_args', '_args', %r, [], [], [], o, {'order': list(o)}, dags=dags)\n"
+            "print(json.dumps(c2force.order_lines(out[3])))"
+            % (HERE, src, os.path.join(keep, "h", "sched"), orig, src, os.path.join(keep, "h"), orig))
+    r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
+    try:
+        got = _json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        got = None
+        print(r.stdout[-2000:], r.stderr[-2000:])
+    check("c2force derive: an order pair refused not-ready whose blocking node does not wait on the later one is tried "
+          "as hold and kept (args `order 5<6` -> `hold 5<6`, the original's code)",
+          (got, bool(_re.search(r"order pairs refused not-ready in the derived chains: r0 5<6 \(lex 5 waits on 3\)",
+                                r.stdout))), (["hold _args 0 5 < 6"], True))
+    # (4) --budget: past the deadline no kind is derived; the report and the file say what was left out
+    wfile = os.path.join(keep, "w4.c2force")
+    out = _c2force(src, "--func", "args", "--asm-vs", orig, "--budget", "0", "--write-directives", wfile)
+    check("c2force --budget 0: every kind skipped (`# budget: the swap derive not done`), the file says so",
+          (bool(_re.search(r"^# budget: the swap derive not done", out, _re.M)),
+           bool(_re.search(r"^# budget: the derive stopped at the --budget deadline", open(wfile).read(), _re.M))
+           if os.path.exists(wfile) else None), (True, True))
+    # (5) messages: a temp name of another compile lists the nearest temps; ebp as the frame pointer (/Oy-)
+    fsrc = os.path.join(HERE, "tests", "data", "c2force", "force.c")
+    out = _c2force(fsrc, "--func", "sum", "--force", "reg:t99999=esi", "--force", "reg:i=ebp", "--", "/Oy-")
+    check("c2force messages: `reg t99999` not reached says temp names are per compile and lists the nearest temps; "
+          "`reg i ebp` under /Oy- refused reserved, ebp is the frame pointer",
+          (_dirs(out), bool(_re.search(r"temp names are per source and per compile .* nearest temps with a web here: "
+                                       r"t\d+", out)),
+           bool(_re.search(r"ebp is this function's frame pointer in our compile", out))),
+          ({"t99999=esi": "not reached", "i=ebp": "REFUSED reserved"}, True, True))
+    # (6) offline: what kind of difference is left (frame size, frame kind, instructions on one side), mixed votes
+    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
+            "ours = [('push', 'ebp'), ('mov', 'ebp, esp'), ('sub', 'esp, 8'), ('mov', 'eax, dword ptr [ebp + 8]'),"
+            " ('add', 'eax, 1'), ('mov', 'esp, ebp'), ('pop', 'ebp'), ('ret', '')]\n"
+            "orig = [('sub', 'esp, 0xc'), ('mov', 'eax, dword ptr [esp + 0x10]'), ('inc', 'eax'),"
+            " ('add', 'esp, 0xc'), ('ret', '')]\n"
+            "k = c2force.rest_kinds(ours, orig)\n"
+            "fn = {'rows': [{'name': 'a', 'out': 'eax'}, {'name': 'a', 'out': 'esi'}]}\n"
+            "c2force.WSEG['a'] = {}\n"
+            "m = c2force.mixed_note(fn, 'a', 'mixed votes (esi->edi:3 eax->ecx:1): not derived')\n"
+            "print(json.dumps([[x.split(':')[0] for x in k], m]))" % HERE)
+    r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
+    try:
+        kinds, note = _json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        kinds = note = None
+        print(r.stdout[-2000:], r.stderr[-2000:])
+    check("c2force rest_kinds: frame size, frame kind and instructions on one side named; mixed votes name each web "
+          "and `VAR#k`",
+          (kinds[:2] if kinds else None, any("on one side only" in x for x in kinds or []),
+           bool(note and "#2 (esi) wants edi (3 votes)" in note and "`reg FUNC a#k REG`" in note)),
+          (["frame size", "frame kind"], True, True))
+
+
+c2force_written_set_tests()
+
+
 def _keep_obj(src, site, keep):
     """The object of flow.c forced with `tailmerge SITE off` on tlong (the "original" of the derive check)."""
     _c2force(src, "--func", "tlong", "--force", "tailmerge:%s=off" % site, "--keep", keep)

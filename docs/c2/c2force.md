@@ -484,7 +484,8 @@ promoted as for `order`. The report adds `N hold(s): B for X (issued C)`. Before
 predecessors: when X waits on B itself through the DAG (a real edge: the pair can never hold) nothing is held and
 the pair is refused `not-ready` exactly as `order` refuses it, with no other node moved
 (`# c2force N hold FUNC r R lex B for X: it waits on this node through the DAG`). The derive tries hold for the
-chains it had to close over our DAG when the closed chains made the code worse (`# order chain(s) ... as hold`).
+chains it had to close over our DAG when the closed chains made the code worse (`# order chain(s) ... as hold`), and
+for every derived chain with a pair refused not-ready in its checks (section "The derive's written set" below).
 Builds: every x86 build with the schedule point (13.10.3052, 13.10.3077, 14.00, 15.00), x87 nodes included. Hold
 lines share the order table (512 lines, 96 nodes a chain); a line past a limit is reported `bad` with the limit, never
 cut. Probe: sched.c `args`, `order 5<6` refused not-ready (5, the push of p[1], waits on the push 3), `hold 5<6` applied
@@ -614,8 +615,9 @@ place of an OPPAREN (no code) and nodes already in our order.
 
 **`--write-directives` with a match keeps no line applied in part.** M&B's c2force_chk fails a row whose replay
 reports any directive PARTLY, and a derive whose forced code matched with a chain PARTLY wrote that chain (0x4e85d0,
-`20 < 10 < 16 < 15 < 17`, pair 16<15 not ready: `MATCH (1 applied, 1 partly)` and landed). Now, when the forced code
-is the original's (bdiff 0), each PARTLY directive (an order chain with refused pairs, an fpreg or spill that held for
+`20 < 10 < 16 < 15 < 17`, pair 16<15 not ready: `MATCH (1 applied, 1 partly)` and landed). Now (since 2026-11-30
+with or without a match: section "The derive's written set" below; compared with the forced compile's code), each
+PARTLY directive (an order chain with refused pairs, an fpreg or spill that held for
 some pieces only) is tried, one forced compile each, in this order: left out; for a chain, cut at its refused pairs
 (the runs of applied pairs, one line each); the chain without the nodes that waited (the first node of each refused
 pair); without each refused pair's second node. The first trial that gives the same instructions as the forced match,
@@ -637,6 +639,77 @@ that stretch by 4..24 bytes, all with full votes (0x50ec40 `_dt$`: key above the
 area; 0x507400 `_n$96391` 24 bytes off); the derive used that reading alone and compared it with the model. Read
 with our depth, every element of the three is at our offset (125 of 125, 34 of 34, 4 of 4), so nothing is derived:
 0x507400's forced code is bdiff 5 (unforced 5) instead of 8 with the bogus applied move.
+
+### The derive's written set, hold on refused pairs, progress, budget, failure messages (2026-11-30)
+
+**No line a replay refuses.** `--write-directives` leaves out every line the forced compile refused, did not reach
+or could not read, and writes it as a comment with the reason, the report's own lines for it: `# REFUSED: LINE` (or
+`# NOT REACHED:`, `# BAD:`, `# SAME:` for a flow line that was c2's choice), then `#   ...` lines: the head line, each
+`refused A<B: not-ready (lex A waits on unissued lex P)` pair and, for an order chain refused not-ready, the region's
+`BLOCKS cut:X>Y` edges from the dagdiff (the source change that removes the edge: `schedwant` `cut:X>Y` /
+`unalias:X`). A chain applied in part (PARTLY) is trimmed whether or not the forced code matches: tried left out (only
+when it forced no pick and held nothing), cut at its refused pairs, without the nodes that waited, without each
+refused pair's second node, and last as its nodes in the order they issued; the first trial that gives the forced
+compile's instructions with every kept pair holding replaces it (`# trimmed (applied in part; ...)` with the refused
+pairs). One with no such trial stays, with `# WARNING: kept a directive applied in part`. Then the kept set is
+compiled once more (`# the written set ... re-verified (one compile)`; skipped when the last trim trial was that set):
+it must give the forced compile's instructions, so `--directives FILE` reproduces the forced bytes; if it does not
+(a refused line had an effect), every line is kept with a WARNING. sched.c `args` with `order 4<2` and `order 6<2`:
+the file is `order _args 0 4 < 2` and `# REFUSED: order _args 0 6 < 2` / `#   refused 6<2: not-ready (lex 6 waits on
+unissued lex 2)`; the replay is all applied, bdiff 0 against the first forced compile. `order 4<6<2` without
+`--asm-vs` is written as `4 < 2`.
+
+**Hold on pairs refused not-ready.** After the closure, drop_worse reads the not-ready refusals of the derived
+chains from its best compile (`# order pairs refused not-ready in the derived chains: r9 3<2 (lex 3 waits on 2) ..`;
+the DLL logs a refusal per pick, so a pair is (the waiting node, the node c2 picked)). A pair A<B is a hold
+candidate when neither A nor any unissued node P it waits on is a DAG successor of B (P = B is out too: A waits on B
+itself), read on the order derive's DAG (dag_preds, transitively). Two trials: the chains plus a `hold R A < B` line
+per candidate pair, then the chains with candidates as whole hold chains; the first that lowers bdiff + rdiff is kept
+(`# hold lines for the refused pairs: bdiff X rdiff Y -> ..., kept:`), `#   no hold line: every blocking node waits
+on the later node through our DAG` when none qualifies. Probe: sched.c `args`, the original forced with `hold 5<6`,
+a derived `order 5<6` refused not-ready (5 waits on the push 3, not a successor of 6): kept as `hold _args 0 5 < 6`,
+bdiff 4 -> 0. M&B 0x51a420 (today's source): every r9 pair waits on node 2 or a successor of it (`3<2 (lex 3 waits on
+2)`, `9<2 (waits on 5,7,8)`, 2 > 5 in the DAG), so no hold qualifies there now; its landed file is `reg g#1 ebp` and
+one r7 chain.
+
+**Progress, cost, `--budget`, `--jobs`.** Each phase prints one line to stderr, flushed: `c2force: [94.9 s] check 1:
+every derived directive (7 compile(s), 1 cached)` (base compile, each derive kind, each drop_worse check, the forced
+compile, trim, verify, minimize trials; c2trace.STATS counts the traced compiles and ccache hits). Where a derive's
+compiles went (M&B 0x51a420, 13.10.3052, local wine, a cold cache, before): base 8 s, the swap trace 47 s (every
+function of the unit), slots, slot pair, regmap, scratch, sched, an fpreg base score with nothing to try, then 13
+drop_worse checks of 6 to 9 s each, 4 of them for 3 slot lines all refused `noslot`. Changes: a search with no
+candidate compiles nothing (fpreg, spill); drop_worse reads from its best compile's log which derived lines did
+nothing (`noops`: reg / slot / scratch refused, not reached or c2's own choice, an order chain that forced no pick)
+and does not compile a kind or line whose leaving out cannot change the code (`# the derived slot directive(s) did
+nothing in the forced compile ...`); with `--jobs N` (default 2) the first unforced traces (the swap derive's, regmap's,
+the slots') run at once, and drop_worse's and trim's independent trials are compiled together (speculative: a trial
+made stale by an earlier drop is compiled again; compile_one passes its directive file to `run_trace(force=)`, not
+through the environment, so threads do not mix their files). `--jobs 1` keeps one compile at a time (a host whose
+cores are all busy: 40 sessions on 32 cores). Identical directive sets were already ccache hits (key: source and
+includes, flags, trace config, both DLLs, the directive file's text). `--budget SEC`: no derive kind starts past the
+deadline, searches (k / web, member, fpreg, spill, unspill, flow) and drop_worse / trim / minimize stop starting
+compiles, the forced compile and report still run, and what was left out is printed (`# budget: the order derive not
+done`) and written into the file (`# budget: the derive stopped at the --budget deadline (100 s); not done: ...`).
+Measured (local wine, a cold cache per run, this laptop under other sessions' load, so wall times are noisy; the compile counts are not): Spore 0068dd10 (15.00) 14 -> 11 traced compiles, 14.4 s -> 10.6 s (`--jobs 1`) / 10.1 s (`--jobs 2`); M&B 0x51a420 (13.10.3052) 20 compiles before, 19 after of which 4 are the new trim of the r9 chain applied in part (15 for the same derive and checks), 188 s before; after 229 s (`--jobs 2`) and 305 s (`--jobs 1`), both with the load average at 9 to 14 and single compiles at 14 to 17 s instead of 6 to 7 (the swap trace 52 s and 149 s): under wine the parallel compiles share one wineserver, so `--jobs` gains little there. What the M&B file gains: r9's chain, PARTLY before (a replay fails c2force_chk), is written as its issued order `1 < 4 < 2 < 3 < 5 < 6 < 8 < 10 < 7 < 9 < 11`, and the replay is 7 of 7 applied, bdiff 4 rdiff 1 as the derive's forced compile. For a 120 s shell timeout the lever is `--budget`, not speed: a large unit's swap trace alone can take a minute.
+
+**Failure messages that name the construct or the tool.**
+- `mixed votes`: the skip line says which coloured webs of the value want which register (a vote is cast at a use
+  in our register R, so it belongs to the colourings that got R): `t1211 has 4 coloured webs (#1 eax #2 eax ..), and
+  the votes differ per web: #1,#2 (eax) wants esi (3 votes) ...; reg FUNC t1211#k REG moves the k-th colouring only
+  (the derive's web search tries them next)`; for one web, a split (`c2trace.py regs --why`, `rasim want`).
+- `reg VAR ebp`: when the original's prologue has `mov ebp, esp` the derive writes no ebp line (`skip VAR -> ebp: the
+  original uses ebp as its frame pointer ...`): its ebp holds no value, so those votes paired our register with its
+  frame base; a frame-kind difference (alloca, a stack aligned beyond 4, __try / setjmp, inline asm naming ebp,
+  /Oy-), which no directive changes. A `reg VAR ebp` refused `reserved` or not reached in a function whose own
+  prologue sets up ebp says ebp is the frame pointer there (_regAvail has no ebp: no web can get it).
+- `outside these choices` / `still N from the original`: rest_kinds names what is left, each with its tool (the
+  cannot-force table of release/AGENTS.md): frame size (`sub esp, N` differs: slotwant `--diag` / `--want`,
+  csplit / cjoin), frame kind (ebp frame on one side), instructions on one side only (icount.py; realize.py edit
+  `keep:VAR` for a dead store; a spill split: regs / rasim), block layout (aligned jumps to other targets: `c2trace.py
+  il --diff`, `--derive flow`, `merges --pairs`), issue order (schedwant), register reads (regmap, rasim, `c2trace.py
+  scratch --why`), displacements (`c2trace.py slots --orig`, framefields), alignment pads (loopheads).
+- `reg tN` not reached: `temp names are per source and per compile (an edit to the function, other flags or a forced
+  choice upstream renumbers them) ... re-derive after editing ... The nearest temps with a web here: t130 t132 ..`.
 
 ## Validation (M2, M4, scratch)
 

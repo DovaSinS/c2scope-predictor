@@ -145,11 +145,13 @@ FLOW_POINTS = (("tail", 1), ("walk", 2), ("size", 3), ("copy", 4), ("move", 5), 
                ("ftail", 8), ("cross", 9))
 
 
-def force_file():
+def force_file(force=None):
     """The directive file c2trace.dll reads (env C2FORCE), or None. With C2FORCE_MORE (a second directive file:
     c2force's cross-block placement lines, docs/c2/c2force.md "Flow") the two are joined, C2FORCE's lines first, into
-    one file named by its content, so every compile of a c2force run (the derive's too) gets those lines."""
-    p = os.environ.get("C2FORCE")
+    one file named by its content, so every compile of a c2force run (the derive's too) gets those lines. `force` (a
+    path, or False for none) is used instead of env C2FORCE: a caller that compiles from several threads (c2force's
+    parallel trials) passes its file here rather than through the shared environment."""
+    p = os.environ.get("C2FORCE") if force is None else (force or None)
     m = os.environ.get("C2FORCE_MORE")
     if m and os.path.isfile(m):
         import hashlib
@@ -3223,6 +3225,9 @@ def _run_remote_client(client, args, cfg, log):
 
 _REMOTE_SAID = []
 _FPDUMP_SAID = []
+# traced compiles run_trace started in this process: "compiles" (cl ran), "cached" (a ccache hit), "seconds" (both):
+# a long-running tool's progress line (c2force's derive) reads them
+STATS = {"compiles": 0, "cached": 0, "seconds": 0.0}
 
 
 def steal_len(img, va):
@@ -3395,7 +3400,7 @@ def curfunc_va():
     return c2build.get("globals", {}).get("_CurFunc", "10d123ac") if c2build.table() else "10d123ac"
 
 
-def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None):
+def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None):
     """The trace config c2trace.dll reads (%C2TRACE_CFG%) for these parsed hooks. `func` (or the environment
     variable C2TRACE_FUNC when func is None, else the tool's own --func; C2TRACE_FUNC= empty turns it off): log only
     while that function is compiled (DLL directive `func`)."""
@@ -3408,7 +3413,7 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None):
         if ff:
             f.write("set curfunc %s\n" % curfunc_va())
             f.writelines("func %s\n" % x for x in ff)
-        elif force_file() and c2build.get("arch") != "x64":   # c2force names the function being compiled (T32)
+        elif (force_file() if forced is None else forced) and c2build.get("arch") != "x64":   # c2force (T32)
             f.write("set curfunc %s\n" % curfunc_va())
         if os.environ.get("C2TRACE_ILMAX"):
             f.write("ilmax %d\n" % int(os.environ["C2TRACE_ILMAX"]))
@@ -3564,11 +3569,12 @@ def keep_path(keep):
 _KEEP_SAID = []
 
 
-def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None):
+def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None):
     """Compile src with the traced c2; returns (img, hooks, rc, cl output, raw log text).
     Relative `src` and `keep` paths are taken against the caller's cwd (resolved here, before anything runs elsewhere).
     func: a --func value; events are then logged only while that function is compiled (write_cfg; default: the
-    environment variable C2TRACE_FUNC if set, else the tool's own --func; False or C2TRACE_FUNC= empty: everything)."""
+    environment variable C2TRACE_FUNC if set, else the tool's own --func; False or C2TRACE_FUNC= empty: everything).
+    force: c2force's directive file (False: none) instead of env C2FORCE (force_file), for compiles from threads."""
     src = os.path.abspath(src)
     if not os.path.isfile(src):
         # before anything is written: a script that passed a relative source from the wrong cwd used to leave one
@@ -3580,7 +3586,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         sys.exit("traced toolchain not installed: uv run tools/c2trace.py install")
     img = Image("c2")
     hooks = [parse_hook(img, h) for h in hook_texts]
-    ff = force_file()
+    ff = force_file(force)
     fhooks = hooks
     if ff:               # c2force: the decision point goes last (it logs only `# c2force` lines); callers get `hooks`
         fp = force_point("reg")
@@ -3662,7 +3668,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     d = keep or tempfile.mkdtemp(prefix="c2trace_")
     os.makedirs(d, exist_ok=True)
     cfg, log = os.path.join(d, "c2trace.cfg"), os.path.join(d, "c2trace.log")
-    write_cfg(cfg, img, fhooks, maxn, exit_all, func)
+    write_cfg(cfg, img, fhooks, maxn, exit_all, func, forced=bool(ff))
     if os.path.exists(log):
         os.remove(log)
     stem = os.path.splitext(os.path.basename(src))[0]
@@ -3674,6 +3680,8 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                                ccache.file_sha(os.path.join(TBIN, "c2trace.dll")), "trace"] +
                    (["force", open(ff, errors="replace").read()] if ff else []))
     hit = ccache.get(k)
+    t0 = time.time()
+    STATS["cached" if hit else "compiles"] += 1
     if hit:
         info = ccache.meta(hit)
         for name, dst in (("log", log), ("asm", asm), ("obj", obj)):
@@ -3708,6 +3716,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
             # closing `# end seq` line (its process killed with the caller's: a truncated 5 MB of 100 MB was cached
             # and replayed as a trace without the function, M&B 0x4caa40)
             ccache.put(k, {"log": log, "asm": asm, "obj": obj}, {"rc": rc, "out": out, "src": os.path.abspath(src)})
+    STATS["seconds"] += time.time() - t0
     if not os.path.exists(log):
         sys.stdout.write(out)
         sys.exit("no log: the compile failed before c2 ran (cl rc %d)" % rc if rc else

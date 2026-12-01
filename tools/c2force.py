@@ -37,7 +37,7 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
 """
-import argparse, bisect, collections, difflib, os, re, subprocess, sys, tempfile
+import argparse, bisect, collections, difflib, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2regs, tsweep, msvc
 
@@ -46,6 +46,52 @@ NOTE = ("NOTE: forced output is an oracle, not a match. The forced listing was m
 REGS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"] + ["xmm%d" % k for k in range(8)]
 LINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) (\S+) web ([0-9a-f]+) gr ([0-9a-f]+) #(\d+) (\S+) "
                   r"(?:-> (\S+) |want (\S+) )?avail (\S+)(?: fl5 [0-9a-f]+: (.*))?$")
+
+
+# Progress and the time budget of a derive (--budget SEC). A derive is a sequence of phases (one per kind, then the
+# checks); each phase start and end prints one line to stderr, flushed at once, so an agent with a shell timeout sees
+# where the time goes. With a budget, no new kind is started past the deadline, and the searches and checks inside a
+# phase stop starting compiles; what was left out is listed (SKIPPED) and written into the directive file.
+T0 = [None]
+DEADLINE = [None]
+SKIPPED = []
+
+
+def progress(what):
+    """`c2force: [12.3 s] WHAT (N compiles, M cached)` on stderr, flushed: one line per phase or kind."""
+    if T0[0] is None:
+        T0[0] = time.time()
+    st = c2trace.STATS
+    sys.stderr.write("c2force: [%.1f s] %s (%d compile(s), %d cached)\n" % (time.time() - T0[0], what, st["compiles"],
+                                                                             st["cached"]))
+    sys.stderr.flush()
+
+
+JOBS = [2]      # --jobs: traced compiles at once (the derive's independent trials and its first unforced traces)
+
+
+def pmap(fn, items):
+    """[fn(x) for x in items], up to JOBS at once (threads: each compile is its own wine process). fn must not touch
+    the environment's C2FORCE (compile_one passes its file to run_trace). A SystemExit in a thread (a failed compile:
+    compile_failed) is raised here, in order."""
+    items = list(items)
+    if JOBS[0] <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    import concurrent.futures as cf
+    with cf.ThreadPoolExecutor(max_workers=min(JOBS[0], len(items))) as ex:
+        return list(ex.map(fn, items))
+
+
+def out_of_time():
+    """True past the --budget deadline."""
+    return DEADLINE[0] is not None and time.time() >= DEADLINE[0]
+
+
+def skip_for_budget(what):
+    """Note a phase or check left out for the budget (printed now, listed again in the report and the file)."""
+    SKIPPED.append(what)
+    print("# budget: %s not done (the --budget deadline passed)" % what)
+    progress("budget: skipped %s" % what)
 
 
 def parse_force(text):
@@ -201,6 +247,17 @@ def not_reached(fn, var):
         miss = {m[0]: m for m in (c2regs.missing(fn) or [])}
         if base in miss:
             return "%s has no web: %s" % (base, miss[base][2])
+        m = re.fullmatch(r"t(\d+)", base)
+        if m:
+            # a temp's number is the compile's own (the IL's tN): an edit, other flags or another round renumbers
+            # them, so a line derived on one source names nothing (or another value) in the next
+            near = sorted({r["name"] for r in fn["rows"] if re.fullmatch(r"t\d+", r["name"])},
+                          key=lambda x: (abs(int(x[1:]) - int(m.group(1))), x))[:8]
+            return ("no web named %s in %s: temp names are per source and per compile (an edit to the function, "
+                    "other flags or a forced choice upstream renumbers them), so this line was written for another "
+                    "compile; re-derive after editing (`--asm-vs ORIG --derive reg`, or the whole derive) instead of "
+                    "renaming by hand. The nearest temps with a web here: %s" % (
+                        base, fn["name"], " ".join(near) or "none (no temp has a Color web)"))
         return "no web named %s in %s (regs rows: %s)" % (base, fn["name"], " ".join(r["name"] for r in fn["rows"][:24]))
     return "not seen in the forced compile (an earlier forced choice changed the splits?)"
 
@@ -328,6 +385,9 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
                 break
             if reg == cols[k - 1]["out"]:
                 continue
+            if out_of_time():
+                skip_for_budget("the rest of the %s web search" % var)
+                return kept
             tried.append((k, reg))
             nm = var if len(cols) == 1 else "%s#%d" % (var, k)
             line = "reg %s %s %s" % (fname, nm, reg)
@@ -358,6 +418,101 @@ def reg_targets(fn, name, fr):
     ks = [k + 1 for k, r in enumerate(cols) if fr is None or r["out"] == fr]
     return ["%s#%d" % (name, k) for k in ks], "%d webs named %s coloured (%s): the %s with %s" % (
         len(cols), name, " ".join(r["out"] for r in cols), "#" + ",#".join(map(str, ks)) if ks else "none", fr)
+
+
+def mixed_note(fn, var, note):
+    """The skip line of a value whose regmap votes disagree (`mixed votes (eax->esi:3 eax->ecx:1)`): which of its
+    webs want which register (a vote is cast at a use in our register R, so it belongs to the colourings that got R),
+    and what names one of them: `reg VAR#k REG` (the web search tries those lines), or, for one web, a split."""
+    votes = re.findall(r"(\w+)->(\w+):(\d+)", note)
+    cols = colourings(fn, var)
+    if not cols:
+        return "%s; %s has no coloured web, so no `reg` line reaches it" % (note, var)
+    if len(cols) == 1:
+        return ("%s; %s is one web (%s) whose uses want different registers: the original keeps it in two registers "
+                "(two values, or a split at a call or a loop: `c2trace.py regs --why %s`, `rasim want`), or regmap "
+                "paired some uses wrongly; no single `reg` line gives it" % (note, var, cols[0]["out"], var))
+    per = []
+    for fr, to, nv in votes:
+        ks = [k + 1 for k, r in enumerate(cols) if r["out"] == fr]
+        per.append("%s (%s) wants %s (%s vote%s)" % (",".join("#%d" % k for k in ks) or "a web", fr, to, nv,
+                                                    "" if nv == "1" else "s"))
+    searched = var in WSEG or var in KSEG
+    return ("%s; %s has %d coloured webs (%s), and the votes differ per web: %s. A line for the whole name moves them "
+            "all; `reg FUNC %s#k REG` moves the k-th colouring only%s" % (
+                note, var, len(cols), " ".join("#%d %s" % (k + 1, r["out"]) for k, r in enumerate(cols)),
+                "; ".join(per), var, " (the derive's web search tries them next: `# %s web search`)" % var
+                if searched else " (no web search for this one: write the `#k` line by hand)"))
+
+
+def ebp_frame(instrs):
+    """True when a listing's prologue sets up ebp as the frame pointer (`mov ebp, esp` among its first 8
+    instructions)."""
+    for x in list(instrs)[:8]:
+        if x[0] == "mov" and re.fullmatch(r"ebp,\s*esp", (x[1] if isinstance(x[1], str) else ", ".join(x[1])).strip()):
+            return True
+    return False
+
+
+FRAME_WHY = ("an EBP frame comes from _alloca, a stack aligned beyond 4 (`and esp, -8`: an 8-byte or __declspec(align) "
+             "local), __try / setjmp, inline asm that names ebp, or /Oy-; c2force cannot change the frame kind "
+             "(docs/c2/frame.md; the source construct is the lever)")
+
+
+def rest_kinds(ours, orig, fname=None):
+    """What kind of difference is left between a listing and the original's when no directive (or none that
+    applied) explains it, each with the tool to use (release/AGENTS.md's cannot-force table): frame size, frame kind,
+    instructions on one side only (instruction selection, a dead store, a hoisted value, a spill split), block layout
+    (jumps to other targets), register reads, issue order, displacements, alignment pads. -> [line]."""
+    out = []
+    a, b = tsweep.cs_text(ours), list(orig)
+
+    def frame(x):
+        for i in x[:12]:
+            m = re.fullmatch(r"esp,\s*(0x[0-9a-f]+|\d+)", i[1].strip()) if i[0] == "sub" and isinstance(i[1], str) else None
+            if m:
+                return int(m.group(1), 0)
+        return 0
+    fa, fb = frame(a), frame(b)
+    if fa != fb:
+        out.append("frame size: ours %d bytes, the original %d (an element more or fewer, or another size): "
+                   "`slotwant.py SRC --func F --asm-vs ORIG --diag` then `--want` (scope, share, size levers); elements "
+                   "c2 made but coloured apart or together are `csplit` / `cjoin` (`--derive colour`)" % (fa, fb))
+    ea, eb = ebp_frame(a), ebp_frame(b)
+    if ea != eb:
+        out.append("frame kind: %s uses ebp as its frame pointer and %s does not: %s" % (
+            "ours" if ea else "the original", "the original" if ea else "ours", FRAME_WHY))
+    try:
+        bp, rp = tsweep._bparts(ours, orig), tsweep._rparts(ours, orig)
+    except Exception:                               # (a listing the scorer cannot read: no breakdown)
+        return out
+    pads, _other = pad_diffs(ours, orig)
+    if rp.get("unmatched"):
+        out.append("%d instruction(s) on one side only (instruction selection, an extra or missing load / store / "
+                   "compare, a hoisted or sunk value, a value kept in memory in one stretch: a spill split): "
+                   "`icount.py SRC --func F --asm-vs ORIG` names each one's pass and lever; a dead store kept or dropped: "
+                   "`realize.py edit SRC --func F keep:VAR`; a split: `c2trace.py regs` / `rasim want`"
+                   % rp["unmatched"])
+    if bp.get("jumps"):
+        out.append("block layout: %d aligned jump(s) to another target (the block order, a tail merged or copied, "
+                   "jump threading): `c2trace.py il --diff` for the pass, docs/c2/layout.md; post-allocation merges "
+                   "and copies: `--derive ...,flow`, `c2trace.py merges SRC --func F --pairs`" % bp["jumps"])
+    if rp.get("moved"):
+        out.append("issue order: %d instruction(s) moved within a region and no order line applies: `schedwant.py SRC "
+                   "--func F --asm-vs ORIG` (the original's order per region, and --dagdiff for the edge that blocks it)"
+                   % rp["moved"])
+    if rp.get("reads"):
+        out.append("registers: %d read(s) of another register than the value's binding, no reg / scratch line derived "
+                   "for them (the `skip` lines above say why per value): `c2trace.py regmap`, `rasim want`; "
+                   "eax/ecx/edx picks: `c2trace.py scratch --why`" % rp["reads"])
+    if rp.get("fields") and not (fa != fb):
+        out.append("%d aligned instruction(s) differ in a displacement or immediate (a frame offset: `c2trace.py slots "
+                   "SRC --func F --orig ORIG`; a constant or a member offset: the source's types, "
+                   "`framefields.py`)" % rp["fields"])
+    if pads:
+        out.append("alignment pads at %s: `c2trace.py loopheads SRC --func F --orig ORIG`" % " ".join(
+            "+0x%x" % o for o, _na, _nb in pads[:4]))
+    return out
 
 
 def run_check(driver, objs, keep, cl):
@@ -408,21 +563,17 @@ def compile_one(src, cl, keep, func, directives=None, more=()):
     """A traced regs compile; with directives (reg tuples, then `more`: whole slot / order lines), forced.
     -> (log, asm path, obj path)."""
     os.makedirs(keep, exist_ok=True)
-    old = os.environ.pop("C2FORCE", None)
-    try:
-        if directives is not None:
-            path = os.path.join(keep, "c2force.txt")
-            with open(path, "w") as f:
-                f.write("# c2force directives (docs/c2/c2force.md): reg FUNC VAR REG\n")
-                f.writelines("reg %s %s %s\n" % d for d in directives)
-                f.writelines(dll_line(x) + "\n" for x in more)
-            os.environ["C2FORCE"] = path
-        _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True)
-    finally:
-        os.environ.pop("C2FORCE", None)
-        if old is not None:
-            os.environ["C2FORCE"] = old
+    path = False                    # the directive file goes to run_trace, not through the environment: compile_one
+    if directives is not None:      # runs from threads (pmap: drop_worse's and trim_partly's trials)
+        path = os.path.join(keep, "c2force.txt")
+        with open(path, "w") as f:
+            f.write("# c2force directives (docs/c2/c2force.md): reg FUNC VAR REG\n")
+            f.writelines("reg %s %s %s\n" % d for d in directives)
+            f.writelines(dll_line(x) + "\n" for x in more)
+    _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True, force=path)
     if rc:
+        if path:
+            os.environ["C2FORCE"] = path            # (compile_failed names the directive file from it)
         compile_failed(out, rc, keep)
     stem = os.path.splitext(os.path.basename(src))[0]
     return log, os.path.join(keep, stem + ".asm"), os.path.join(keep, stem + ".obj")
@@ -974,6 +1125,9 @@ def derive_member_search(src, cl, keep, func, fname, asm_vs, cands, given, say=p
     say("# colour membership search: %d candidate(s); with the other lines bdiff %d rdiff %d" % (len(cands), best[0],
                                                                                                  best[1]))
     for kind, rest, note in cands[:cap]:
+        if out_of_time():
+            skip_for_budget("the rest of the colour membership search")
+            break
         tried.append(rest)
         sc = score(list(given) + colour_lines(kept) + ["%s %s %s" % (kind, fname, rest)])
         if sc < best:
@@ -1137,42 +1291,118 @@ def parse_order(text):
     return int(m.group(2)), (Hold(ch) if m.group(1) == "hold" else ch)
 
 
+class Capture:
+    """stdout while the report is printed: everything passes through, and the complete lines are kept (Dead reads a
+    directive's report lines from them)."""
+
+    def __init__(self, out):
+        self.out, self.lines, self.part = out, [], ""
+
+    def write(self, x):
+        self.out.write(x)
+        self.part += x
+        *done, self.part = self.part.split("\n")
+        self.lines.extend(done)
+        return len(x)
+
+    def flush(self):
+        self.out.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.out, name)
+
+
+class Dead(set):
+    """The indices of directives the forced compile refused or never reached (left out of --write-directives), with
+    why: {index: the report's lines for it} (its head line, `refused A<B: ...` pairs, the dagdiff's `BLOCKS cut:X>Y`
+    edges), read from the captured report when the index is added (every report prints a directive's lines first)."""
+
+    def __init__(self, cap=None):
+        super().__init__()
+        self.cap, self.why = cap, {}
+
+    def add(self, k):
+        super().add(k)
+        if self.cap is not None and k not in self.why:
+            self.why[k] = report_reason(self.cap.lines)
+
+
+HEADLINE = re.compile(r"^  [a-z]")
+
+
+def report_reason(lines, cap=8):
+    """The last directive's report lines (from its head line `  KIND ...` on): the head and the lines that say why
+    (refused pairs, BLOCKS edges, a not-reached reason), each stripped, at most `cap`."""
+    i = len(lines) - 1
+    while i >= 0 and not HEADLINE.match(lines[i]):
+        i -= 1
+    if i < 0:
+        return []
+    out = [" ".join(lines[i].split())]
+    for x in lines[i + 1:]:
+        t = " ".join(x.split())
+        if t.startswith(("refused ", "BLOCKS ", "(", "cutting ", "no edge ")) or "not reached" in t:
+            out.append(t)
+    return out[:cap]
+
+
+def dead_status(why):
+    """REFUSED / NOT REACHED / BAD / SAME for a dead directive's report lines."""
+    m = re.search(r" (REFUSED|not reached|BAD|same) ", why[0] if why else "")   # the first: the status word
+    return {"not reached": "NOT REACHED", "BAD": "BAD", "same": "SAME"}.get(m.group(1) if m else "", "REFUSED")
+
+
+# {directive index: the refused pairs' lines and the dagdiff's BLOCKS edges} of the order chains the last report
+# printed REFUSED or PARTLY (report_orders): the comment of a chain --write-directives trims
+ORDERWHY = {}
+
+
 def rewrite_directives(path, lines, dead, fix=None):
     """Rewrite a --write-directives FILE without the directives the forced compile refused or never reached (index
     order = the file's directive order). A refused or unreached directive keeps c2's own choice, so leaving it out
-    gives the same forced object; a kept one would make every later check report a refusal. They stay as comments.
+    gives the same forced object (main re-verifies the kept set with one compile); a kept one would make every later
+    check report a refusal. Each stays as a comment, `# REFUSED: LINE` (or NOT REACHED, BAD, SAME), followed by why
+    (`dead.why`: the report's lines; for an order chain the refused pairs and the dagdiff's `BLOCKS cut:X>Y` edges).
     `fix` ({index: replacement lines}, trim_partly): a PARTLY directive trimmed to its applied pairs, or left out."""
     fix = fix or {}
+    why = getattr(dead, "why", {})
     with open(path) as f:
-        head = [x for x in f if x.startswith("#") and not x.startswith(("# dropped", "# trimmed"))]
+        head = [x for x in f if x.startswith("#") and not x.startswith(("# dropped", "# trimmed", "# REFUSED",
+                                                                        "# NOT REACHED", "# BAD", "# SAME", "#   "))]
     with open(path, "w") as f:
         f.writelines(head)
         f.writelines(y + "\n" for k, x in enumerate(lines) if k not in dead for y in fix.get(k, [x]))
-        f.writelines("# dropped (refused or not reached in the forced compile): %s\n" % x
-                     for k, x in enumerate(lines) if k in dead)
-        f.writelines("# trimmed (applied in part; the match holds %s): %s\n" % (
-            "with the part that applied" if fix[k] else "without it", x) for k, x in enumerate(lines) if k in fix)
-    print("# %s rewritten: %d directive(s) that did nothing left out (refused or not reached)%s" % (
-        path, len(dead), ", %d applied in part trimmed or left out" % len(fix) if fix else ""))
+        for k, x in enumerate(lines):
+            if k in dead:
+                f.write("# %s: %s\n" % (dead_status(why.get(k)), x))
+                f.writelines("#   %s\n" % y for y in why.get(k, []))
+        for k, x in enumerate(lines):
+            if k in fix:
+                f.write("# trimmed (applied in part; the forced code holds %s): %s\n" % (
+                    "with the part that applied" if fix[k] else "without it", x))
+                f.writelines("#   %s\n" % y for y in ORDERWHY.get(k, []))
+    print("# %s rewritten: %d directive(s) that did nothing left out (refused or not reached; kept as `# REFUSED:` "
+          "comments with the reason)%s" % (path, len(dead), ", %d applied in part trimmed or left out" % len(fix)
+                                           if fix else ""))
 
 
 def trim_partly(src, cl, keep, func, fname, lines, flines, dead, L1, say=print):
-    """With a forced match, the directives the report called PARTLY (PARTLY: an order chain with refused pairs, an
-    fpreg or spill that held for some pieces only), so the written file has none: each is left out if the forced
-    code is the same without it, else (an order chain) cut to the part that applied (its runs of applied pairs; the
-    chain without the nodes that waited, the first of each refused pair; without each refused pair's second node:
-    sched.c `args` 4<6<2 -> 4<2: what the chain forced is 4 before 2, and the run 4<6 alone
-    leaves 2 first); each trial is one forced
-    compile, kept only when it gives the same instructions as the forced match (L1) and the trimmed chain's pairs all
-    hold. A directive no trial can replace stays, with a note (M&B's c2force_chk fails a PARTLY line: 0x4e85d0's chain
-    pair 16<15, not ready). `lines` / `flines`: every directive as compiled / as the file has it (index = directive
-    index). -> {index: replacement lines ([] = left out)}."""
-    fix, n = {}, [0]
+    """The directives the report called PARTLY (an order chain with refused pairs, an fpreg or spill that held for
+    some pieces only), so the written file has none: each is left out if the forced code is the same without it,
+    else (an order chain) cut to the part that applied (its runs of applied pairs; the chain without the nodes that
+    waited, the first of each refused pair; without each refused pair's second node: sched.c `args` 4<6<2 -> 4<2:
+    what the chain forced is 4 before 2, and the run 4<6 alone leaves 2 first); each trial is one forced compile,
+    kept only when it gives the same instructions as the forced compile (L1; a match or not) and the trimmed chain's
+    pairs all hold. A directive no trial can replace stays, with a note (M&B's c2force_chk fails a PARTLY line:
+    0x4e85d0's chain pair 16<15, not ready). Past the --budget deadline no trial is started. `lines` / `flines`:
+    every directive as compiled / as the file has it (index = directive index). -> ({index: replacement lines ([] =
+    left out)}, True when the last compile that held was of the whole result: the written set is verified)."""
+    import itertools
+    fix, num, ok = {}, itertools.count(1), [None]
 
     def same(cand):
-        n[0] += 1
         ls = [y for k, x in enumerate(lines) if k not in dead for y in cand.get(k, [x])]
-        log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % n[0]), func,
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % next(num)), func,
                                   [tuple(x.split()[1:4]) for x in ls if x.startswith("reg ")],
                                   [x for x in ls if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
@@ -1192,29 +1422,41 @@ def trim_partly(src, cl, keep, func, fname, lines, flines, dead, L1, say=print):
         if k in dead:
             continue
         x = flines[k]
-        tries = [[]]
+        got, forced = PARTGOT.get(k, (None, None))
+        # left out entirely: not when the chain forced a pick or held a node (the code then changes without it)
+        tries = [[]] if not forced else []
         m = re.match(r"(order|hold) (\S+) (\d+) (.*)", x)
         if m and PARTLY[k]:
             ch, bad = [int(y) for y in m.group(4).split("<")], PARTLY[k]
             line = lambda c: "%s %s %s %s" % (m.group(1), m.group(2), m.group(3), " < ".join(map(str, c)))   # noqa: E731
             # the chain cut at its refused pairs; the chain without the nodes that waited (each refused pair's
             # first: its applied pairs, and the picks they forced past it, kept as one chain); without each refused
-            # pair's second node
-            for c in ([chain_runs(ch, set(bad))], [[[y for y in ch if y not in {a_ for a_, _ in bad}]]],
-                      [[[y for y in ch if y not in {b_ for _, b_ in bad}]]]):
+            # pair's second node; last, the chain's nodes in the order they issued (every pair holds by construction)
+            iss = [[[[y for y in got if y in set(ch)]]]] if got else []     # (one candidate: [[chain]])
+            for c in [[chain_runs(ch, set(bad))], [[[y for y in ch if y not in {a_ for a_, _ in bad}]]],
+                      [[[y for y in ch if y not in {b_ for _, b_ in bad}]]]] + iss:
                 c = [r for r in c[0] if len(r) >= 2]
                 if c and [line(r) for r in c] not in tries and [line(r) for r in c] != [x]:
                     tries.append([line(r) for r in c])
-        for t in tries:
-            if same({**fix, k: t}):
+        if out_of_time():
+            skip_for_budget("trimming %s (kept as it is)" % x)
+            continue
+        # every trial of this line at once (--jobs); the first in the order above that holds is taken
+        res = pmap(same, [{**fix, k: t} for t in tries]) if JOBS[0] > 1 else None
+        for q, t in enumerate(tries):
+            if res is None and out_of_time():
+                skip_for_budget("trimming %s (kept as it is)" % x)
+                break
+            if (res[q] if res is not None else same({**fix, k: t})):
                 fix[k] = t
-                say("# trimmed a directive applied in part (the forced match holds %s): %s%s" % (
+                ok[0] = dict(fix)
+                say("# trimmed a directive applied in part (the forced code holds %s): %s%s" % (
                     "with the part that applied" if t else "without it", x, "".join(" -> " + y for y in t)))
                 break
         else:
-            say("# WARNING: kept a directive applied in part: the forced code is not the match without it%s: %s" % (
+            say("# WARNING: kept a directive applied in part: the forced code is not the same without it%s: %s" % (
                 " or with only the part that applied" if len(tries) > 1 else "", x))
-    return fix
+    return fix, ok[0] == fix
 
 
 def forced_bdiff(src, cl, keep, func, lines, orig, fname):
@@ -1240,18 +1482,106 @@ def is_spill(d):
     return len(d) == 3 and d[2] in ("spill", "unspill")
 
 
-def forced_score(src, cl, keep, func, fname, orig, dirs, sdirs, cdirs, odirs, kdirs=(), xdirs=()):
+def forced_score(src, cl, keep, func, fname, orig, dirs, sdirs, cdirs, odirs, kdirs=(), xdirs=(), with_log=False):
     """(bdiff, rdiff) against the original of one compile forced with these directives (an aligned measure: one
-    inserted or moved instruction counts where it is, not against every later byte)."""
+    inserted or moved instruction counts where it is, not against every later byte); with_log: ((bdiff, rdiff), the
+    compile's trace log)."""
     more = ["slot %s %s %d" % d for d in sdirs] + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) + \
         colour_lines(kdirs) + swap_lines(xdirs)
-    _, asm, _ = compile_one(src, cl, keep, func, list(dirs), more)
+    log, asm, _ = compile_one(src, cl, keep, func, list(dirs), more)
     L = tsweep.listing_instrs(asm, fname)
-    return tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
+    sc = tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
+    return (sc, log) if with_log else sc
+
+
+KINDS = ("reg", "slot", "scratch", "order", "colour", "swap")     # the order compile_one / forced_score number them in
+
+
+def noops(cur, log):
+    """{(kind, directive index)}: the directives of `cur` (forced_score's lists, numbered in KINDS order) that did
+    nothing in the compile that logged `log`: a reg, slot or scratch line refused, not reached or already c2's choice,
+    an order / hold chain that forced no pick and held nothing. Leaving such a line out gives the same code (the DLL
+    kept c2's own choice), so drop_worse needs no compile to know it. Other kinds are never counted as no-ops."""
+    out, base = set(), 0
+    rev, _echo = force_log(log)
+    sev, cev = slot_log(log), scratch_log(log)
+    oev, _ = order_log(log)
+    for kind in KINDS:
+        for k, d in enumerate(cur[kind]):
+            i = base + k
+            if kind == "reg":
+                nop = all(e["what"] in ("same", "refused") for e in rev.get(i, []))
+            elif kind == "slot":
+                nop = all(e["what"] in ("same", "refused") for e in sev.get(i, []))
+            elif kind == "scratch":
+                nop = all(e["what"] == "refused" for e in cev.get(i, []))
+            elif kind == "order":
+                nop = not any(e["what"] in ("applied", "held") for e in oev.get(i, []))
+            else:
+                nop = False
+            if nop:
+                out.add((kind, i))
+        base += len(cur[kind])
+    return out
+
+
+def not_ready_pairs(cur, log):
+    """{index in cur["order"]: [(A, B, {lex A waits on})]}: the pairs of each order chain the compile refused
+    not-ready (`lex A waits on unissued lex P,Q`), from the compile's log."""
+    base = len(cur["reg"]) + len(cur["slot"]) + len(cur["scratch"])
+    oev, _ = order_log(log)
+    out = {}
+    for k in range(len(cur["order"])):
+        for e in oev.get(base + k, []):
+            m = re.search(r"not-ready \(lex \d+ waits on unissued lex ([\d,]+)", e.get("why") or "")
+            if e["what"] == "refused" and m:
+                out.setdefault(k, []).append((e["a"], e["b"], {int(x) for x in m.group(1).split(",")}))
+    return out
+
+
+def dag_after(reg, x):
+    """The lex numbers that wait on lex x in a schedwant Region's DAG (its successors, transitively; dag_preds'
+    edges: breakable ones do not hold)."""
+    succ = collections.defaultdict(set)
+    for b, ps in dag_preds(reg).items():
+        for a in ps:
+            succ[a].add(b)
+    seen, todo = set(), [x]
+    while todo:
+        for y in succ.get(todo.pop(), ()):
+            if y not in seen:
+                seen.add(y)
+                todo.append(y)
+    return seen
+
+
+def hold_pairs(chains, refused, dags):
+    """The `hold R A < B` lines worth a trial for order chains with pairs refused not-ready: a pair whose waiting node
+    A, and every unissued node P it waits on, is not a DAG successor of B. Holding B back then lets c2 issue P, and A
+    after it; a P that waits on B can never come first (the DLL refuses such a hold: `it waits on this node through
+    the DAG`). M&B 0x51a420 needed `hold 9 2<4` and `hold 9 3<4` where its order chain's pairs were refused.
+    `chains`: [(func, region, chain)], `refused`: not_ready_pairs, `dags`: {region: (Region, want)}.
+    -> [(func, region, Hold([A, B]))]."""
+    out = []
+    for k, (f, r, ch) in enumerate(chains):
+        if isinstance(ch, Hold) or k not in refused:
+            continue
+        d = (dags or {}).get(r)
+        for a_, b_, ps in refused[k]:
+            if b_ in ps:                            # A waits on B itself: no hold can put A first
+                continue
+            if d is not None and d[0] is not None:
+                after = dag_after(d[0], b_)
+                if a_ in after or ps & after:
+                    continue
+            h = (f, r, Hold([a_, b_]))
+            if h not in out:
+                out.append(h)
+    return out
 
 
 def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs=(), say=print, per_line=4,
-               xdirs=(), fixes=None):
+               xdirs=(), fixes=None, dags=None):
     """The derived directives of a kind (`der`: what this run derived, per kind) are left out when the forced code is
     closer to the original without them (bdiff, then rdiff: aligned scores). Kinds are tried downstream first (order,
     scratch, slot, reg: leaving out a later kind never invalidates the names an earlier one derived); a kept order or
@@ -1259,17 +1589,51 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
     naming the lines. M&B 0x51ee80: an order chain derived through a mislocated lex (the original's load folded into a
     cmp after scheduling) took the forced code from 0 to 4 (bdiff) and nothing said so. `fixes` ({derived order
     directive: the same chain closed over the DAG predecessors it waits on}, derive_orders): those closed chains are
-    tried first, and kept unless worse. -> the lists, as kept."""
+    tried first, and kept unless worse. Then the pairs of derived chains refused not-ready whose blocking nodes do not
+    wait on the later node get `hold` lines (hold_pairs; `dags` from the order derive), kept when bdiff + rdiff drops,
+    else the refused chains as hold. A kind or line whose every directive did nothing in the best compile so far
+    (noops: refused, not reached, c2's own choice) is not compiled again: leaving it out gives the same code. Past the
+    --budget deadline no further trial is started. -> the lists, as kept."""
     orig = tsweep.orig_instrs(asm_vs)
     cur = {"reg": list(dirs), "slot": list(sdirs), "scratch": list(cdirs), "order": list(odirs), "colour": list(kdirs),
            "swap": list(xdirs)}
-    n = [0]
+    import itertools
+    num = itertools.count(1)
+    last = [None]
+    memo = {}           # the trials' lines -> (score, log): a trial compiled ahead (score_many) is not compiled again
 
-    def score(c):
-        n[0] += 1
-        return forced_score(src, cl, os.path.join(keep, "trial%d" % n[0]), func, fname, orig, c["reg"], c["slot"],
-                            c["scratch"], c["order"], c["colour"], c["swap"])
-    best = score(cur)
+    def key(c):
+        return tuple(["reg %s %s %s" % d for d in c["reg"]] + ["slot %s %s %d" % d for d in c["slot"]] +
+                     ["scratch %s %s %s" % d for d in c["scratch"]] + order_lines(c["order"]) +
+                     colour_lines(c["colour"]) + swap_lines(c["swap"]))
+
+    def run(cw):
+        c, what = cw
+        k = next(num)
+        progress("check %d: %s" % (k, what))
+        return forced_score(src, cl, os.path.join(keep, "trial%d" % k), func, fname, orig, c["reg"], c["slot"],
+                            c["scratch"], c["order"], c["colour"], c["swap"], with_log=True)
+
+    def score(c, what):
+        if key(c) not in memo:
+            memo[key(c)] = run((c, what))
+        sc, log = memo[key(c)]
+        last[0] = log
+        return sc
+
+    def score_many(cws):
+        """The trials that the next steps may need, compiled ahead together (--jobs at once): each step then reads
+        its score from memo; a step whose state changed meanwhile compiles its own trial as before."""
+        todo, seen = [], set()
+        for c, w in cws:
+            if key(c) not in memo and key(c) not in seen:
+                seen.add(key(c))
+                todo.append((c, w))
+        if len(todo) > 1 and JOBS[0] > 1:
+            for (c, w), r in zip(todo, pmap(run, todo)):
+                memo[key(c)] = r
+    best = score(cur, "every derived directive")
+    blog = last[0]
     say("# derived directives checked against leaving each kind out: with all of them bdiff %d rdiff %d" % best)
     text = {"reg": lambda d: "reg %s %s %s" % d, "slot": lambda d: "slot %s %s %d" % d,
             "scratch": lambda d: "scratch %s %s %s" % d, "order": lambda d: order_lines([d])[0],
@@ -1277,68 +1641,170 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
     fixes = fixes or {}
     fk = lambda d: (d[0], d[1], tuple(d[2]))     # noqa: E731  (an order directive's chain is a list)
     fx = lambda d: fixes.get(fk(d), d)           # noqa: E731
+    stopped = []
+
+    def budget(what):
+        if out_of_time():
+            stopped.append(what)
+            return True
+        return False
     rep = [d for d in der.get("order", []) if fk(d) in fixes and d in cur["order"]]
-    if rep:
+    if rep and not out_of_time():                   # the closed chains and the same as hold, compiled together
+        score_many([(dict(cur, order=[fx(d) for d in cur["order"]]), "the order chains closed over our DAG"),
+                    (dict(cur, order=[(d[0], d[1], Hold(d[2])) if fk(d) in {fk(x) for x in rep} else d
+                                      for d in cur["order"]]), "the order chains as hold")])
+    if rep and not budget("the closed order chains"):
         # a chain with a node before a predecessor it waits on in our DAG (mislocated by the alignment) is closed over
         # those predecessors first, and only then, if that is still worse than without it, dropped below. The closed
         # chain is kept on a tie: every pair of it can hold, so no pair is refused not-ready.
         trial = dict(cur, order=[fx(d) for d in cur["order"]])
-        sc = score(trial)
+        sc = score(trial, "the order chains closed over our DAG")
         if sc <= best:
             say("# order chain(s) closed over the DAG predecessors they wait on (bdiff %d rdiff %d with the derived "
                 "chains, %d %d closed):" % (best[0], best[1], sc[0], sc[1]))
             for d in rep:
                 say("#   %s -> %s" % (text["order"](d), text["order"](fx(d))))
             der = dict(der, order=[fx(d) for d in der["order"]])
-            cur, best = trial, sc
-        else:
+            cur, best, blog = trial, sc, last[0]
+        elif not budget("the closed chains as hold"):
             say("# order chain(s) closed over the DAG predecessors they wait on: worse (bdiff %d rdiff %d with the "
                 "derived chains, %d %d closed), not used" % (best[0], best[1], sc[0], sc[1]))
             # the same chains as `hold`: a later node waits while an earlier one is not ready, and c2 issues other
             # ready nodes meanwhile (instead of the closure's fixed place for the predecessors)
             hd = {fk(d): (d[0], d[1], Hold(d[2])) for d in rep}
             trial = dict(cur, order=[hd.get(fk(d), d) for d in cur["order"]])
-            sc = score(trial)
+            sc = score(trial, "the order chains as hold")
             if sc < best:
                 say("# order chain(s) with a node before a predecessor it waits on, as hold (bdiff %d rdiff %d as "
                     "order, %d %d as hold):" % (best[0], best[1], sc[0], sc[1]))
                 for d in rep:
                     say("#   %s -> %s" % (text["order"](d), text["order"](hd[fk(d)])))
                 der = dict(der, order=[hd.get(fk(d), d) for d in der["order"]])
-                cur, best = trial, sc
+                cur, best, blog = trial, sc, last[0]
             else:
                 say("# the same chain(s) as hold: not better (bdiff %d rdiff %d), not used" % sc)
+    # pairs of derived chains refused not-ready in the best compile: hold lines for those whose blocking nodes do not
+    # wait on the later node (the DLL holds the later node back while c2 issues them); else the whole chain as hold
+    mine = [d for d in cur["order"] if d in der.get("order", [])]
+    refused = {k: v for k, v in not_ready_pairs(cur, blog).items() if cur["order"][k] in mine}
+    hp = hold_pairs(cur["order"], refused, dags)
+    # (a pair that is the whole chain is the chain as hold, the second trial; a list compares equal to a Hold)
+    hl = [h for h in hp if not any(h[:2] == c[:2] and list(h[2]) == list(c[2]) for c in cur["order"])]
+    whole = [k for k in refused if not isinstance(cur["order"][k][2], Hold) and
+             any(h[:2] == cur["order"][k][:2] for h in hp)]
+    if refused:
+        say("# order pairs refused not-ready in the derived chains: %s" % "; ".join(
+            "r%d %s" % (cur["order"][k][1], " ".join("%d<%d (lex %d waits on %s)" % (
+                a_, b_, a_, ",".join(map(str, sorted(ps)))) for a_, b_, ps in v)) for k, v in sorted(refused.items())))
+        if not hp:
+            say("#   no hold line: every blocking node waits on the later node through our DAG (a real edge: "
+                "`schedwant.py ... --dagdiff` names it)")
+    hv = (("hold lines for the refused pairs", cur["order"] + hl, hl),
+          ("the refused chains as hold", [(f, r, Hold(ch)) if k in whole else (f, r, ch)
+                                          for k, (f, r, ch) in enumerate(cur["order"])], None))
+    if not out_of_time():
+        score_many([(dict(cur, order=o_), lb) for lb, o_, ad in hv if (ad if ad is not None else whole)])
+    for label, trial_order, add in hv:
+        if not (add if add is not None else whole) or budget(label):
+            continue
+        trial = dict(cur, order=trial_order)
+        sc = score(trial, label)
+        if sum(sc) < sum(best):
+            say("# %s: bdiff %d rdiff %d -> %d %d, kept:" % (label, best[0], best[1], sc[0], sc[1]))
+            for d in (add if add is not None else [trial_order[k] for k in whole]):
+                say("#   %s" % text["order"](d))
+            if add is not None:
+                der = dict(der, order=list(der.get("order", [])) + add)
+            else:
+                der = dict(der, order=[trial_order[cur["order"].index(d)] if d in cur["order"] else d
+                                       for d in der.get("order", [])])
+            cur, best, blog = trial, sc, last[0]
+            break
+        say("# %s: not better (bdiff %d rdiff %d with them, %d %d without), not used" % (
+            label, sc[0], sc[1], best[0], best[1]))
+
+    def kind_trial(kind):
+        """The trial without the derived lines of kind (None: none, or all of them did nothing in the best compile)."""
+        mine = [d for d in der.get(kind, []) if d in cur[kind]]
+        nop = noops(cur, blog)
+        base = sum(len(cur[k]) for k in KINDS[:KINDS.index(kind)])
+        if not mine or all((kind, base + k) in nop for k, d in enumerate(cur[kind]) if d in mine):
+            return None
+        return dict(cur, **{kind: [d for d in cur[kind] if d not in mine]})
+    if not out_of_time():                           # every kind's trial at once (speculative: a drop redoes the rest)
+        score_many([(kind_trial(k), "without the derived %s directives" % k) for k in
+                     ("order", "scratch", "slot", "colour", "reg", "swap") if kind_trial(k) is not None])
     for kind in ("order", "scratch", "slot", "colour", "reg", "swap"):
         mine = [d for d in der.get(kind, []) if d in cur[kind]]
         if not mine:
             continue
+        nop = noops(cur, blog)
+        base = sum(len(cur[k]) for k in KINDS[:KINDS.index(kind)])
+        idle = [d for k, d in enumerate(cur[kind]) if (kind, base + k) in nop]
+        if all(d in idle for d in mine):
+            say("# the derived %s directive(s) did nothing in the forced compile (refused, not reached or c2's own "
+                "choice): leaving them out gives the same code, not compiled again" % kind)
+            continue
+        if budget("leaving out the derived %s directives" % kind):
+            break
         trial = dict(cur, **{kind: [d for d in cur[kind] if d not in mine]})
-        sc = score(trial)
+        sc = score(trial, "without the derived %s directives" % kind)
         if sc < best:
             say("# WARNING: the derived %s directive(s) made the forced code worse (bdiff %d rdiff %d with them, %d %d "
                 "without): dropped:" % (kind, best[0], best[1], sc[0], sc[1]))
             for d in mine:
                 say("#   dropped  %s" % text[kind](d))
-            cur, best = trial, sc
+            cur, best, blog = trial, sc, last[0]
             continue
         if kind in ("order", "slot", "colour", "swap") and 2 <= len(mine) <= per_line:
+            if not out_of_time():
+                score_many([(dict(cur, **{kind: [x for x in cur[kind] if x != d]}), "without %s" % text[kind](d))
+                            for d in mine if not (d in idle and kind != "slot")])
             for d in mine:
+                if d in idle and kind != "slot":    # (slot lines are one layout: one that did nothing still counts)
+                    continue
+                if budget("leaving out each derived %s line" % kind):
+                    break
                 trial = dict(cur, **{kind: [x for x in cur[kind] if x != d]})
-                sc = score(trial)
+                sc = score(trial, "without %s" % text[kind](d))
                 if sc < best:
                     say("# WARNING: the derived line made the forced code worse (bdiff %d rdiff %d with it, %d %d "
                         "without): dropped %s" % (best[0], best[1], sc[0], sc[1], text[kind](d)))
-                    cur, best = trial, sc
+                    cur, best, blog = trial, sc, last[0]
+    if stopped:
+        skip_for_budget("checking the derived lines (%s)" % "; ".join(stopped))
     return cur["reg"], cur["slot"], cur["scratch"], cur["order"], cur["colour"], cur["swap"]
 
 
 def minimize(lines, ok, log=print):
     """`lines` without every directive the match does not need (dropped one at a time, greedily: ok(trial) is one
-    forced compile), then every order chain shortened node by node the same way. The result still gives ok()."""
+    forced compile), then every order chain shortened node by node the same way. The result still gives ok(). Past
+    the --budget deadline no trial is started (what is kept so far still gives ok())."""
+    n = [0]
+
+    def ok_(trial):
+        if out_of_time():
+            raise TimeoutError
+        n[0] += 1
+        progress("minimize: trial %d" % n[0])
+        return ok(trial)
+    try:
+        return _minimize(lines, ok_, log)
+    except TimeoutError:
+        skip_for_budget("the rest of --minimize (the lines kept so far all needed or not tried)")
+        return MINIMIZED[0]
+
+
+MINIMIZED = [None]      # minimize's lines so far (each state gives ok()): what a budget stop returns
+
+
+def _minimize(lines, ok, log=print):
     i = 0
+    MINIMIZED[0] = list(lines)
     while i < len(lines):
         trial = lines[:i] + lines[i + 1:]
         if ok(trial):
+            MINIMIZED[0] = list(trial)
             log("#   not needed: %s" % lines[i])
             lines = trial
         else:
@@ -1354,6 +1820,7 @@ def minimize(lines, ok, log=print):
             trial = lines[:i] + ["%s %s %s %s" % (m.group(1), m.group(2), m.group(3), " < ".join(cut))] + lines[i + 1:]
             if ok(trial):
                 nodes, lines = cut, trial
+                MINIMIZED[0] = list(trial)
             else:
                 j += 1
         if lines[i] != x:
@@ -1364,6 +1831,7 @@ def minimize(lines, ok, log=print):
 # {directive index: refused (A, B) pairs of an order chain, or None for another kind}: what the last report called
 # PARTLY (applied in part). With a match, --write-directives trims or drops them (trim_partly).
 PARTLY = {}
+PARTGOT = {}     # {directive index: (its region's issued order, picks forced + nodes held)} of a PARTLY order chain
 
 
 def chain_bad(ch, got):
@@ -1612,6 +2080,7 @@ def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
                 " ".join(map(str, got))))
             for x in bad:
                 print("      refused %s" % x)
+            ORDERWHY[base + k] = ["refused %s" % x for x in bad]
             if f == fname and any(": not-ready" in x for x in bad):
                 d = dags.get(r)
                 if d is None or d[1] is None:
@@ -1620,12 +2089,15 @@ def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
                 else:
                     import schedwant
                     print("      dagdiff of region %d (schedwant --dagdiff: our DAG against the original's order):" % r)
-                    schedwant.dagdiff(d[0], d[1], say=lambda x: print("     " + x))
+                    blk = schedwant.dagdiff(d[0], d[1], say=lambda x: print("     " + x)) or []
+                    ORDERWHY[base + k] += ["BLOCKS cut:%d>%d %s" % (d[0].N[e[0]]["lex"], d[0].N[e[1]]["lex"],
+                                                                     schedwant.etype(e[3])) for e in blk[:6]]
             counts["refused" if len(bad) == len(ch) - 1 else "partly"] += 1
             if len(bad) == len(ch) - 1:
                 dead.add(base + k)
             else:
                 PARTLY[base + k] = [tuple(map(int, x.split(":")[0].split("<"))) for x in bad]
+                PARTGOT[base + k] = (list(got), nf + nh)
     return counts
 
 
@@ -2018,12 +2490,12 @@ def swap_log(log):
     return ev
 
 
-def derive_swaps(src, cl, keep, fname, asm_vs):
+def derive_swaps(src, cl, keep, fname, asm_vs, bundle=None):
     """[(fname, K, note)]: the pass-2 sorts whose operand order the original's code shows the other way round
     (tools/opsites.py: a value graph over both listings pairs each commutative instruction by its operand values,
     docs/c2/symkeys.md section 13), K their ordinal among the function's sorts; and the verdict counts."""
     import opsites, symkeys
-    funcs, b = opsites.trace_bundle(src, cl, keep=keep)
+    funcs, b = bundle or opsites.trace_bundle(src, cl, keep=keep)     # (bundle: main's prefetch of the same trace)
     sel = [f for f in funcs if f.name and c2trace.func_match(fname, f.name)]
     exact = [f for f in sel if f.name in (fname, "_" + fname)]
     sel = exact or sel
@@ -2191,11 +2663,18 @@ def derive_spill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, say=pr
                                 [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
         return tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
+    if not cand:                                # nothing to try: no compile
+        say("# spill search: no value the original keeps in memory where we have a register (memory/register votes: "
+            "%s)" % (" ".join("%s:%d/%d" % (x, v[x][0], v[x][1]) for x in sorted(v)[:8]) or "-"))
+        return []
     best = score(list(given))
     say("# spill search: %d value(s) the original keeps in memory where we have a register (memory/register votes: %s); with the other "
         "kinds bdiff %d rdiff %d" % (len(cand), " ".join("%s:%d/%d" % (x, v[x][0], v[x][1]) for x in cand[:cap]) or "-",
                                      best[0], best[1]))
     for x in cand[:cap]:
+        if out_of_time():
+            skip_for_budget("the rest of the spill search")
+            break
         tried.append(x)
         sc = score(list(given) + ["spill %s %s" % (fname, y) for y in kept] + ["spill %s %s" % (fname, x)])
         if sc < best:
@@ -2273,6 +2752,9 @@ def derive_unspill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, asm0
             or "-", best[0], best[1]))
     out = []
     for k in cand[:cap]:
+        if out_of_time():
+            skip_for_budget("the rest of the unspill search")
+            break
         reg = v[k].most_common(1)[0][0]
         for extra in (["unspill %s %s" % (fname, k)], ["unspill %s %s" % (fname, k), "reg %s %s %s" % (fname, k, reg)]):
             tried.append(k)
@@ -2527,14 +3009,20 @@ def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=1
         L = tsweep.listing_instrs(asm, fname)
         return tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
     tried, kept = [], []
-    best = score(list(given))
     nst = sum(1 for _, w, _ in cands if w == "st")
+    if not cand:                                # nothing to try: no compile (the score would only be printed)
+        say("# fpreg search: no x87 value to try (none c2 left off the stack or kept there)")
+        return []
+    best = score(list(given))
     say("# fpreg search: %d x87 value(s) c2 left off the stack (st: %s), %d it kept there (mem: %s); with the other "
         "kinds bdiff %d rdiff %d" % (nst, " ".join(v for v, w in cand if w == "st") or "-", len(cands) - nst,
                                      " ".join(v for v, w in cand if w == "mem") or "-", best[0], best[1]))
     for v, w in cand:
         if any(x == v.partition("#")[0] for x, _ in kept):     # the plain name kept: it covers VAR#k already
             continue
+        if out_of_time():
+            skip_for_budget("the rest of the fpreg search")
+            break
         tried.append(v)
         sc = score(list(given) + ["fpreg %s %s %s" % (fname, x, y) for x, y in kept] + ["fpreg %s %s %s" % (fname, v, w)])
         if sc < best:
@@ -4027,8 +4515,18 @@ def main(argv):
                     "the candidates nearest the differing code first")
     ap.add_argument("--flow-time", type=int, default=None, help="--derive flow: stop starting trials after SEC "
                     "seconds (the candidates left are listed)")
+    ap.add_argument("--budget", type=float, default=None, help="with --asm-vs: stop deriving after SEC seconds (no "
+                    "kind is started past it, searches and checks stop starting compiles), then force and write the "
+                    "best set so far, with what was skipped listed in the report and the file")
+    ap.add_argument("--jobs", type=int, default=2, help="traced compiles at once (default 2): the derive's first "
+                    "unforced traces, and the checks' and trims' independent trials (speculative: a trial made stale "
+                    "by an earlier drop is compiled again). --jobs 1 on a host whose cores are all busy")
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
+    JOBS[0] = max(1, a.jobs)
+    T0[0] = time.time()
+    DEADLINE[0] = T0[0] + a.budget if a.budget is not None else None
+    del SKIPPED[:]
     if a.minimize and not (a.asm_vs and a.write_directives):
         sys.exit("c2force: --minimize needs --asm-vs (what to match) and --write-directives (where to write the rest)")
     if not c2trace.force_point("reg"):
@@ -4045,6 +4543,7 @@ def main(argv):
         a.func = q
         c2trace.ARGV_FUNC = q                       # the trace's function filter (read from sys.argv at import)
 
+    progress("base compile (unforced, regs hooks)")
     log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base"), a.func)
     fn0 = pick_func(rows_of(log0, a.func), a.func, asm0, a.asm_vs)
     if fn0 is None:
@@ -4128,9 +4627,61 @@ def main(argv):
     set_flow(ldirs, keep)
     der = {"reg": [], "slot": [], "colour": [], "scratch": [], "order": [], "swap": []}   # derived this run (drop_worse)
     fixes = {}                                     # derived order chain -> the chain closed over our DAG (drop_worse)
+
+    def gate(*kinds):
+        """Start the derive of these kinds (a progress line), or, past the --budget deadline, leave them out."""
+        on = [k for k in kinds if k in derive]
+        if not on:
+            return
+        if out_of_time():
+            for k in on:
+                derive.discard(k)
+            skip_for_budget("the %s derive" % "/".join(on))
+            return
+        progress("derive %s" % "/".join(on))
+    # the derive's first traces are unforced and independent: the swap derive's whole-unit trace (the longest: every
+    # function's sorts are logged), regmap's, and the slots' when no line forces them yet. With --jobs > 1 they run at
+    # once; each later call is then a ccache hit (or, for the swap trace, the bundle itself). Joined before any compile
+    # that sets C2FORCE in the environment.
+    pre = {}
+    if JOBS[0] > 1 and derive and not out_of_time():
+        import concurrent.futures as cf
+        import ccache
+        ex = cf.ThreadPoolExecutor(max_workers=JOBS[0])
+        if "swap" in derive:
+            import opsites
+            pre["swap"] = ex.submit(opsites.trace_bundle, src, cl, keep=os.path.join(keep, "swap"))
+        if ccache.mode() == "1":
+            if derive & {"reg", "unspill", "spill"}:
+                import c2scratch
+                pre["regmap"] = ex.submit(c2trace.run_trace, src, c2scratch.HOOKS + c2scratch._color_hooks() +
+                                          [h for _, h in c2scratch.origin_hooks()], cl,
+                                          keep=os.path.join(keep, "regmap-pre"), quiet=True, force=False)
+            if derive & {"slot", "colour"} and not xdirs and "swap" in pre:
+                # (c2slots.trace reads C2FORCE from the environment: nothing sets it until the join below)
+                pre["slots"] = ex.submit(slots_snap, src, fname, cl, os.path.join(keep, "slots-pre"))
+        ex.shutdown(wait=False)
+        if pre:
+            progress("started %s at once (--jobs %d)" % (", ".join(sorted(pre)), JOBS[0]))
+
+    def join_pre():
+        for k in list(pre):
+            try:
+                pre.pop(k).result()
+            except (Exception, SystemExit):      # the later call compiles it again and reports the failure
+                pass
+    gate("swap")
     if "swap" in derive:                           # upstream of everything else: derived first, then forced below
         _swap_opnames()
-        dw, wc = derive_swaps(src, cl, os.path.join(keep, "swap"), fname, a.asm_vs)
+        bundle = None
+        if "swap" in pre:
+            try:
+                bundle = pre.pop("swap").result()
+            except (Exception, SystemExit):
+                bundle = None
+        dw, wc = derive_swaps(src, cl, os.path.join(keep, "swap"), fname, a.asm_vs, bundle=bundle)
+    join_pre()
+    if "swap" in derive:
         have = {d[1] for d in xdirs if len(d) == 2}
         print("# swap directives derived from %s (opsites: the original's operand order per commutative sort; %s)" % (
             a.asm_vs, ", ".join("%d %s" % (n, k) for k, n in sorted(wc.items())) or "no sorts"))
@@ -4145,6 +4696,7 @@ def main(argv):
     if "colour" in derive and not (c2trace.force_point("slot") or {}).get("colour"):
         derive.discard("colour")                   # the colour point is 13.10's only
     s0 = res0 = None
+    gate("slot", "colour")
     if sdirs or kdirs or wdirs or derive & {"slot", "colour"}:   # the unforced packing: names, not-reached reasons, derivation
         s0, res0, sasm = slots_snap(src, fname, cl, os.path.join(keep, "slots"), swap_lines(xdirs))
     for f, x, y in wdirs:                          # sswap A B: the two slot lines, A at B's offset and B at A's
@@ -4210,16 +4762,27 @@ def main(argv):
                 sdirs.append(d)
                 der["slot"].append(d)
     derived = []
+    gate("reg")
     if "reg" in derive:
         derived, srcs = regmap_wants(src, a.func, a.asm_vs, asm_func, cl, keep)
         colour = {r["name"] for r in fn0["rows"]} | {c2regs.kname(r) for r in fn0["rows"]} - {None}
         print("# directives derived from %s (regmap: the original's register per value)" % a.asm_vs)
         given = {d[1].partition("#")[0] for d in dirs}  # a second round keeps the given directive for a value
+        ebp_orig = ebp_frame(tsweep.orig_instrs(a.asm_vs))
         for var, reg, note, fr in derived:
             m = re.fullmatch(r"k(\d+)", var)
             if m and var not in colour and "imm" + m.group(1) in colour:
                 var = "imm" + m.group(1)               # a constant: the IL's k<N> is regs' (and the DLL's) imm<N>
             if var in given:
+                continue
+            if reg == "ebp" and ebp_orig:
+                # the original's ebp is its frame pointer all through the function: no value of its is in ebp, so
+                # the votes paired our register with its frame base (an ebp-relative address)
+                print("#   skip %s -> ebp: the original uses ebp as its frame pointer (`mov ebp, esp` in its prologue), "
+                      "so none of its values is in ebp: these votes pair %s's register with its frame base. A frame "
+                      "difference%s, not a register choice: %s" % (
+                          var, var, " (ours is an ESP frame)" if not ebp_frame(tsweep.cs_text(
+                              tsweep.listing_instrs(asm0, fname))) else "", FRAME_WHY))
                 continue
             if reg and var in colour:
                 names, why = reg_targets(fn0, var, fr)
@@ -4231,7 +4794,8 @@ def main(argv):
                     print("#   reg %s %s %s%s" % (fname, nm, reg, ("   (" + "; ".join(x for x in (note, why) if x) + ")")
                                                    if note or why else ""))
             else:
-                why = note if not reg else "not a Color web: %s" % (
+                why = mixed_note(fn0, var, note) if not reg and note.startswith("mixed votes") else \
+                    note if not reg else "not a Color web: %s" % (
                     srcs.get(var) or srcs.get("_" + var) or not_reached(fn0, var)).replace("%s", var)
                 if reg and "takes its source's register" in why:
                     ch = inherits(FINAL, var, colour)
@@ -4257,6 +4821,7 @@ def main(argv):
                                   + colour_lines(kdirs) + swap_lines(xdirs), var, cap=6, want=WSEG[var]):
                 dirs.append(d)
                 der["reg"].append(d)
+    gate("unspill")
     if "unspill" in derive and c2trace.force_point("spill"):   # after the registers: a kept web takes one
         have = {d[1] for d in xdirs if is_spill(d)}
         for d in derive_unspill(src, cl, os.path.join(keep, "unspill"), a.func, fname, a.asm_vs, asm_func, fn0,
@@ -4269,6 +4834,7 @@ def main(argv):
             else:
                 dirs.append(d)
                 der["reg"].append(d)
+    gate("scratch")
     if "scratch" in derive:                       # on a compile with the registers and slots above forced
         if not c2trace.force_point("scratch"):
             sys.exit("c2force: c2 %s has no scratch decision point in its build table (\"force\": \"scratch\")" %
@@ -4284,6 +4850,7 @@ def main(argv):
             cdirs.append((f, t, r))
             der["scratch"].append(cdirs[-1])
             print("#   scratch %s %s %s   (%s)" % (f, t, r, note))
+    gate("flow")
     if "flow" in derive:                          # after the allocation (registers, slots, scratch picks), before order
         if not c2trace.force_point("flow"):
             print("# flow: c2 %s has no flow points in its build table (\"force\": \"flow\")" % c2trace.c2build.name())
@@ -4291,8 +4858,11 @@ def main(argv):
             ldirs, odirs = derive_flow(src, cl, os.path.join(keep, "flow"), a.func, fname, a.asm_vs, ldirs,
                                        ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
                                        ["scratch %s %s %s" % d for d in cdirs] + colour_lines(kdirs) +
-                                       swap_lines(xdirs), keep, cap=a.flow_cap, odirs=odirs, budget=a.flow_time)
+                                       swap_lines(xdirs), keep, cap=a.flow_cap, odirs=odirs,
+                                       budget=min([x for x in (a.flow_time, DEADLINE[0] and max(1, int(
+                                           DEADLINE[0] - time.time()))) if x] or [None]))
     dags = {}
+    gate("order")
     if "order" in derive:                         # on a compile with the registers, slots, scratch picks forced
         if not c2trace.force_point("sched"):
             sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" %
@@ -4318,6 +4888,7 @@ def main(argv):
                 print("#     not-ready in our DAG: %s; closed over them: order %s %d %s" % (
                     "; ".join("lex %d waits on %s (after it in the chain)" % (x, ", ".join(map(str, ps)))
                               for x, ps in fix[1]), f, r, " < ".join(map(str, fix[0]))))
+    gate("fpreg")
     if "fpreg" in derive:                         # last: a search on top of every other kind (T35 M3b)
         have = {d[1] for d in xdirs if is_fpreg(d)}
         given = (["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
@@ -4326,6 +4897,7 @@ def main(argv):
             if d[1] not in have:
                 xdirs.append(d)
                 der["swap"].append(d)
+    gate("spill")
     if "spill" in derive and c2trace.force_point("spill"):   # last: a search on top of every other kind
         have = {d[1] for d in xdirs if is_spill(d)}
         given = (["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
@@ -4342,8 +4914,21 @@ def main(argv):
         orig = tsweep.orig_instrs(a.asm_vs)
         print("# against %s: bdiff %d rdiff %d" % (a.asm_vs, tsweep.bdiff(L0, orig), tsweep.rdiff(L0, orig)))
         print("# oracle: nothing derived (%s; no slot, scratch pick or issue order differs as read): the difference "
-              "is outside these choices (source structure, a choice the alignment cannot read)" % (
+              "is outside these choices. What differs, and the tool for each:" % (
                   "%d register value(s) skipped" % len(derived) if derived else "regmap: every value agrees"))
+        for x in rest_kinds(L0, orig) or ["nothing the aligned scores break down (bdiff counts relocations, call "
+                                          "targets or a range past the function's end): check the listing's range"]:
+            print("#   - " + x)
+        if SKIPPED:
+            print("#   (the --budget deadline left out: %s)" % "; ".join(SKIPPED))
+        if a.write_directives and SKIPPED:          # an empty set, with what the budget left out
+            with open(a.write_directives, "w") as f:
+                f.write("# c2force directives (docs/c2/c2force.md) for %s, c2 %s: nothing derived%s\n" % (
+                    os.path.basename(src), c2trace.c2build.name(), "" if not SKIPPED else
+                    "\n# budget: the derive stopped at the --budget deadline (%d s); not done: %s" % (
+                        a.budget, "; ".join(SKIPPED))))
+            print("# directives written to %s (none)" % a.write_directives)
+        progress("done")
         print(NOTE)
         return 0
     if cdirs and not c2trace.force_point("scratch"):
@@ -4369,7 +4954,8 @@ def main(argv):
 
     if a.asm_vs and any(der.values()):
         dirs, sdirs, cdirs, odirs, kdirs, xdirs = drop_worse(src, cl, keep, a.func, fname, a.asm_vs, dirs, sdirs, cdirs,
-                                                             odirs, der, kdirs, xdirs=xdirs, fixes=fixes)
+                                                             odirs, der, kdirs, xdirs=xdirs, fixes=fixes,
+                                                             dags=dags)
     if pdirs:                                       # test only: each OFF resolved on the layout the other lines give
         sp, _, _ = slots_snap(src, fname, cl, os.path.join(keep, "slots-pad"), colour_lines(kdirs) + swap_lines(xdirs))
         pdirs = [(f, o, n, resolve_pad(sp, o, n)) for f, o, n, _ in pdirs]
@@ -4378,6 +4964,9 @@ def main(argv):
         with open(a.write_directives, "w") as f:
             f.write("# c2force directives (docs/c2/c2force.md) for %s, c2 %s: an oracle's input; a build forced with "
                     "them is never a match\n" % (os.path.basename(src), c2trace.c2build.name()))
+            if SKIPPED:
+                f.write("# budget: the derive stopped at the --budget deadline (%d s); not done: %s\n" % (
+                    a.budget, "; ".join(SKIPPED)))
             f.writelines("reg %s %s %s\n" % d for d in dirs)
             f.writelines(x + "\n" for x in slines + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) +
                          colour_lines(kdirs) + pad_lines(pdirs) + swap_lines(xdirs) +
@@ -4388,6 +4977,7 @@ def main(argv):
     # gets `pad FUNC @-1 N`, which it reports missing), then the swap lines (their index follows)
     plines = ["pad %s %s %d" % (f, (r[0] or "@-1"), n) for f, o, n, r in pdirs]
     klines = colour_lines(kdirs) + plines + swap_lines(xdirs)
+    progress("forced compile")
     log1, asm1, obj1 = compile_one(src, cl, os.path.join(keep, "forced"), a.func, dirs,
                                    slines + clines + order_lines(odirs) + klines)
     if "# c2force point -1" in log1 or "# c2force point" not in log1:
@@ -4398,8 +4988,12 @@ def main(argv):
     print("%s  c2 %s  %d directive(s)" % (fname, c2trace.c2build.name(), len(dirs) + len(sdirs) + len(cdirs) + len(odirs) +
                                            len(kdirs) + len(pdirs) + len(xdirs) + len(fl_real)))
     counts = collections.Counter()
-    dead, base = set(), 0                       # directives that did nothing: left out of --write-directives
+    cap = Capture(sys.stdout)                   # the report's lines: each dead directive's reason, for the file
+    sys.stdout = cap
+    dead, base = Dead(cap), 0                   # directives that did nothing: left out of --write-directives
     PARTLY.clear()
+    PARTGOT.clear()
+    ORDERWHY.clear()
     for k, (f, v, r) in enumerate(dirs):
         es = ev.get(k, [])
         head = "  reg %-12s %-6s" % (v, r)
@@ -4408,8 +5002,24 @@ def main(argv):
             counts["bad"] += 1
             dead.add(base + k)
             continue
+        ebpw = ""
+        if r == "ebp" and (not es or any(e["what"] == "refused" and (e["why"] or "").startswith("reserved")
+                                         for e in es)):
+            eo, ea = (ebp_frame(tsweep.orig_instrs(a.asm_vs)) if a.asm_vs else None,
+                      ebp_frame(tsweep.cs_text(tsweep.listing_instrs(asm0, fname))))
+            if ea:
+                ebpw = ("      (ebp is this function's frame pointer in our compile (`mov ebp, esp`): _regAvail has no "
+                        "ebp, so no web gets it%s; %s)" % (
+                            "; the original's is an ESP frame, so the frame kind differs" if eo is False else
+                            "; the original's ebp is its frame pointer too, so the value it wants is elsewhere: this "
+                            "line's votes paired an ebp-relative address" if eo else "", FRAME_WHY))
+            elif eo:
+                ebpw = ("      (the original uses ebp as its frame pointer, ours does not: a frame difference, not a "
+                        "register choice; %s)" % FRAME_WHY)
         if not es:
             print(head + " not reached: " + not_reached(fn0 if f == fname else None, v))
+            if ebpw:
+                print(ebpw)
             counts["not reached"] += 1
             dead.add(base + k)
             continue
@@ -4424,6 +5034,8 @@ def main(argv):
                     why = "interferes: " + holder(fn1, e)
                 print(head + " REFUSED  web %x (colouring #%d): kept %s; %s; avail %s" % (
                     e["web"], e["nth"], e["had"], why, ",".join(e["avail"])))
+        if ebpw and es:
+            print(ebpw)
         sd = spilled_webs(fn0 if f == fname else None, v)
         # M&B 0x4f66e0: "already ebx" was read as covering every k0 web (16 more were spilled or deferred)
         if sd and not any(d[2] == "unspill" and d[1] == v for d in xdirs if is_spill(d)):
@@ -4469,31 +5081,58 @@ def main(argv):
         _swap_opnames()
         counts.update(report_swaps(xdirs, len(dirs) + len(sdirs) + len(cdirs) + len(odirs) + len(kdirs) + len(pdirs), swap_log(log1),
                                    echo, dead, fpreg_log(log1), fn0, fn1, spill_log(log1)))
-    fdead = set()
+    fdead = Dead(cap)
     if fl_real:                                     # cross-block placement: after every other kind
         if not c2trace.force_point("flow"):
             sys.exit("c2force: c2 %s has no flow points in its build table (\"force\": \"flow\"; x86 14.00, 15.00, 13.10)"
                      % c2trace.c2build.name())
         counts.update(report_flow(ldirs, log1, fdead))
+    sys.stdout = cap.out
     print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
     used = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + klines   # as compiled
     flines = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + colour_lines(kdirs) + \
         pad_lines(pdirs) + swap_lines(xdirs)                                                 # as the file has them
-    fix = {}
-    if a.write_directives and a.asm_vs and [k for k in PARTLY if k not in dead]:
-        L1_ = tsweep.listing_instrs(asm1, fname)
-        if tsweep.bdiff(L1_, tsweep.orig_instrs(a.asm_vs)) == 0:
-            fix = trim_partly(src, cl, os.path.join(keep, "trim"), a.func, fname, used, flines, dead, L1_)
-    if a.write_directives and (dead or fix):        # the flow lines last, as written (a dead one is dropped below)
-        rewrite_directives(a.write_directives, flines + [x for x in ldirs if not x.startswith("flowlog ")], dead, fix)
-    if a.write_directives and fdead:                # flow lines that did nothing: left out, kept as comments
-        gone = {" ".join(ldirs[k].split()) for k in fdead}
-        with open(a.write_directives) as f:
-            text = f.readlines()
-        with open(a.write_directives, "w") as f:
-            f.writelines(x for x in text if " ".join(x.split()) not in gone)
-            f.writelines("# dropped (the compiler's own choice, or not reached): %s\n" % ldirs[k] for k in sorted(fdead))
+    fix, checked = {}, False
+    L1_ = tsweep.listing_instrs(asm1, fname)
+    if a.write_directives and [k for k in PARTLY if k not in dead]:
+        # an order chain with refused pairs (an fpreg / spill that held in part): trimmed to the part that applied,
+        # each trial re-verified to give the forced compile's code, so the file has no line a replay refuses
+        if out_of_time():
+            skip_for_budget("trimming the lines applied in part (kept as they are)")
+        else:
+            progress("trim the lines applied in part")
+            fix, checked = trim_partly(src, cl, os.path.join(keep, "trim"), a.func, fname, used, flines, dead, L1_)
     final = [y for k, x in enumerate(used) if k not in dead for y in fix.get(k, [x])]   # the file's directives
+    if a.write_directives and (dead or fix) and not checked:
+        # the kept set (refused and unreached lines left out) compiled once more: it must give the forced code, so a
+        # replay of the file reproduces the forced bytes
+        if out_of_time():
+            skip_for_budget("re-verifying the set without the refused lines")
+        else:
+            progress("verify the written set")
+            lv, av, _ = compile_one(src, cl, os.path.join(keep, "verify"), a.func,
+                                    [tuple(x.split()[1:4]) for x in final if x.startswith("reg ")],
+                                    [x for x in final if not x.startswith("reg ")])
+            Lv = tsweep.listing_instrs(av, fname)
+            if list(Lv) != list(L1_) or tsweep.bdiff(Lv, L1_):
+                print("# WARNING: without the refused / unreached lines the forced code differs (bdiff %d against the "
+                      "forced compile): they are kept in %s (a replay reports them refused)" % (
+                          tsweep.bdiff(Lv, L1_), a.write_directives))
+                dead, fix = Dead(), {}
+                final = list(used)
+            else:
+                print("# the written set (without the %d line(s) that did nothing) gives the forced code: re-verified "
+                      "(one compile)" % (len(dead) + len(fix)))
+    fl = [(k, x) for k, x in enumerate(ldirs) if not x.startswith("flowlog ")]
+    if a.write_directives and (dead or fix or fdead):   # the flow lines last, as written
+        alldead = Dead()
+        alldead.update(dead)
+        alldead.why.update(dead.why)
+        for q, (k, x) in enumerate(fl):
+            if k in fdead:
+                alldead.add(len(flines) + q)
+                alldead.why[len(flines) + q] = fdead.why.get(k, [])
+        rewrite_directives(a.write_directives, flines + [x for _, x in fl], alldead, fix)
     if sdirs or kdirs or pdirs:
         print("# slots that moved (listing, unforced -> forced): %s" % (" ".join(slot_moves(asm0, asm1, fname)) or "none"))
 
@@ -4545,6 +5184,9 @@ def main(argv):
                     f.write("# c2force directives (docs/c2/c2force.md) for %s, c2 %s, minimized (each one needed for "
                             "bdiff 0 against %s): an oracle's input; a build forced with them is never a match\n" % (
                                 os.path.basename(src), c2trace.c2build.name(), os.path.basename(a.asm_vs)))
+                    if SKIPPED:
+                        f.write("# budget: the run stopped at the --budget deadline (%d s); not done: %s\n" % (
+                            a.budget, "; ".join(SKIPPED)))
                     f.writelines(x + "\n" for x in short)
                     # the flow lines apply to every compile of the run (C2FORCE_MORE), so minimize kept them all
                     f.writelines(x + "\n" for k, x in enumerate(ldirs) if k not in fdead and not x.startswith("flowlog "))
@@ -4562,7 +5204,13 @@ def main(argv):
                       "the offsets it moves): an alignment difference (a loop or label alignment; docs/c2/layout.md), "
                       "not one of these choices" % b1_)
             print("# oracle: still %d from the original with the %s forced: there is a difference besides "
-                  "these choices (or a choice not forced / refused). Where the forced listing differs:" % (b1_, what))
+                  "these choices (or a choice not forced / refused). What kind, and the tool for each:" % (b1_, what))
+            for x in rest_kinds(L1, orig):
+                print("#   - " + x)
+            if SKIPPED:
+                print("#   (the --budget deadline left out: %s; a run without --budget may derive more)" %
+                      "; ".join(SKIPPED))
+            print("# where the forced listing differs:")
             show_diff(L1, orig)
     if a.run:
         res = run_check(a.run, [obj0, obj1], keep, cl)
@@ -4572,6 +5220,16 @@ def main(argv):
         if not same:
             for x in difflib.unified_diff(res[0][1].splitlines(), res[1][1].splitlines(), "unforced", "forced", lineterm="", n=1):
                 print("    " + x)
+    if SKIPPED:
+        print("# budget: stopped at the --budget deadline (%d s); not done: %s" % (a.budget, "; ".join(SKIPPED)))
+        if a.write_directives and os.path.exists(a.write_directives):
+            with open(a.write_directives) as f:
+                text = [x for x in f if not x.startswith("# budget:")]
+            text[1:1] = ["# budget: the run stopped at the --budget deadline (%d s); not done: %s\n" % (
+                a.budget, "; ".join(SKIPPED))]
+            with open(a.write_directives, "w") as f:
+                f.writelines(text)
+    progress("done")
     print("# kept %s (base/, forced/: logs, listings, objects; forced/c2force.txt: the directives)" % keep)
     print(NOTE)
     if padded:
