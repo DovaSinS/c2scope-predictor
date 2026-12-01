@@ -3988,6 +3988,48 @@ else:
     rules_misc_tests()
 
 
+def r1280_x64_tests():
+    """R1280 on cl 17.00 x64 (rules_xref.md, opt.md 8.1 item 6): tests/data/rules/R1280_x64_join.cpp. The first null
+    test's `je` lands on the second test (the join kept) only in barrier_orig; the *_ours forms go straight to the exit.
+    GoptRedirectConstantCompareJump (GlobalOptimize, called from GoptConstantFoldCompareBlk) does it: once in
+    direct_ours, never in barrier_orig. Same instruction count either way (the barrier emits nothing)."""
+    asm = rule_compile("R1280_x64_join.cpp", "/GS-")
+
+    def first_je(f):
+        """(the instruction the first conditional jump after the +136 load lands on, the instruction count)."""
+        body = rule_proc(asm, "?%s@@" % f)
+        ins, labels = [], {}
+        for l in body.splitlines():
+            m = re.match(r"^(\$\w+@\w+):", l)
+            if m:
+                labels[m.group(1)] = len(ins)
+            m = re.match(r"^(?:  [0-9a-f]{5})?\t(?:[0-9a-f]{2} ?)+\t\s*(\w+)\t\s*(.*)$", l)
+            if m:
+                ins.append((m.group(1), re.sub(r"\s+", " ", m.group(2).split(";")[0]).strip()))
+        k = next((j for j, x in enumerate(ins) if x[1].endswith("+136]")), None)
+        if k is None:
+            return None, len(ins)
+        je = next((x for x in ins[k:] if x[0] in ("je", "jne")), ("", ""))
+        t = labels.get(je[1].replace("SHORT ", ""))
+        return (ins[t][0] if t is not None and t < len(ins) else None), len(ins)
+
+    got = {f: first_je(f) for f in ("direct_ours", "if_ours", "copy_ours", "pred_barrier_ours", "barrier_orig")}
+    check("R1280 x64: the first `je` lands on the join's test only with the barrier in the join (barrier_orig)",
+          [got[f][0] == "test" for f in sorted(got)], [True, False, False, False, False])
+    check("R1280 x64: barrier_orig has direct_ours' instruction count (24)",
+          (got["barrier_orig"][1], got["direct_ours"][1]), (24, 24))
+    redirect = "10162520"               # GoptRedirectConstantCompareJump in c2.dll 17.00.61030 (rebased with c2)
+    n = [sum("GoptRedirectConstantCompareJump" in e for e in
+             rule_trace("R1280_x64_join.cpp", "?%s@@" % f, redirect, "/O2", "/GS-")) for f in ("direct_ours", "barrier_orig")]
+    check("R1280 x64: GoptRedirectConstantCompareJump threads direct_ours (1 call), not barrier_orig (0)", n, [1, 0])
+
+
+if lacking("rules"):
+    skip("r1280_x64_tests: rule probe R1280_x64_join.cpp", lacking("rules"))
+elif c2build.get("arch") == "x64":
+    r1280_x64_tests()                   # x86 builds: R1280_jump_thread.cpp in rules_misc_tests
+
+
 def tool_portability_tests():
     """T11: --func expansion (`Class::method` matches any enclosing namespace) and the case-insensitive toolchain
     lookup (c2build.tcpath) for a lower-case unpack on a case-sensitive filesystem. Pure Python, no compile."""

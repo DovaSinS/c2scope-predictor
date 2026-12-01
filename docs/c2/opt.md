@@ -618,6 +618,29 @@ branch L`. **[C]** (`gstage.sh l1 lp10`.) See il_fg.md §5.1 and rule 8 there.
    +1 as `structure` / `structure:inline` / `regalloc:callee-saved`: read such a kept `xor; test; je` join as
    this construct. **[C IL + probe tests/data/rules/R1280_jump_thread.cpp]**
 
+   **cl 17.00 x64** (port-1700.md 15). The same threading of a null-checked child pointer, `Obj* o = c ? c->obj : 0;
+   if (o)`: GlobalOptimize's `GoptConstantFoldCompareBlk` (0x101119f0, called from `GoptQuickConstantFoldCompare` and
+   at the top of each `GoptOptimizeBlock`) takes a block whose compare is its first instruction, walks each
+   predecessor's tail back to the assignment of the compared variable (here `o = c`, before `if (c)`), builds the
+   compare on the assigned value, copy-propagates it and, when its leaves are the predecessor's own compare (`c` vs
+   0), evaluates the outcome on each out-arc (`GoptIntCmpEval`) and moves that arc past the join
+   (`GoptRedirectConstantCompareJump` 0x10162520): the first `je` lands on the exit, not on the second test. The arc is
+   already moved at `@FgDoEarlyLateFlowOptsOnce@4`, and no later flow pass threads a join the fold left (the barrier
+   form below keeps it to the end). Every plain spelling is threaded
+   (`if (c) o = c->obj;`, `?:` with 0 or with `c`, a second variable either way round, an inline helper, `else o =
+   c`, a goto, a do/while(0) break, a re-read of the member, `__assume`, a bool, `__int64` arithmetic, and the x86
+   lever, a copy in the join: copy propagation in the same pass removes it first). **What keeps the join:** a tuple
+   that is still the join's first instruction when the block is folded and emits nothing: a compiler barrier
+   (`_ReadWriteBarrier()`, `_ReadBarrier()`, `_WriteBarrier()`, an OPINTRINSIC until encode) right before the second
+   test. Same instructions, the first `je` lands on the test. A barrier before the first test
+   does not block it. The
+   barrier can move the register choices (NColor priorities change by a few points, ncolor.md): in one retail
+   function it gave the join and swapped two callee-saved registers. **Under PGO-optimize** (TLS+0x1073c == 2) the
+   fold also needs `PogoBranchStatusIsLive` (status 0 or 1) for the join's branch and for the predecessor's
+   (0x102a1b53, 0x102a1bb1): a profile in which one of them is not live keeps every such join with no source change
+   at all; a retail image whose kept joins have no barrier in sight may be that **[C code, I which status means
+   what]**. Pred-count cap 8 (TLS+0xdc50) **[C trace]**. **[C trace + probe tests/data/rules/R1280_x64_join.cpp]**
+
 ### 8.2 Invariant code motion (`GoptCodeMotionBlock` 10b504c0, `GoptInvariantCodeMotion` 10b51a60)
 
 Per loop, inner loops first (`GoptOptimizeLoopHelper` 10b50360), before strength reduction. An instruction is
