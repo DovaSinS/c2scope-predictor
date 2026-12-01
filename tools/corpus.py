@@ -121,6 +121,8 @@ def unpack(runs):
 
 class Corpus:
     def __init__(self, path):
+        if not os.path.exists(path) and os.path.exists(os.path.join(OUTDIR, path + ".jsonl")):
+            path = os.path.join(OUTDIR, path + ".jsonl")   # a corpus name (`converge.py run mb`, `lbench.py run mb`)
         with open(path) as f:
             self.head = json.loads(f.readline())
             self.rows = [json.loads(l) for l in f if l.strip()]
