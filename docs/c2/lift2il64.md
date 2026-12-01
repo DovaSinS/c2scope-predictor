@@ -252,6 +252,42 @@ when the call follows within three statements (an argument may be set up in betw
 `-2147483648` is unary minus applied to an unsigned literal in MSVC (C4146, refused as Q11, and +2^31 in an
 `__int64`); every lift writes INT_MIN as `(-2147483647 - 1)`.
 
+## Near-miss causes (a classified sample), and the rules from it
+
+A sample of 360 open functions of a retail x64 game, 1 to 20 edits off (every variant compiled, the best kept), was
+bucketed by the differing rows of each best diff. The largest groups are allocation and scheduling (a register copy
+more or less, a callee-saved save placed elsewhere, instructions in another order); the lifter-side groups are
+small. Rules and variants from it:
+- `nulljoin` (a variant when the original has an unthreaded null-check join, `kept_null_joins`: `test r, r; je T`
+  with T starting `test r, r; je` again): `if (p) p = *(T*)(p + N); if (p) ..` becomes
+  `p = p ? ((Acc_N_T*)p)->Get() : 0;`, the load as an inline accessor in a `?:` arm (opt.md 8.1 item 6: the inlined
+  accessor leaves a copy at the join's head, so cl does not thread the arc). Where the pointer is loaded before a
+  branch and still used on the other side, the original's registers need the arm to read the member afresh inside
+  the branch (`T* c = this->m; o = c ? c->Get() : 0;`); the variant does not write that.
+- a call through a pointer in a global (`call qword ptr [rip + X]`, an import slot) is written through a declared
+  function pointer, `extern R (*g_X)(A);` and `g_X(..)`, when the global is read nowhere else and called with one
+  signature (`global_fnptrs`, a rule). The same code as the cast through a byte array; the source reads plainly.
+- `shortwebs` (a variant when a web qualifies; `Lifter.byte_webs(2)`): a web whose every def writes 16 bits
+  (`movzx r, word`, a 16-bit destination) and whose every read is a 16-bit register read is declared
+  `unsigned short`. Wider, cl compares it as `cmp ecx, 10` where the original has `cmp cx, 10`.
+- `argtrim` (a variant when a call's argument registers have a hole: one nothing sets before the call while a later
+  one is set): the call takes only the arguments before the hole. The later register holds a caller temporary (an
+  index the code also addresses with), not an argument; read as one, the hole was a never-assigned variable that
+  cl loads from a stack slot.
+- `slotstruct` (a variant when a home slot whose address is taken is split by offset, `v_lh1` and `v_lh1_2`): the
+  slot as one struct local (`struct { unsigned short f0; unsigned char f2; } v_lh1;`). Split, a part that is only
+  stored is dead to cl and its store dropped, while the callee reads the whole object through the pointer.
+
+On the 360: matches 3 -> 5 (one `shortwebs`, one `slotstruct`), edits 3720 -> 3668, 11 closer and none further
+(argtrim 6, shortwebs 3, slotstruct 2). `nulljoin`, on the 22 open functions with a kept join (15 have the lifted
+`if` form): 5 closer, 3053 -> 3038 edits, no match.
+
+Other groups (not lifter fixes, or not fixed yet): a leaf function's index span running over a second, unreferenced
+leaf function (the original's tail is another function); a null-check the original keeps after an inlined lookup
+(threading, opt.md 8.1); a tail call the original makes where the lift has an escaped local (cl 17.00 x64 makes no
+tail call while an address-taken local is in scope; a block-scoped one allows it before a direct call, not before a
+virtual one); `je L; jmp F` where cl writes `jne F` for every if / switch form tried.
+
 ## Layout readings, aligned vector globals
 
 - opts `layout`: `dupret` (a goto to a short tail ending in `return` becomes a copy of the tail: the source's early

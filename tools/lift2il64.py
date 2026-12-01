@@ -842,6 +842,12 @@ class Lifter:
                 arity = p + 1
             else:
                 kinds.append(None)
+        if not nstack and None in kinds[:arity]:
+            self.holes = True
+        if self.opts.get("argtrim") and not nstack and None in kinds[:arity]:
+            # a hole: an argument register nothing sets (dead after an earlier call). The registers after it hold
+            # the caller's temporaries, not arguments: the call takes the arguments before the hole
+            arity = kinds.index(None)
         forced = (self.opts.get("callsig") or {}).get(self.ins[k].operands[0].imm) \
             if self.ins[k].operands and self.ins[k].operands[0].type == X.X86_OP_IMM else None
         if forced is not None:                   # one signature per callee (another call site decided it)
@@ -1763,19 +1769,22 @@ class Lifter:
             # not after a branch or goto the def's instruction ended with (a call's result, then its jmp)
             self.lines.insert(at, l)
 
-    def byte_webs(self):
+    def byte_webs(self, width=1):
         """Web names (t10xx) whose every def writes a byte (mov r8, .. / xor r8, r8 / movzx r, byte / setcc) and
         whose every read is an 8-bit register read: the source's unsigned char / bool. Typed wider, cl allocates the
-        web as a dword (a zero def becomes `mov ecx, edi` instead of `xor cl, cl`; docs/c2/immcand.md 7)."""
+        web as a dword (a zero def becomes `mov ecx, edi` instead of `xor cl, cl`; docs/c2/immcand.md 7). width=2:
+        the same for 16-bit webs (unsigned short; wider, a compare of it is `cmp ecx, 10`, not `cmp cx, 10`)."""
         B8 = {"al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} | {"r%db" % n for n in range(8, 16)}
+        if width == 2:
+            B8 = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"} | {"r%dw" % n for n in range(8, 16)}
         def byte_def(k, r):
             i = self.ins[k]
             o = i.operands
             if not o or o[0].type != X.X86_OP_REG or canon(self.md.reg_name(o[0].reg)) != r:
                 return False
-            if o[0].size == 1:
+            if o[0].size == width:
                 return True
-            return i.mnemonic == "movzx" and len(o) == 2 and o[1].size == 1
+            return i.mnemonic == "movzx" and len(o) == 2 and o[1].size == width
         defs, ok = {}, {}
         for key in list(self.names):
             if not isinstance(key[0], int):
@@ -3259,6 +3268,110 @@ def dead_loads(text, va):
     return text[:m.start()] + decl + "\n" + text[m.start():] if m else text
 
 
+def kept_null_joins(ins):
+    """Offsets of the original's unthreaded null-check joins: `test r, r; je/jne T` where T starts with `test r, r;
+    je/jne` again. cl 17.00 threads such an arc for a plain `if (p) p = p->f; if (p) ..` (opt.md 8.1 item 6)."""
+    at = {i.address: k for k, i in enumerate(ins)}
+    out = []
+    for k in range(len(ins) - 1):
+        a, b = ins[k], ins[k + 1]
+        if a.mnemonic != "test" or b.mnemonic not in ("je", "jne"):
+            continue
+        r = a.op_str.split(", ")
+        if len(r) != 2 or r[0] != r[1] or not b.op_str.startswith("0x"):
+            continue
+        j = at.get(int(b.op_str, 16))
+        if j is not None and j != k and j + 1 < len(ins) and ins[j].mnemonic == "test" and \
+                ins[j].op_str == a.op_str and ins[j + 1].mnemonic in ("je", "jne"):
+            out.append(b.address - ins[0].address)
+    return out
+
+
+NULLJOIN = re.compile(r"^(\s*)if \((v\d+) != \(__int64\)0\) \{\n\1    \2 = \(__int64\)\(\*\(([\w ]+)\*\)\(\(char\*\)\(\2\)"
+                      r"( \+ (\d+))?\)\);\n\1\}\n(?=\1if \(\(?\2 [!=]= \(__int64\)0\))", re.M)
+
+
+def null_join_accessors(text, va):
+    """`if (p) p = *(T*)(p + N); if (p) ..` as `p = p ? ((Acc_N*)p)->Get() : 0;`: the load as an inline accessor in
+    a `?:` arm. Its inlined body leaves a copy at the join's head, so cl keeps the original's unthreaded null-check
+    join (opt.md 8.1 item 6) where the plain `if` form is threaded."""
+    kinds = set()
+
+    def rep(m):
+        off = int(m.group(5) or 0)
+        name = "Acc_%d_%s" % (off, m.group(3).replace(" ", "_"))
+        kinds.add((name, off, m.group(3)))
+        return "%s%s = %s ? (__int64)((%s*)(%s))->Get() : 0;\n" % (m.group(1), m.group(2), m.group(2), name,
+                                                                   m.group(2))
+    text = NULLJOIN.sub(rep, text)
+    if not kinds:
+        return text
+    m = re.search(r"^\S[^\n]* FUN_%x\(" % va, text, re.M)
+    decl = "".join("struct %s { %s%s f; %s Get() const { return f; } };\n" % (
+        n, "char pad[%d]; " % off if off else "", ty, ty) for n, off, ty in sorted(kinds))
+    return text[:m.start()] + decl + "\n" + text[m.start():] if m else text
+
+
+GPCALL = re.compile(r"\(\(([\w ]+?) \(\*\)\(([^()]*)\)\)\(\(__int64\)\(\*\(__int64\*\)(g_[0-9a-f]+)\)\)\)\(")
+
+
+def global_fnptrs(text):
+    """A call through a pointer in a global (an import slot, `call qword ptr [rip + X]`), lifted as
+    `((R (*)(A))((__int64)(*(__int64*)g_X)))(..)` on a byte array, as a call through a declared function pointer:
+    `extern R (*g_X)(A);` and `g_X(..)`. Only for a global read nowhere else and called with one signature."""
+    sigs = {}
+    for m in GPCALL.finditer(text):
+        sigs.setdefault(m.group(3), set()).add((m.group(1), m.group(2)))
+    for g, s in sigs.items():
+        if len(s) != 1:
+            continue
+        rt, args = next(iter(s))
+        uses = len(re.findall(r"\b%s\b" % g, text))
+        calls = len([m for m in GPCALL.finditer(text) if m.group(3) == g])
+        decl = "extern unsigned char %s[];" % g
+        if decl not in text or uses != calls + 1:
+            continue
+        text = text.replace(decl, "extern %s (*%s)(%s);" % (rt, g, args))
+        text = GPCALL.sub(lambda m: m.group(3) + "(" if m.group(3) == g else m.group(0), text)
+    return text
+
+
+TSIZE = {"unsigned char": 1, "char": 1, "unsigned short": 2, "short": 2, "int": 4, "unsigned int": 4, "float": 4,
+         "__int64": 8, "double": 8}
+
+
+def slot_structs(text):
+    """A home slot whose address is taken and that the lift splits by offset (`v_lh1` and `v_lh1_2`) as one struct
+    local: `struct { unsigned short f0; unsigned char f2; } v_lh1;`. Split, a part only ever stored is dead to cl
+    and its store dropped; the callee reading the slot through the pointer sees the whole object."""
+    decls = {m.group(2): (m.group(1), m.group(0)) for m in re.finditer(r"^    ([\w ]+) (v_lh\d+(?:_\d+)?);$", text, re.M)}
+    for base in sorted({n.split("_")[1] for n in decls if n.count("_") == 2}):
+        root = "v_" + base
+        if root not in decls or not re.search(r"&%s\b(?!_)" % root, text):
+            continue
+        parts = sorted([(0, root)] + [(int(n.split("_")[2]), n) for n in decls if n.startswith(root + "_")])
+        fields, at, ok = [], 0, True
+        for off, n in parts:
+            ty = decls[n][0]
+            sz = TSIZE.get(ty)
+            if sz is None or off < at or off % sz:
+                ok = False
+                break
+            if off > at:
+                fields.append("char p%d[%d];" % (at, off - at))
+            fields.append("%s f%d;" % (ty, off))
+            at = off + sz
+        if not ok:
+            continue
+        for off, n in parts[1:]:
+            text = text.replace(decls[n][1] + "\n", "")
+            text = re.sub(r"\b%s\b" % n, "%s.f%d" % (root, off), text)
+        text = text.replace(decls[root][1], "    struct { %s } %s;" % (" ".join(fields), root))
+        text = re.sub(r"(?<![&\w])%s\b(?![._\w])" % root, root + ".f0", text)
+        text = text.replace("struct { %s } %s.f0;" % (" ".join(fields), root), "struct { %s } %s;" % (" ".join(fields), root))
+    return text
+
+
 def drop_unused_decls(text, va):
     """Locals declared and never referenced (cl /W3 warns C4101, refused at submit as Q11)."""
     m = re.search(r"^\S[^\n]* FUN_%x\([^\n]*\)\n\{\n" % va, text, re.M)
@@ -3396,12 +3509,23 @@ def variants(img, va, size):
             alts = alts + [dict(a, bytewebs=1) for a in [{}] + alts]   # byte-wide webs as unsigned char
     except Exception:
         pass
+    try:
+        if lf.byte_webs(2):
+            alts = alts + [dict(a, shortwebs=1) for a in [{}] + alts]   # 16-bit webs as unsigned short
+    except Exception:
+        pass
     if any(ZSTORE.match(x) for x in text.split("\n")):
         alts = alts + [dict(a, zeropair=1) for a in [{}] + alts]   # a literal qword 0 store as two int stores
     if re.search(r"^\s*v\d+ = \(__int64\)\(\(__int64\)\(a\d+\)\);$", text, re.M):
         alts.append({"pcopy": 1})                # a parameter copied at entry: passed itself (14 better / 16 worse)
+    if slot_structs(text) != text:
+        alts = alts + [dict(a, slotstruct=1) for a in [{}] + alts]   # a split home slot whose address is taken
+    if getattr(lf, "holes", False):            # a call whose argument registers have a hole: cut there
+        alts = alts + [dict(a, argtrim=1) for a in [{}] + alts]
     if dead_loads(text, va) != text:
         alts = alts + [dict(a, deadload=1) for a in [{}] + alts]   # a kept unused load as a volatile member read
+    if kept_null_joins(lf.ins) and null_join_accessors(text, va) != text:
+        alts = alts + [dict(a, nulljoin=1) for a in [{}] + alts]   # an unthreaded null-check join: ?: accessor
 
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
     # 4 readings in 7% of 590 the x64 game near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
@@ -3553,6 +3677,12 @@ def unit(img, va, size, opts=None):
         text = layout_elseswap(text, va)
     if lf.opts.get("deadload"):
         text = dead_loads(text, va)
+    if lf.opts.get("slotstruct"):
+        text = slot_structs(text)
+    if lf.opts.get("nulljoin"):
+        text = null_join_accessors(text, va)
+    if not lf.opts.get("nofnptr"):
+        text = global_fnptrs(text)
     # INT_MIN: `-2147483648` is unary minus on an unsigned literal (C4146, refused as Q11; +2^31 in an __int64)
     text = re.sub(r"(?<![\w.])-2147483648(?![\w.])", "(-2147483647 - 1)", text)
     text = drop_unused_decls(text, va)
@@ -3560,6 +3690,9 @@ def unit(img, va, size, opts=None):
         for n in lf.byte_webs():
             text = re.sub(r"^    (?:unsigned int|int|unsigned short) v%s;$" % n[1:], "    unsigned char v%s;" % n[1:],
                           text, flags=re.M)
+    if lf.opts.get("shortwebs"):
+        for n in lf.byte_webs(2):
+            text = re.sub(r"^    (?:unsigned int|int) v%s;$" % n[1:], "    unsigned short v%s;" % n[1:], text, flags=re.M)
     return text, lf
 
 
