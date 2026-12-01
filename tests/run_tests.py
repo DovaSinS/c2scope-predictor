@@ -3990,22 +3990,28 @@ else:
 
 def r1280_x64_tests():
     """R1280 on cl 17.00 x64 (rules_xref.md, opt.md 8.1 item 6): tests/data/rules/R1280_x64_join.cpp. The first null
-    test's `je` lands on the second test (the join kept) only in barrier_orig; the *_ours forms go straight to the exit.
-    GoptRedirectConstantCompareJump (GlobalOptimize, called from GoptConstantFoldCompareBlk) does it: once in
-    direct_ours, never in barrier_orig. Same instruction count either way (the barrier emits nothing)."""
+    test's `je` lands on the second test (the join kept) only in the *_orig forms; the *_ours forms go straight to the
+    exit. GoptRedirectConstantCompareJump (GlobalOptimize, called from GoptConstantFoldCompareBlk) does it: once in
+    direct_ours, never in the *_orig forms. Plain source keeps the join in two ways (no barrier): an inline accessor
+    as an arm of the `?:` (accessor_orig: the listing is barrier_orig's), and a smart pointer whose member is swapped
+    in only when it differs (swap_orig: the `new` result's null test lands on the constructor's test)."""
     asm = rule_compile("R1280_x64_join.cpp", "/GS-")
 
-    def first_je(f):
-        """(the instruction the first conditional jump after the +136 load lands on, the instruction count)."""
-        body = rule_proc(asm, "?%s@@" % f)
+    def parse(f):
+        """(instructions as (mnemonic, operands), label -> index) of function f's listing."""
         ins, labels = [], {}
-        for l in body.splitlines():
+        for l in rule_proc(asm, "?%s@@" % f).splitlines():
             m = re.match(r"^(\$\w+@\w+):", l)
             if m:
                 labels[m.group(1)] = len(ins)
-            m = re.match(r"^(?:  [0-9a-f]{5})?\t(?:[0-9a-f]{2} ?)+\t\s*(\w+)\t\s*(.*)$", l)
+            m = re.match(r"^(?:  [0-9a-f]{5})?\t(?:[0-9a-f]{2} ?)+\t\s*(\w+)\t?\s*(.*)$", l)
             if m:
                 ins.append((m.group(1), re.sub(r"\s+", " ", m.group(2).split(";")[0]).strip()))
+        return ins, labels
+
+    def first_je(f):
+        """(the instruction the first conditional jump after the +136 load lands on, the instruction count)."""
+        ins, labels = parse(f)
         k = next((j for j, x in enumerate(ins) if x[1].endswith("+136]")), None)
         if k is None:
             return None, len(ins)
@@ -4013,15 +4019,42 @@ def r1280_x64_tests():
         t = labels.get(je[1].replace("SHORT ", ""))
         return (ins[t][0] if t is not None and t < len(ins) else None), len(ins)
 
-    got = {f: first_je(f) for f in ("direct_ours", "if_ours", "copy_ours", "pred_barrier_ours", "barrier_orig")}
-    check("R1280 x64: the first `je` lands on the join's test only with the barrier in the join (barrier_orig)",
-          [got[f][0] == "test" for f in sorted(got)], [True, False, False, False, False])
-    check("R1280 x64: barrier_orig has direct_ours' instruction count (24)",
-          (got["barrier_orig"][1], got["direct_ours"][1]), (24, 24))
+    def kept_joins(f):
+        """The number of `test R, R; je L` whose L is the same `test R, R` again (a null-check join kept)."""
+        ins, labels = parse(f)
+        n = 0
+        for k in range(len(ins) - 1):
+            a, b = ins[k], ins[k + 1]
+            ops = a[1].split(", ")
+            t = labels.get(b[1].replace("SHORT ", "")) if a[0] == "test" and b[0] in ("je", "jne") else None
+            n += t is not None and len(ops) == 2 and ops[0] == ops[1] and t < len(ins) and ins[t] == a
+        return n, len(ins)
+
+    got = {f: first_je(f) for f in ("direct_ours", "if_ours", "copy_ours", "pred_barrier_ours", "barrier_orig",
+                                    "accessor_orig", "accessor_if_ours")}
+    check("R1280 x64: the first `je` lands on the join's test only with the barrier in the join (barrier_orig) or "
+          "an inline accessor as the `?:` arm (accessor_orig)",
+          [(f, got[f][0] == "test") for f in sorted(got)],
+          [("accessor_if_ours", False), ("accessor_orig", True), ("barrier_orig", True), ("copy_ours", False),
+           ("direct_ours", False), ("if_ours", False), ("pred_barrier_ours", False)])
+    check("R1280 x64: barrier_orig and accessor_orig have direct_ours' instruction count (24)",
+          (got["barrier_orig"][1], got["accessor_orig"][1], got["direct_ours"][1]), (24, 24, 24))
+    def code(f):
+        """f's instructions with jump labels replaced by the index of the instruction they mark."""
+        ins, labels = parse(f)
+        return [(m, re.sub(r"\$\w+@\w+", lambda x: "#%s" % labels.get(x.group(0)), o)) for m, o in ins]
+    check("R1280 x64: accessor_orig's code is barrier_orig's", code("accessor_orig") == code("barrier_orig") != [], True)
+    got = {f: kept_joins(f) for f in ("swap_orig", "swap_plain_ours", "swap_always_ours")}
+    check("R1280 x64: smart pointer swapped in only when it differs keeps the new-expression's join (swap_orig); one "
+          "variable (swap_plain_ours, same count) or an unconditional swap thread it",
+          [(f, got[f]) for f in sorted(got)],
+          [("swap_always_ours", (0, 25)), ("swap_orig", (1, 31)), ("swap_plain_ours", (0, 31))])
     redirect = "10162520"               # GoptRedirectConstantCompareJump in c2.dll 17.00.61030 (rebased with c2)
     n = [sum("GoptRedirectConstantCompareJump" in e for e in
-             rule_trace("R1280_x64_join.cpp", "?%s@@" % f, redirect, "/O2", "/GS-")) for f in ("direct_ours", "barrier_orig")]
-    check("R1280 x64: GoptRedirectConstantCompareJump threads direct_ours (1 call), not barrier_orig (0)", n, [1, 0])
+             rule_trace("R1280_x64_join.cpp", "?%s@@" % f, redirect, "/O2", "/GS-"))
+         for f in ("direct_ours", "barrier_orig", "accessor_orig", "swap_orig", "swap_plain_ours")]
+    check("R1280 x64: GoptRedirectConstantCompareJump threads direct_ours and swap_plain_ours (1 call each), not "
+          "barrier_orig, accessor_orig or swap_orig (0)", n, [1, 0, 0, 0, 1])
 
 
 if lacking("rules"):

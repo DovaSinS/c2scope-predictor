@@ -625,20 +625,46 @@ branch L`. **[C]** (`gstage.sh l1 lp10`.) See il_fg.md §5.1 and rule 8 there.
    compare on the assigned value, copy-propagates it and, when its leaves are the predecessor's own compare (`c` vs
    0), evaluates the outcome on each out-arc (`GoptIntCmpEval`) and moves that arc past the join
    (`GoptRedirectConstantCompareJump` 0x10162520): the first `je` lands on the exit, not on the second test. The arc is
-   already moved at `@FgDoEarlyLateFlowOptsOnce@4`, and no later flow pass threads a join the fold left (the barrier
-   form below keeps it to the end). Every plain spelling is threaded
-   (`if (c) o = c->obj;`, `?:` with 0 or with `c`, a second variable either way round, an inline helper, `else o =
+   already moved at `@FgDoEarlyLateFlowOptsOnce@4`, and no later pass threads a zero (`je`) arc the fold left (the
+   forms below keep it to the end). A later flow pass does thread a `jne` into a join that tests the same register:
+   in `Obj* o = p ? p : m->Get();` the known-non-null arc is moved in `@dop2_FinalFlowOpts@4` once `p` and `o` share
+   a register, with no redirect call **[C trace]**. These spellings are threaded
+   (`if (c) o = c->obj;`, `?:` with 0 or with `c`, a second variable either way round, `else o =
    c`, a goto, a do/while(0) break, a re-read of the member, `__assume`, a bool, `__int64` arithmetic, and the x86
-   lever, a copy in the join: copy propagation in the same pass removes it first). **What keeps the join:** a tuple
-   that is still the join's first instruction when the block is folded and emits nothing: a compiler barrier
+   lever, a copy in the join: copy propagation in the same pass removes it first). **What keeps the join:** anything
+   that is still the join's first instruction when the block is folded. Plain source does it two ways; in both the
+   join keeps a copy ahead of its compare at every `GoptConstantFoldCompareBlk` call of both GlobalOptimize passes,
+   and `GoptRedirectConstantCompareJump` is never called **[C trace + probe]**:
+   - *An inline accessor as an arm of the `?:`*: `Obj* o = c ? c->GetObj() : 0;` with `Obj* GetObj() const { return
+     obj; }` (also `!c ? 0 : c->GetObj()`, or an inline getter whose body is that `?:`). The inlined call leaves a
+     second definition of the `?:` temp in its arm (`t <- s5`, the call's result, before `t <- [c+16]`; dead), and
+     the temp is not merged into `o` as a plain arm's is: the join starts `o = t; cmp o, 0`. The code is the barrier
+     form's, byte for byte. The `if (c) o = c->GetObj();` form, an accessor that returns a local
+     (`T* r = obj; return r;`), an inline wrapper around an out-of-line call, and an accessor that only feeds the
+     condition (`GetChild() ? GetChild()->obj : 0`) are threaded. That the dead definition is what blocks the merge
+     is **[I]**.
+   - *A copy that stays live*: the tested variable is a copy of the value the first test checked, and it has a
+     second definition that reaches a later use, so copy propagation cannot remove the copy. The idiomatic case is
+     a ref-counting smart pointer built from `new` (`explicit Ref(T* x) : p(x) { if (p) p->IncRef(); }`) and
+     swapped into place only when it differs (`T* old = *out; if (old != t.p) { *out = t.p; t.p = old; }`, the
+     destructor releasing whatever `t` holds): `call new; test rax, rax; je J; <constructor stores>; J: test rax,
+     rax; je; lock inc`. One variable for both (`T* n = new T; if (n) n->IncRef(); ... n = old;`), an unconditional
+     swap, and a copy with no later conditional reassignment or no later use are threaded. The same applies to
+     the child-pointer shape (`Obj* j = o; if (j) ...; if (x) j = other; Use(j);`). **[M probe]**
+
+   Also a compiler barrier
    (`_ReadWriteBarrier()`, `_ReadBarrier()`, `_WriteBarrier()`, an OPINTRINSIC until encode) right before the second
-   test. Same instructions, the first `je` lands on the test. A barrier before the first test
+   test keeps the join: same instructions, the first `je` lands on the test. A barrier before the first test
    does not block it. The
    barrier can move the register choices (NColor priorities change by a few points, ncolor.md): in one retail
-   function it gave the join and swapped two callee-saved registers. **Under PGO-optimize** (TLS+0x1073c == 2) the
+   function it gave the join and swapped two callee-saved registers. On retail code the plain forms are the ones to
+   try first: the retail function that matched with the barrier matches with the accessor form too; the one whose
+   registers the barrier swapped keeps the non-null arc of a null parameter replaced by an out-of-line lookup
+   (`T* p = arg; if (!arg) { ...; p = Find(x); } if (p)`, with `arg` and `p` in different registers), which neither
+   plain form fits (open). **Under PGO-optimize** (TLS+0x1073c == 2) the
    fold also needs `PogoBranchStatusIsLive` (status 0 or 1) for the join's branch and for the predecessor's
    (0x102a1b53, 0x102a1bb1): a profile in which one of them is not live keeps every such join with no source change
-   at all; a retail image whose kept joins have no barrier in sight may be that **[C code, I which status means
+   at all **[C code, I which status means
    what]**. Pred-count cap 8 (TLS+0xdc50) **[C trace]**. **[C trace + probe tests/data/rules/R1280_x64_join.cpp]**
 
 ### 8.2 Invariant code motion (`GoptCodeMotionBlock` 10b504c0, `GoptInvariantCodeMotion` 10b51a60)
