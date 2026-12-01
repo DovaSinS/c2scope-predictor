@@ -238,6 +238,20 @@ gives the original's code exactly: size, inlined allocator, `test rax, rax` null
 dword at the block, the ctor loop inlined. Lifting it means rebuilding T (ctor from the loop body) and the class
 operator new[] from the allocation.
 
+## Kept unused loads, INT_MIN
+
+The original sometimes keeps a load nothing reads (`mov rax, qword ptr [rax]` on a pointer a call returned). The
+lifter writes it as a bare `(*(T*)(x));`, which cl drops. Variant `deadload` (offered when such a statement is not
+the vtable read of a virtual call through the same pointer on the next line) writes it as a read of a volatile
+member: `struct DeadLoad_T { volatile T v; };` and `((DeadLoad_T*)(x))->v;`. cl keeps that load, and the lint takes
+a volatile member where it refuses a volatile cast (Q1). The same variant takes a frame local that is only ever written (a kept `mov dword ptr
+[rsp + N], 0`: in the original, cl's own flag variable for temporaries built in one arm of a conditional) as a local
+of `struct Kept_T { volatile T v; };` whose member takes the stores. The vtable read of a virtual call is left alone
+when the call follows within three statements (an argument may be set up in between).
+
+`-2147483648` is unary minus applied to an unsigned literal in MSVC (C4146, refused as Q11, and +2^31 in an
+`__int64`); every lift writes INT_MIN as `(-2147483647 - 1)`.
+
 ## Layout readings, aligned vector globals
 
 - opts `layout`: `dupret` (a goto to a short tail ending in `return` becomes a copy of the tail: the source's early

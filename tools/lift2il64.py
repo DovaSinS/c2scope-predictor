@@ -3219,6 +3219,44 @@ def outparam_sizes(text, img):
 
 
 ZSTORE = re.compile(r"^(\s*)\*\(__int64\*\)\(\(char\*\)(.+?)( \+ (\d+))?\) = \(__int64\)\(\(__int64\)0\);$")
+DEADLOAD = re.compile(r"^(\s*)\(\*\(([\w ]+)\*\)\(\(char\*\)\((.+?)\)( \+ -?\d+)?\)\);$")
+
+
+def dead_loads(text, va):
+    """A load the original keeps although nothing reads it (`mov rax, qword ptr [rax]` after a call), which the lifter
+    writes as a bare `(*(T*)(x));` and cl drops: a read of a volatile member, `((DeadLoad_T*)(x))->v;` (lint takes
+    volatile members, not volatile casts). Not the vtable read before a virtual call through the same pointer, which
+    the call itself repeats."""
+    lines = text.split("\n")
+    kinds = set()
+    for k, ln in enumerate(lines):
+        m = DEADLOAD.match(ln)
+        if not m:
+            continue
+        nxt = "\n".join([x for x in lines[k + 1:] if x.strip()][:3])     # argument setup may come in between
+        if re.search(r"\(\(vc\d+\*\)\(%s\)\)->" % re.escape(m.group(3)), nxt):
+            continue
+        name = "DeadLoad_" + m.group(2).replace(" ", "_")
+        kinds.add((name, m.group(2)))
+        lines[k] = "%s((%s*)((char*)(%s)%s))->v;" % (m.group(1), name, m.group(3), m.group(4) or "")
+    # a frame local only ever written (`mov dword ptr [rsp + N], 0` kept: in the original, cl's own flag variable for
+    # conditionally built temporaries): a local whose volatile member takes the stores
+    body = "\n".join(lines)
+    for m in re.finditer(r"^    ([\w ]+) (v_lh\d+);$", body, re.M):
+        ty, name = m.group(1), m.group(2)
+        uses = re.findall(r"^(.*)\b%s\b(.*)$" % name, body, re.M)
+        if len(uses) > 1 and all(re.match(r"^\s*$", a) and re.match(r"^ = .*;$", b) for a, b in uses[1:]):
+            k = "Kept_" + ty.replace(" ", "_")
+            kinds.add((k, ty))
+            body = body.replace(m.group(0), "    %s %s;" % (k, name), 1)
+            body = re.sub(r"^(\s*)%s = " % name, r"\1%s.v = " % name, body, flags=re.M)
+    lines = body.split("\n")
+    if not kinds:
+        return text
+    text = "\n".join(lines)
+    m = re.search(r"^\S[^\n]* FUN_%x\(" % va, text, re.M)
+    decl = "".join("struct %s { volatile %s v; };\n" % k for k in sorted(kinds))
+    return text[:m.start()] + decl + "\n" + text[m.start():] if m else text
 
 
 def drop_unused_decls(text, va):
@@ -3362,6 +3400,8 @@ def variants(img, va, size):
         alts = alts + [dict(a, zeropair=1) for a in [{}] + alts]   # a literal qword 0 store as two int stores
     if re.search(r"^\s*v\d+ = \(__int64\)\(\(__int64\)\(a\d+\)\);$", text, re.M):
         alts.append({"pcopy": 1})                # a parameter copied at entry: passed itself (14 better / 16 worse)
+    if dead_loads(text, va) != text:
+        alts = alts + [dict(a, deadload=1) for a in [{}] + alts]   # a kept unused load as a volatile member read
 
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
     # 4 readings in 7% of 590 the x64 game near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
@@ -3511,6 +3551,10 @@ def unit(img, va, size, opts=None):
         text = layout_dupret(text, va)
     if lf.opts.get("layout") == "elseswap":
         text = layout_elseswap(text, va)
+    if lf.opts.get("deadload"):
+        text = dead_loads(text, va)
+    # INT_MIN: `-2147483648` is unary minus on an unsigned literal (C4146, refused as Q11; +2^31 in an __int64)
+    text = re.sub(r"(?<![\w.])-2147483648(?![\w.])", "(-2147483647 - 1)", text)
     text = drop_unused_decls(text, va)
     if lf.opts.get("bytewebs"):
         for n in lf.byte_webs():
