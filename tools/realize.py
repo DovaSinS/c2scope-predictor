@@ -3789,7 +3789,8 @@ class X64Ctx:
         d = self.N.run_delta(self.base.f, r.f)
         shape = adiff([self.rw._mask(x) for x in r.instrs], self.shape0)
         regs = adiff([tsweep._key(x) for x in r.instrs], self.keys0)
-        return dict(r=r, path=p, d=d, shape=shape, regs=regs, got=self.N.regs_of(r.f),
+        # temporaries renumber between compiles: the variant's are named as the base's of the same defining tuple
+        return dict(r=r, path=p, d=d, shape=shape, regs=regs, got=self.N.regs_as(self.base.f, r.f),
                     sc=(tsweep.rdiff(r.instrs, self.orig), tsweep.bdiff(r.instrs, self.orig)) if self.orig is not None else None)
 
 
@@ -3863,7 +3864,8 @@ def x64_inputs(c, m):
 def x64_show(c, tag, desc, m, verdict, also, pred):
     N = c.N
     got = m["got"]
-    chg = " ".join("%s:%s->%s" % (k, c.breg[k], got[k]) for k in c.breg if N.named(k) and k in got and got[k] != c.breg[k])
+    chg = " ".join("%s:%s->%s" % (k, c.breg[k], got[k]) for k in c.breg if (N.named(k) or N.is_temp(k)) and k in got
+                   and got[k] != c.breg[k])
     pm = N.predict(c.base.f, m["d"]["edits"]) if not m["d"]["blocks"] else \
         N.il_predict(m["r"].f) if m["r"].f.get("il_pre") else None
     okreq = None if pred is None else all(pred[k] == got.get(k, pred[k]) for k in pred if N.named(k))
@@ -3966,13 +3968,24 @@ def x64_pipeline(c, a):
         sys.exit("realize (x64): --from-ncol needs --want-regs v=reg,..")
     print("base: registers %s; wanted %s" % (" ".join("%s=%s" % kv for kv in c.breg.items() if N.named(kv[0])),
                                              " ".join("%s=%s" % kv for kv in want.items())))
+    # a compiler temporary (tN / sN) has no source edit of its own: say what decided its register and which
+    # candidates' edits would change it (ncolsim.explain); need() then searches those edits like any other
+    for k, v in want.items():
+        if N.is_temp(k):
+            if N._cand(c.base.f, k) is None:
+                sys.exit("realize (x64): no candidate %s in the base run (temporaries: %s)" % (
+                    k, " ".join(sorted(x for x in c.breg if N.is_temp(x)))))
+            print("## %s=%s: a compiler temporary (%s)" % (k, v, N.temp_sigs(c.base.f).get(k, "?").rsplit("#", 1)[0]))
+            for ln in N.explain(c.base.f, k, v):
+                print("  " + ln)
     # order answers (before: / index:, the lifetime index) first: a statement or declaration order realises them
     # code-neutrally and ncolsim predicts them exactly, while an appearance edit (+app / -app) had no code-neutral
     # construct in the lever benchmarks (docs/c2/ncolor.md 10.3); need() ranks by edit count alone
     answers = N.need(c.base.f, want, limit=8 * max(a.max_answers, 12))
     answers = sorted(answers, key=lambda x: sum(e[:5] in ("+app:", "-app:") for e in x[0]))[:a.max_answers]
     if not answers:
-        print("NOT FOUND: ncolsim has no appearance / order edit (singles, pairs) that gives the wanted registers")
+        print("NOT FOUND: ncolsim has no appearance / order edit (singles, pairs) that gives the wanted registers%s" % (
+            " (the temporaries' registers: see the levers above)" if any(N.is_temp(k) for k in want) else ""))
         return dict(answers=0, compiled=0, found=None, pred=(0, 0))
     for ed, got, side in answers:
         print("  answer: %-34s predicted %s%s" % (" ".join(ed), " ".join("%s=%s" % (k, got[k]) for k in want),

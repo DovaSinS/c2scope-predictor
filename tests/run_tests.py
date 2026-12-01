@@ -1520,6 +1520,59 @@ def ncol_levers_tests():
 NCOL_LEVERS = ((36, 36), (25, 25, 11))
 
 
+def ncol_temp_tests():
+    """A want on a compiler temporary (docs/c2/ncolor.md 10.5): the vtable temporary of a virtual call in
+    tests/data/ncol_temp/late.cpp takes rdx because obj's preference window on rax heads rax's window list; early.cpp
+    (the two declarations exchanged) gives hit the lower lifetime index, hides the window, and the temporary takes rax.
+    Offline from tests/data/ncol_temp/pick.json (both exports); under an x64 build also `realize --from-ncol
+    --want-regs tN=rax` on late.cpp against early.cpp's compile (FOUND: the declaration swap, bdiff 0)."""
+    import json, ncolsim as N
+    d = json.load(open(os.path.join(HERE, "tests", "data", "ncol_temp", "pick.json")))
+    late, early = d["functions"]
+    sig = lambda f: next((k for k, s in N.temp_sigs(f).items() if s.startswith("mov %:1008 <- [obj:")), None)
+    t = sig(late)
+    ex = "\n".join(N.explain(late, t, "rax"))
+    check("ncol temp: the vtable temporary found by its defining tuple in both runs; rdx in late, rax in early; "
+          "regs_as maps early's onto late's name",
+          (t is not None, N.regs_of(late).get(t), N.regs_of(early).get(sig(early)), N.regs_as(late, early).get(t)),
+          (True, "rdx", "rax", "rax"))
+    check("ncol temp: explain names obj's preference window on rax and the lever before:hit:obj",
+          (bool(re.search(r"rax\s+inside the preference window 0x[0-9a-f]+\.\.0x[0-9a-f]+ of obj", ex)),
+           "before:hit:obj" in ex), (True, True))
+    ans = [e for e, _g, _s in N.need(late, {t: "rax"})]
+    pr = N.predict(late, ["before:hit:obj"])
+    check("ncol temp: need answers before:hit:obj (the index orders rax's window list), and its prediction is early's "
+          "traced registers",
+          (["before:hit:obj"] in ans, pr[t], {k: v for k, v in pr.items() if N.named(k)} ==
+           {k: v for k, v in N.regs_of(early).items() if N.named(k)}), (True, "rax", True))
+    if not X64:
+        skip("realize --from-ncol on a temporary (1 check)", "x64 only")
+        return
+    import ncolsim, tsweep, c2trace
+    dd = tempfile.mkdtemp(prefix="rztemp_")
+    src = os.path.join(HERE, "tests", "data", "ncol_temp")
+    run = ncolsim.NRun(os.path.join(src, "early.cpp"), c2trace.func_decl("pick"), ["/O2", "/GS-"], os.path.join(dd, "o"))
+    lst = tsweep.listing_instrs(run.asm, run.func)
+    orig = os.path.join(dd, "pick.s")
+    with open(orig, "w") as fo:
+        for a_, (mn, ops) in zip(lst.addrs, tsweep.cs_text(lst)):
+            fo.write("+0x%x  %s  %s\n" % (a_, mn, ops))
+    base = ncolsim.NRun(os.path.join(src, "late.cpp"), c2trace.func_decl("pick"), ["/O2", "/GS-"], os.path.join(dd, "b"))
+    tb = sig(base.f)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "realize.py"), os.path.join(src, "late.cpp"),
+                        "--func", "pick", "--from-ncol", "--want-regs", "%s=rax" % tb, "--asm-vs", orig,
+                        "--max-compiles", "12", "--keep", os.path.join(dd, "k"), "--", "/O2", "/GS-"],
+                       capture_output=True, text=True, cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("realize --from-ncol x64, a temporary's want: explained (obj's window), answered before:hit:obj, realised by "
+          "the declaration swap with bdiff 0",
+          (bool(re.search(r"inside the preference window \S+ of obj", r.stdout)),
+           bool(re.search(r"^  answer: before:hit:obj\s+predicted %s=rax" % tb, r.stdout, re.M)),
+           bool(re.search(r"rdiff 0 bdiff 0 .*%s:rdx->rax.*\| swap " % tb, r.stdout)),
+           "FOUND (while realising answer 0, before:hit:obj): swap" in r.stdout), (True, True, True, True))
+
+
 def ncolsim_il_tests():
     """tools/ncolsim.py's trace-free inputs (docs/c2/ncolor.md 11): NColor's tuple numbering, blocks, appearances,
     ranges and zone depth computed from the IL of `c2ncol.py --export --il` (tests/data/ncol/il/*.json: c1, c2, sum)
@@ -2268,6 +2321,7 @@ odslots_tests()
 swdiff_tests()
 ncolsim_splitwhatif_tests()
 ncol_levers_tests()
+ncol_temp_tests()
 sched17_tests()
 sched17_predict_tests()
 sched17_atom_tests()

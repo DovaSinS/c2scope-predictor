@@ -873,6 +873,13 @@ helpersweep.py predict with ncolsim instead of rasim / c2regs: the edits are `+a
 `--from-ncol --want-regs`, rwsweep and helpersweep with `--want-regs`. The lever classes, the measured numbers and
 what is not covered are in docs/c2/ncolor.md section 10 (shared by the three tools).
 
+**A temporary as the want** (`--want-regs tN=REG`, 2026-12-01; ncolor.md 10.5): realize prints what decided the
+temporary's register (`ncolsim.explain`: per register of the walk, held by whom or inside whose preference window,
+and the levers), then searches need()'s edits as for a variable; variants are compared under the base's temporary
+names (`ncolsim.regs_as`: a temporary is matched by its defining tuple). need() proposes `before:A:B` for two
+lifetimes tied to one register with preference windows (the index orders that register's window list), and
+predict rebuilds the lists for index edits. tests/data/ncol_temp/late.cpp: FOUND by a declaration swap, bdiff 0.
+
 ### `pairs` and the pair search on x64 (2026-11-22)
 
 `realize.py pairs PROBES.cpp -- FLAGS` works on x64: one compile of the probe file with ncolsim's hooks (every

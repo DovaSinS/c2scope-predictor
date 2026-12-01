@@ -995,6 +995,63 @@ realises it with one instruction and is the diagnosis (the original references V
 - Offline test: `ncol_levers_tests` (tests/run_tests.py) replays the stores' fixture
   tests/data/ncol_levers/levers.json on any build.
 
+### 10.5 A compiler temporary as the want (2026-12-01)
+
+`--want-regs tN=REG` (realize `--from-ncol`, `ncolsim.py why`) for a temporary: no source edit names it, so the
+tools work through the candidates around it. What ncolsim does for one:
+
+- **identity across compiles** (`temp_sigs`, `regs_as`): temporaries renumber between compiles; a temporary is known
+  by its first defining tuple in the IL NColor numbered, with named candidates by their short names, other
+  temporaries masked and the temporary itself as `%` (`mov %:1008 <- [obj:1008+0]:1008 obj:1008`, then `#k` for the
+  k-th with that text). realize measures every variant with the base's temporary names (`regs_as`; a temporary with no
+  counterpart is `~tN` and never meets a want).
+- **what decided it** (`explain`, printed by realize before need()'s answers, and `ncolsim.py why EXPORT --func F tN
+  REG`): simulate from the traced start up to the temporary's pick, and per register of the order walk: not useable,
+  held by an earlier candidate (which, over which ranges), busy from the start (a call's clobbers, an argument or
+  return register), or inside another lifetime's preference window (whose); then the levers for the wanted register.
+- **the window-list lever** (`_pw_relist`, used by `predict` for `index:` / `before:` edits; need() now proposes
+  `before:A:B` also for two lifetimes tied to one register with windows, not only for equal priorities):
+  NColAddRegPrefRange links the windows of the lifetimes tied to a register in lifetime-index order, and a window
+  inserted before the list's head is off the walk (4.3, `il_prefwin_lists`). So the index decides more than ties:
+  the lifetime tied to R with the lowest index heads R's list, and every later-index window that begins before the
+  head's is hidden. The rebuilt lists are used only when the lists rebuilt from the run's own indices are the traced
+  ones.
+- `explain` also says where a lifetime's index comes from (`index_why`): its first reference in the IL before
+  NColSubsumption, and the lifetimes NColSubsumption merged into it (`il_subsume`). The survivor keeps its own
+  index: a variable whose early web was merged into a later web sorts late.
+
+**The case** (a decomp session's near-miss, a 113-byte accessor, cl 17.00 x64 /O2: a lookup call, a virtual "kind"
+call on its result, an inlined is-kind-of walk, `R = found ? O : R;` and one `return R;`, R initialised to 0 before
+an argument test): the original loads the vtable pointer into rax and takes `this` from O's callee-saved copy, ours
+loads it into rdx and takes `this` from rax (the vcall pair of the synthetic probe below, late against early). One
+temporary's register; everything else matched. explain: rax is inside the preference window of O (tied to rax by
+the lookup's result, its window from that copy to the vcall); the window is on rax's list because O has the lowest
+index of the lifetimes tied to rax. R, also tied to rax (its window at the return), would hide it with a lower index,
+and its first reference is the initialisation (index 3, O's is 4), but:
+
+1. the single `return R;` is reached from three paths (null argument, null lookup, the walk's end) and is
+   duplicated per path before NColor (written as two returns, one reached from two paths, it is not), so R is two
+   webs: `R$2` (the initial value, read by both null paths and the cmov) and `R$1` (after the cmov, read by one
+   return);
+2. NColSubsumption merges them at the copy `R$1 <- t` (t holding the cmov's value), and with two non-temporary
+   lifetimes of equal size the copy's destination survives: the merged lifetime has `R$1`'s index, 13;
+3. so O's window stays visible, rax is fallback B for the temporary, it takes rdx.
+
+`before:R:O` (or `index:R=3`) is predicted to give the original (all registers, as the lifter's two-return form
+traces). No source spelling realised it: with the one return the webs split as above; with the found path's return
+shared by the null-lookup path only (two returns), R stays one web (index 3, the temporary gets rax) but the
+null-argument path's own `return R;` reads the constant and becomes `xor eax, eax` where the original returns the
+callee-saved register that holds R. Thirty-odd spellings (early returns, gotos to one label, `do { } while (0)`,
+`if (found)`, `?: 0`, a one-member struct, casts, an inline select, a template cast, copies of O) give one of the
+two. Either the original reached NColor with another web structure (an LTCG build, or a construct not tried), or its
+source differs in a way these levers do not reach.
+
+Synthetic probe: tests/data/ncol_temp/late.cpp (`hit` declared after the lookup: `obj` heads rax's list, the vtable
+temporary takes rdx) and early.cpp (the declarations exchanged: rax). `realize --from-ncol --want-regs tN=rax` on
+late.cpp: explain names obj's window, need() answers `before:hit:obj`, the declaration swap realises it, bdiff 0
+against early.cpp's compile (2 compiles). `ncol_temp_tests` (tests/run_tests.py) replays the fixture
+tests/data/ncol_temp/pick.json on every build and runs realize under an x64 build table.
+
 ---------------------------------------------------------------------------------------------------
 
 ## 11. Trace-free inputs (ncolsim.py ilin / ilprio / ilsim, 2026-11-21)

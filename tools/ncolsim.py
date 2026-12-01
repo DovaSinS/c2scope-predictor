@@ -41,6 +41,12 @@ usage: ncolsim.py prio   EXPORT.json [EXPORT.json ..]      the priority formula 
                                                            order-walk choice: what the original's allocator does
                                                            to a per-call-interval constant)
 
+       ncolsim.py why EXPORT.json --func F NAME [REG] [EDIT..]  what decided candidate NAME's register (a compiler
+                                                           temporary too): per register of the walk, held by whom,
+                                                           whose preference window; with REG the levers (whose index
+                                                           or priority) and need()'s edits that give NAME=REG
+                                                           (docs/c2/ncolor.md 10.5)
+
 EXPORT.json: `tools/c2ncol.py SRC --export FILE -- FLAGS` (candidates with appearances and ranges, the liveness
 arrays, the initial availability lists of rax..r15).
 """
@@ -1721,12 +1727,13 @@ def buckets(cands):
     return out
 
 
-def simulate(f, prio_of=None, lists=None, prefs_of=None):
+def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
     """Allocate a function's integer single-range-set candidates with the model only: the order from the model's
     priorities within the traced buckets (ties by the traced position), each by preferences then the order walk,
     availability updated by the model's own choices. -> {candidate name: register or None}.
     lists ({name: 0..5}): the model's lists instead of the traced buckets (order_of); prefs_of(c, got): the region's
-    preference list computed from the registers given so far (il_prefs) instead of the traced one."""
+    preference list computed from the registers given so far (il_prefs) instead of the traced one.
+    watch ({'name': candidate}): filled with what the order walk saw for that candidate (av, pw, done, prefs: explain)."""
     st = f["state"]
     av = avail_of(st)
     pw = pw_init(f, st) if "pwlink" in walk_of(f) else \
@@ -1810,7 +1817,13 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None):
         if "loadedmem" in walk_of(f):
             _drop_loaded_mem(f, c)
         prefs = prefs_of(c, got) if prefs_of is not None else [regname(n) for n, _t in (c.get("prefs") or [[]])[0]]
+        if watch is not None and c["name"] == watch.get("name"):
+            watch.update(av={k: list(dict.__getitem__(av, k)) for k in dict.keys(av)}, prefs=list(prefs),
+                         pw={r_: list(v) for r_, v in (pw.items() if pw is not None else [])},
+                         done={k: [[g_, list(h_)] for g_, h_ in v] for k, v in done.items()})
         r, extra = pick(f, c, st, av, pw, prefs, extra, done=done)
+        if watch is not None and c["name"] == watch.get("name"):
+            watch["got"] = r
         cov = c.pop("_covered", None)
         cvp = c.pop("_covered_p", None)
         got[c["name"]] = r
@@ -2284,7 +2297,7 @@ def regs_of(f):
 
 def named(n):
     import re
-    return not re.match(r"[ts]\d+$", n) and n not in ("?", "-")
+    return not re.match(r"[ts]\d+$", n) and n not in ("?", "-") and not n.startswith("~")
 
 
 def apps_by_block(f):
@@ -2430,10 +2443,38 @@ def with_index(f, edits):
             cx, cy = _cand(g, x), _cand(g, y)
             if cx is not None and cy is not None and cx.get("index", 0) > cy.get("index", 0):
                 cx["index"], cy["index"] = cy["index"], cx["index"]
+    return _pw_relist(f, g)
+
+
+def _pw_key(cands):
+    return [(c.get("index", 0), c["tied"], tuple(c["prefwin"])) for c in cands
+            if c.get("tied") and c.get("prefwin") and c.get("apps")]
+
+
+def _pw_relist(f, g):
+    """g (f with edited lifetime indices) with the preference-window lists rebuilt in the edited index order
+    (il_prefwin_lists: NColAddRegPrefRange inserts the windows in index order, and a window inserted before a list's
+    head is off the walk). The index decides more than ties: a lower-index lifetime tied to register R whose window
+    begins later than another's becomes R's head and hides the other's window, so R is no longer a fallback for a
+    candidate inside that window (the vtable temporary of a virtual call: docs/c2/ncolor.md 10.5). Only when the
+    lists rebuilt from f's own indices are the traced ones; else g unchanged."""
+    st = f.get("state") or {}
+    tv = {int(r): [tuple(x) for x in v] for r, v in (st.get("prefwin") or {}).items() if v}
+    vis0, _h = il_prefwin_lists(_pw_key(f["cands"]))
+    if not tv or {r: v for r, v in vis0.items() if v} != tv:
+        return g
+    vis, _h = il_prefwin_lists(_pw_key(g["cands"]))
+    if vis == vis0:
+        return g
+    st2 = dict(g["state"])
+    st2["prefwin"] = {r: ([list(w) for w in vis.get(int(r), [])] if int(r) in vis or int(r) in tv else v)
+                      for r, v in st["prefwin"].items()}
+    g = dict(g)
+    g["state"] = st2
     return g
 
 
-def predict(f, edits):
+def predict(f, edits, watch=None):
     """{short name: register} the model gives after the edits: +app / -app / prio (whatif's priorities) and index /
     before (lifetime-index order, the tie-break), from the traced start of `f` (simulate)."""
     w = whatif_edits(edits)
@@ -2442,7 +2483,10 @@ def predict(f, edits):
     pm = edited_prio(g, w) if w else None
     if lp:
         pm = dict(pm or {}, **lp)
-    got = simulate(g, pm, lists)
+    if watch is not None and watch.get("name"):
+        watch["name"] = (_cand(g, watch["name"]) or {}).get("name", watch["name"])
+        watch["f"] = g
+    got = simulate(g, pm, lists, watch=watch)
     return {short(k): v for k, v in got.items()}
 
 
@@ -2490,12 +2534,15 @@ def need(f, want, maxn=4, pairs=True, limit=12):
                 singles.append(["+app:%s:%d:%d" % (v, b, n)])
                 if cnt.get(b, 0) >= n:
                     singles.append(["-app:%s:%d:%d" % (v, b, n)])
-    # equal priorities: the lifetime index decides (first reference earlier: a statement or declaration moved up)
+    # equal priorities: the lifetime index decides (first reference earlier: a statement or declaration moved up);
+    # two lifetimes tied to one register with preference windows: the index orders that register's window list
+    # (_pw_relist: which windows the order walk sees)
     for x in f["cands"]:
         for y in f["cands"]:
             vx, vy = short(x["name"]), short(y["name"])
-            if named(vx) and named(vy) and vx != vy and traced_prio(f, vx) == traced_prio(f, vy) and \
-                    x.get("index", 0) > y.get("index", 0):
+            tie = x.get("tied") and x.get("tied") == y.get("tied") and x.get("prefwin") and y.get("prefwin")
+            if named(vx) and named(vy) and vx != vy and (traced_prio(f, vx) == traced_prio(f, vy) or tie) and \
+                    x.get("index", 0) > y.get("index", 0) and ["before:%s:%s" % (vx, vy)] not in singles:
                 singles.append(["before:%s:%s" % (vx, vy)])
     out, near = [], []
 
@@ -2537,6 +2584,212 @@ def check_prediction(base_f, edits, run_f, names=None):
     bad = {k: (pred[k], got[k]) for k in keys if pred[k] != got[k]}
     want_hit = all(pred.get(k) == got.get(k) for k in (names or []))
     return want_hit, not bad, bad
+
+
+# ------------------------------------------------------------------ compiler temporaries as wants (ncolor.md 10.5)
+#
+# A temporary (tN / sN: no source variable) renumbers between compiles, and no source edit names it. A want on it is
+# met through the candidates around it: who holds the wanted register over its range, whose preference window covers
+# it, and what orders those (priorities, appearances, the lifetime index). temp_sigs / regs_as identify a temporary
+# across compiles by its defining tuple; explain says what decided its register and which edits would change it.
+
+import re as _re2
+_SIG_DROP = _re2.compile(r"@\d+|\$\d+")
+_SIG_TMP = _re2.compile(r"(?<![\w$])[ts]\d+(?![\w$])")
+
+
+def is_temp(name):
+    return bool(_re2.match(r"[ts]\d+$", short(name or "")))
+
+
+def temp_sigs(f):
+    """{temporary's short name: signature} from the IL NColor numbered (f['il']): its first definition (or, with
+    none, its first use) with the operation, the named candidates by their short names, other temporaries masked and
+    the temporary itself as `%`, then `#k` for the k-th temporary with that text. Stable across a source edit that
+    leaves the expression alone: what regs_as matches on."""
+    if not f.get("il"):
+        return {}
+    tups = il_parse(f["il"])
+    temps = [short(c["name"]) for c in f["cands"] if is_temp(c["name"])]
+    out, seen = {}, {}
+    for T in temps:
+        pat = _re2.compile(r"(?<![\w$])%s(?![\w$])" % _re2.escape(T))
+        hit = None
+        for side in ("dst", "src"):
+            for t in tups:
+                if t["kind"] == "I" and any(pat.search(_SIG_DROP.sub("", x).split(":")[0]) for x in t[side]
+                                            if not x.startswith("[")):
+                    norm = lambda x: _SIG_TMP.sub("T", pat.sub("%", _SIG_DROP.sub("", x)))
+                    hit = "%s%s %s <- %s" % ("" if side == "dst" else "use:", t["op"], " ".join(map(norm, t["dst"])),
+                                             " ".join(map(norm, t["src"])))
+                    break
+            if hit:
+                break
+        if hit is None:
+            continue
+        k = seen.get(hit, 0)
+        seen[hit] = k + 1
+        out[T] = "%s#%d" % (hit, k)
+    return out
+
+
+def regs_as(base_f, run_f):
+    """regs_of(run_f) with the run's temporaries renamed to the base's temporaries of the same signature (temp_sigs);
+    a temporary without a counterpart becomes `~tN`, so that a want on a base temporary never meets another one."""
+    got = regs_of(run_f)
+    sb, sr = temp_sigs(base_f), temp_sigs(run_f)
+    inv = {v: k for k, v in sb.items()}
+    out = {}
+    for k, v in got.items():
+        if is_temp(k):
+            k = inv.get(sr.get(k), "~" + k)
+        out[k] = v
+    return out
+
+
+def _sym_names(tups):
+    """{root SYM: the candidate's name} from the leaves of IL tuples."""
+    out = {}
+    for t in tups:
+        if t["kind"] != "I":
+            continue
+        for ops, rs in ((t["dst"], t.get("dstr") or []), (t["src"], t.get("srcr") or [])):
+            for x, r in zip(ops, rs):
+                if r is None or x.startswith("[") or r in out:
+                    continue
+                nm, _ph = _regleaf(x.split("=", 1)[1] if "=" in x.split(":")[0] else x)
+                if nm:
+                    out[r] = nm.split(":")[0]
+    return out
+
+
+def index_why(f, name):
+    """Why the candidate has its lifetime index: its first reference in the IL before NColSubsumption, and the
+    lifetimes NColSubsumption merged into it (il_subsume: the survivor keeps its own index, so a variable whose
+    earlier web was merged into a later one sorts late). -> text or None."""
+    c = _cand(f, name)
+    if c is None or not f.get("il_pre") or c.get("sym") is None:
+        return None
+    try:
+        pre = il_parse(f["il_pre"])
+        ix = il_index(pre)
+        alias, _l = il_subsume(pre, il_inputs(f, "il_pre"), index=ix)
+    except Exception:
+        return None
+    nm = _sym_names(pre)
+    sym = c["sym"]
+    first = next((t["n"] for t in pre if t["kind"] == "I" and sym in (t.get("dstr") or []) + (t.get("srcr") or [])), None)
+    merged = sorted((ix.get(q, 1 << 30), q) for q, s in alias.items() if s == sym and q != sym)
+    s = "%s: index %s, first referenced at tuple %s" % (short(name), c.get("index"), "%#x" % first if first else "?")
+    if merged:
+        s += "; NColSubsumption merged into it: %s" % ", ".join(
+            "%s (index %s)" % (nm.get(q, q), i if i < 1 << 30 else "-") for i, q in merged)
+        low = [i for i, _q in merged if i < (c.get("index") or 0)]
+        if low:
+            s += " -- the survivor keeps its own index %s, not the merged lifetimes' lowest %d" % (c.get("index"), min(low))
+    return s
+
+
+def explain(f, name, want=None, edits=()):
+    """What decided candidate `name`'s register in the model (simulate from the traced start, after `edits`), as
+    text lines: per register of the walk's order up to the chosen one (and the wanted one), why it was passed --
+    not useable, not available over the range (held by which earlier candidate, or busy from the start: a call's
+    clobbers, an argument or return register), inside another lifetime's preference window (whose) -- and, for the
+    wanted register, the edits that would clear it: for a window, a lower lifetime index for a lifetime tied to the
+    same register whose window begins later (it then heads the list and hides the window: `before:Y:X`); for a
+    holder, its priority (+app / -app) or index (before:)."""
+    w = dict(name=name)
+    try:
+        predict(f, list(edits), watch=w)
+    except SystemExit:
+        return ["%s: the model could not run these edits" % name]
+    g = w.get("f", f)
+    c = _cand(g, name)
+    if c is None or "av" not in w:
+        return ["%s: not processed by the model (not an integer single-region candidate)" % name]
+    st = g["state"]
+    av, pw, done = w["av"], w["pw"], w["done"]
+    lo, hi = c["ranges"][0]
+    u = useable(c)
+    owner = {}
+    for x in g["cands"]:
+        if x.get("tied") and x.get("prefwin"):
+            owner.setdefault((ALIAS.get(regname(x["tied"]), regname(x["tied"])), tuple(x["prefwin"])), []).append(x)
+    holders = {}
+    for x in g["cands"]:
+        for reg, rg in done.get(x.get("sym"), []):
+            holders.setdefault(reg, []).append((short(x["name"]), rg))
+    out = ["%s (tuples %#x..%#x, ranges %s, priority %s, index %s): the model gives %s%s" % (
+        short(name), c["first"], c["last"], " ".join("%#x..%#x" % tuple(r) for r in c["ranges"]), c.get("prio"),
+        c.get("index"), w.get("got"), "" if not w["prefs"] else " (preference list %s)" % " ".join(w["prefs"]))]
+    order = walk_args(c, st, pw)["order"]
+    tail = [want] if want and want in order else []
+    stop = order.index(w["got"]) if w.get("got") in order else len(order) - 1
+    levers = []
+    for r in order:
+        if order.index(r) > stop and r not in tail:
+            continue
+        n = NUM[r]
+        why = []
+        if u is not None and r not in u:
+            why.append("not useable")
+        elif n not in av or not covers([tuple(x) for x in av[n]], c["ranges"]):
+            hs = [(v, rg) for v, rg in holders.get(r, []) if any(a <= hi_ and lo_ <= b for a, b in rg
+                                                                for lo_, hi_ in c["ranges"])]
+            if hs:
+                why.append("held by " + ", ".join("%s over %s" % (v, " ".join("%#x..%#x" % tuple(q) for q in rg))
+                                                  for v, rg in hs))
+                for v, _rg in hs:
+                    levers.append((r, "holder", v))
+            else:
+                busy = _subtract([tuple(q) for q in c["ranges"]], [tuple(q) for q in av.get(n, [])])
+                why.append("busy from the start over %s (a call's clobbers, an argument or return register)" %
+                           " ".join("%#x..%#x" % tuple(q) for q in busy))
+        else:
+            ws = [tuple(q) for q in (pw or {}).get(n, []) if q[0] < hi and lo < q[1] and tuple(q) != tuple(c.get("prefwin") or ())]
+            if ws:
+                for q in ws:
+                    xs = owner.get((r, q), [])
+                    why.append("inside the preference window %#x..%#x of %s" % (q[0], q[1], ", ".join(
+                        short(x["name"]) for x in xs) or "?"))
+                    for x in xs:
+                        levers.append((r, "window", x))
+            elif r == w.get("got"):
+                why.append("taken")
+            else:
+                gap = free_since([tuple(q) for q in av[n]], lo)
+                why.append("free, but only %s tuples before the range (a later register with a longer gap won)" % gap)
+        out.append("  %-4s %s" % (r, "; ".join(why)))
+    if want and want != w.get("got"):
+        for r, kind, x in levers:
+            if r != want:
+                continue
+            if kind == "window":
+                q = tuple(x["prefwin"])
+                ys = [y for y in g["cands"] if y is not x and y.get("tied") == x.get("tied") and y.get("prefwin")
+                      and y["prefwin"][0] >= q[0] and y.get("index", 0) > x.get("index", 0)]
+                ys.sort(key=lambda y: (not named(short(y["name"])), y.get("index", 0)))
+                out.append("  lever: %s's window on %s is on the list the order walk reads (NColAddRegPrefRange links "
+                           "the windows of the lifetimes tied to %s in lifetime-index order; one inserted before the "
+                           "list's head is off the walk). %s" % (
+                               short(x["name"]), r, r,
+                               "Hidden when one of %s, tied to %s with a window beginning later, has a lower index "
+                               "than %s (%s)." % (
+                                   ", ".join(short(y["name"]) + ("" if named(short(y["name"])) else " (a temporary)")
+                                             for y in ys), r, short(x["name"]),
+                                   " / ".join("before:%s:%s" % (short(y["name"]), short(x["name"])) for y in ys))
+                               if ys else "No lifetime tied to %s with a later window has a higher index." % r))
+                for y in ys:
+                    iw = index_why(g, y["name"])
+                    if iw:
+                        out.append("    " + iw)
+                iw = index_why(g, x["name"])
+                if iw:
+                    out.append("    " + iw)
+            else:
+                out.append("  lever: %s holds %s over the range: processed before %s (priority / index), or its "
+                           "range moved (+app / -app / before:)" % (x, r, short(name)))
+    return out
 
 
 # ------------------------------------------------------------------ trace-free inputs (docs/c2/ncolor.md 11)
@@ -5023,6 +5276,22 @@ def main(argv):
         i = argv.index("--walk")
         WALK = tuple(x for x in argv[i + 1].split(",") if x)
         del argv[i:i + 2]
+    if argv[0] == "why":
+        i = argv.index("--func")
+        func = argv[i + 1]
+        rest = argv[1:i] + argv[i + 2:]
+        fs = [f for f in load([x for x in rest if x.endswith(".json")]) if func in (f["func"] or "")]
+        if not fs:
+            sys.exit("why: no function %s" % func)
+        args = [x for x in rest if not x.endswith(".json")]
+        name, reg = args[0], (ALIAS.get(args[1], args[1]) if len(args) > 1 and ":" not in args[1] else None)
+        eds = [x for x in args[1:] if ":" in x]
+        print("\n".join(explain(fs[0], name, reg, eds)))
+        if reg:
+            for ed, got, side in need(fs[0], {short(name): reg}):
+                print("answer: %-30s %s=%s%s" % (" ".join(ed), short(name), got.get(short(name)),
+                                                 ("  side: " + " ".join("%s %s->%s" % x for x in side)) if side else ""))
+        return 0
     if argv[0] == "whatif":
         i = argv.index("--func")
         func = argv[i + 1]
