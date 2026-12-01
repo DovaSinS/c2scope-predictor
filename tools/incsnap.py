@@ -3,11 +3,11 @@
 the headers as they were when it started, not the live tree's (Mount & Blade: stream.h edited during a 22-minute
 rwsweep made every later variant fail to compile).
 
-  snap = incsnap.Snapshot(tu_path, cl, dest, text=None)
+  snap = incsnap.Snapshot(tu_path, cl, incsnap.new_dest("tool_inc_"), text=None)   # under work/incsnap (SNAPDIR)
   open(variant, "w").write(snap.text(variant_text))      # `#include "/abs/live/path"` -> the snapshot's copy
   c2trace.run_trace(variant, hooks, snap.cl, ...)         # /I dirs (and /FI files) -> the snapshot's copies
 
-The closure is found the way the remote compile client finds what to ship (tools/remote/c2s_client.py scan): from
+The closure is found the way the remote compile client finds what to ship: from
 the unit (its text as the tool will compile it), every `#include` / `#import` line whatever the conditionals
 (a superset), a quoted name next to the includer and then its includers, then the /I dirs in order, then msvc.py's
 project INCLUDE dir (src/include); a name found in none of them is the toolchain's (work/toolchain, left alone). The
@@ -23,6 +23,29 @@ INC = re.compile(r'^[ \t]*#[ \t]*(?:include|import)[ \t]*([<"])([^>"\r\n]+)[>"]'
 ABSINC = re.compile(r'^([ \t]*#[ \t]*(?:include|import)[ \t]*")(/[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+)(")', re.M)   # /abs or C:\abs
 TOOLDIRS = (os.path.join(ROOT, "work", "toolchain") + os.sep,)
 SYSDIRS = [os.path.join(ROOT, "src", "include")]
+
+
+# Where snapshots go: not the system temp folder. Under wine every header lookup in a snapshot resolves the path's
+# components, and macOS's $TMPDIR holds tens of thousands of entries: a traced compile of a Mount & Blade unit (244
+# headers) took 133 s from a snapshot there and 5 s from the live tree (2026-11-30, 65,162 entries in $TMPDIR).
+SNAPDIR = os.environ.get("INCSNAP_DIR") or os.path.join(ROOT, "work", "incsnap")
+STALE_SECS = 2 * 86400
+
+
+def new_dest(prefix):
+    """A fresh, empty snapshot folder under SNAPDIR (a small folder: lookups stay fast). Snapshots older than two
+    days there (a run that was killed before its atexit cleanup) are removed first."""
+    import tempfile, time
+    os.makedirs(SNAPDIR, exist_ok=True)
+    now = time.time()
+    for n in os.listdir(SNAPDIR):
+        q = os.path.join(SNAPDIR, n)
+        try:
+            if now - os.path.getmtime(q) > STALE_SECS:
+                shutil.rmtree(q, ignore_errors=True)
+        except OSError:
+            pass
+    return tempfile.mkdtemp(prefix=prefix, dir=SNAPDIR)
 
 
 def _idir(a):
@@ -124,6 +147,16 @@ class Snapshot:
         """A unit's text with each `#include "/abs/path"` of a snapshotted file pointed at its copy."""
         def sub(m):
             to = self.map.get(os.path.normpath(m.group(2)))
+            return m.group(0) if to is None else m.group(1) + to + m.group(3)
+        return ABSINC.sub(sub, t)
+
+    def live(self, t):
+        """The inverse of text(): each `#include` of a snapshot copy pointed back at the live file (a variant kept
+        for a reader, or compiled again after the run, when the snapshot is gone)."""
+        back = {os.path.normpath(v): k for k, v in self.map.items()}
+
+        def sub(m):
+            to = back.get(os.path.normpath(m.group(2)))
             return m.group(0) if to is None else m.group(1) + to + m.group(3)
         return ABSINC.sub(sub, t)
 

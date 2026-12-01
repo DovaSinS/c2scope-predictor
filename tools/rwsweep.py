@@ -2,10 +2,17 @@
 """Search mechanical source rewrites of one function for ones that move registers without changing the code.
 
 usage: rwsweep.py <tu.cpp> --func DECORATED [--asm-vs ORIG.s] [--want 'A>B'] [--pass K] [--families a,b,...] [--vars v,w]
-                  [--jobs 8] [--max-combo 2] [--verify 8] [--limit N] [--list] [-- <cl args>]
+                  [--jobs 8] [--max-combo 2] [--verify 8] [--limit N] [--list] [--cheap auto|full|pch|trim|pch+trim]
+                  [--budget SEC] [-- <cl args>]
 
 Every compile of a run reads a snapshot of the unit's headers taken at its start (tools/incsnap.py), so the tree may
 be edited while it runs.
+
+Big units (docs/c2/tracer.md "Big units"): the variants compile through the cheapest unit that reproduces the full
+unit's bytes for the unmodified target (--cheap auto, tools/cheapunit.py: a precompiled header of the unchanged text
+before the target, the definitions it does not reach removed); --budget stops starting variants at a deadline (also
+twice what the measured compile time predicts) and reports what was measured; a body the unit does not define (a
+template member from a header) is reported as `not rewritable here: body in <header>` before any compile.
 
 helpersweep covers one rule (reference bindings in inline helpers of EH functions). This tool is the general
 form: it does not know which rewrite will work, it enumerates every site of several rewrite families in the
@@ -79,12 +86,12 @@ FOUND (docs/c2/ncolor.md 10).
 Output: every variant that changed something, best first; then combinations of the code-neutral ones that
 helped (gaps add up, as in helpersweep), compiled and reported. Variants stay in work/rwsweep/<tu>-<dirhash>/.
 """
-import argparse, difflib, itertools, os, re, shutil, sys
+import argparse, difflib, itertools, os, re, shutil, sys, time
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import ROOT
-import c2trace, c2regs, tsweep, helpersweep, ncolsim
+import c2trace, c2regs, tsweep, helpersweep, ncolsim, cheapunit
 
 PRELUDE = ("template<class HsT> __forceinline HsT& hs_bind(HsT& x) { HsT& r = x; return r; }\n"
            "template<class HsT> __forceinline HsT hs_id(HsT x) { return x; }\n"
@@ -1261,7 +1268,9 @@ def adiff(a, b):
 
 class Run:
     def __init__(self, src, func, cl, work, keep=False):
+        t0 = time.time()
         _, _, _, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=os.path.join(work, "r"), quiet=True)
+        self.secs = time.time() - t0
         fns = c2regs.parse(log, func)
         asm = os.path.join(work, "r", os.path.splitext(os.path.basename(src))[0] + ".asm")
         if not fns and "error" in out:
@@ -1274,6 +1283,7 @@ class Run:
         self.instrs = tsweep.listing_instrs(asm, func)
         self.shape = [_mask(x) for x in self.instrs]
         self.keys = [tsweep._key(x) for x in self.instrs]
+        self.code = cheapunit.code_bytes(asm, func)    # (offset, bytes, mnemonic): what a cheap unit must reproduce
         if not keep:
             shutil.rmtree(os.path.join(work, "r"), ignore_errors=True)
 
@@ -1510,6 +1520,75 @@ def main_x64(a, cl, text, raw, variants, tfunc, nthis):
     return res
 
 
+MIN_VARIANTS_FOR_UNIT = 4     # fewer variants than this: the trial compiles would cost more than they save
+
+
+def pick_unit(a, text, fn, variants, base, g0, A, Bn, build, cl, out, UNIT):
+    """Choose how the variants compile (cheapunit.py): each candidate unit compiles the unmodified function, and the
+    fastest one whose code bytes, instruction keys (and --want gap) are the full unit's is used, if it is clearly
+    faster (0.8 x the full unit's time). Prints one line per candidate and the choice."""
+    if a.cheap == "full" or (a.cheap == "auto" and len(variants) < MIN_VARIANTS_FOR_UNIT):
+        print("unit: full (%.1f s per compile)" % base.secs, flush=True)
+        return
+    eds = [e for v in variants for e in v[2]]
+    lo = min([fn[4]] + [e[0] for e in eds])
+    hi = max([fn[3]] + [e[1] for e in eds])
+    lo = max([p for p in cheapunit.file_scope_points(text) if p <= lo] or [0])
+    cands = cheapunit.candidates(text, prelude_for(text), lo, hi, fn[4])
+    if a.cheap != "auto":
+        cands = [u for u in cands if u.kind == a.cheap]
+        if not cands:
+            print("unit: full (no %s unit for this function)" % a.cheap, flush=True)
+            return
+    base_text = apply(text, [])
+
+    def trial(u):
+        tag = "unit_" + u.kind.replace("+", "_")
+        try:
+            if u.pch_at is not None:
+                build_pch(u, os.path.join(out, tag), cl)
+            r = build(tag, base_text, unit=u)
+        except (Exception, SystemExit) as e:
+            u.why = "failed: " + " ".join(str(e).split())[-200:]
+            return u
+        u.secs = r.secs
+        if r.code != base.code or r.keys != base.keys:
+            u.why = "DIFFERENT code (%d instructions against %d; first change at %s)" % (
+                len(r.code), len(base.code), next(("%x" % x[0] for x, y in zip(r.code, base.code) if x != y),
+                                                  "the end"))
+        elif A and r.gap(A, Bn, a.k) != g0:
+            u.why = "same code, another --want gap (%s against %s)" % (r.gap(A, Bn, a.k), g0)
+        return u
+
+    with ThreadPoolExecutor(max(1, min(a.jobs, len(cands)))) as ex:
+        res = list(ex.map(trial, cands))
+    for u in res:
+        print("unit trial: %-8s %s" % (u.kind, u.why or "same bytes, %.1f s per compile" % u.secs), flush=True)
+    ok = sorted((u for u in res if not u.why), key=lambda u: u.secs)
+    if ok and (a.cheap != "auto" or ok[0].secs < 0.8 * base.secs):
+        UNIT[0] = ok[0]
+        print("unit: %s: reproduces the full unit's %d instructions byte for byte, %.1f s per compile against %.1f s "
+              "for the full unit" % (ok[0].describe(), len(base.code), ok[0].secs, base.secs), flush=True)
+    else:
+        print("unit: full (%.1f s per compile; %s)" % (base.secs, "no cheaper unit reproduces its bytes" if not ok else
+              "the cheapest, %s at %.1f s, is not clearly faster" % (ok[0].kind, ok[0].secs)), flush=True)
+
+
+def build_pch(u, d, cl):
+    """Compile the unit's text before its pch point into a precompiled header (/Yc at `#pragma hdrstop`), with the
+    traced toolchain the variants compile with; u.pch is set to it."""
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "pch.cpp")
+    open(src, "w").write(u.pch_source())
+    u.pch = os.path.join(d, "unit.pch")
+    if os.path.exists(u.pch):
+        os.remove(u.pch)
+    rc, out = c2trace.run_tool(["/nologo", "/c", "/O2"] + cl + ["/Yc", "/Fp" + u.pch] + cheapunit.ZM +
+                               ["/Fo" + os.path.join(d, "pch.obj"), src])
+    if rc or not os.path.exists(u.pch):
+        raise RuntimeError("the precompiled header did not build (rc %d): %s" % (rc, tsweep.cl_errors(out)))
+
+
 def main():
     argv = sys.argv[1:]
     cl = []
@@ -1532,19 +1611,33 @@ def main():
     ap.add_argument("--all", action="store_true", help="also print variants that changed nothing")
     ap.add_argument("--want-regs", help="x64 (NColor): v=reg,..: the registers wanted; combinations are ranked by "
                     "whether ncolsim predicts them")
+    ap.add_argument("--cheap", default="auto", help="how variants compile: auto (the fastest unit that reproduces the "
+                    "full unit's bytes for the target, measured on the baseline), full, pch, trim, pch+trim "
+                    "(tools/cheapunit.py)")
+    ap.add_argument("--budget", type=float, help="seconds from the start: no variant is started after this (nor "
+                    "after twice the time the measured compiles predict); what was measured is reported, with how far "
+                    "it got")
     a = ap.parse_args(argv)
+    T0 = time.time()
     A, Bn = a.want.split(">") if a.want else (None, None)
     text = open(a.tu).read()
     hdr = os.path.dirname(os.path.abspath(a.tu))
     text = re.sub(r'#include "([^"/][^"]*)"', lambda m: '#include "%s"' % os.path.join(hdr, m.group(1))
                   if os.path.exists(os.path.join(hdr, m.group(1))) else m.group(0), text)
+    # a body the unit does not have (a template's member instantiated from a header, an inline member of a class
+    # in a header) cannot be rewritten here: say where it is before the snapshot and any compile
+    if not cheapunit.defined_in_unit(text, c2trace.func_decl(a.func)):
+        where, what = cheapunit.body_location(a.tu, text, a.func, cl)
+        sys.exit("not rewritable here: body in %s (%s); the unit defines no %s" % (
+            where or "no header found", what, a.func) if where else "not rewritable here: %s; definition of %s not "
+            "found in the TU" % (what, a.func))
     # every variant compiles against the headers as they are now: the unit's include closure is copied to a temp
     # folder and the unit's includes and the /I dirs point there (an edit of the tree during a run broke every
     # later variant: Mount & Blade, stream.h during a 22-minute run)
     snap = None
     if not a.list:
         import atexit, incsnap, tempfile
-        snap = incsnap.Snapshot(a.tu, cl, tempfile.mkdtemp(prefix="rwsweep_inc_"), text=text)
+        snap = incsnap.Snapshot(a.tu, cl, incsnap.new_dest("rwsweep_inc_"), text=text)
         atexit.register(shutil.rmtree, snap.dest, True)
         text, cl = snap.text(text), snap.cl
     a.func = c2trace.func_decl(a.func)         # Class::method or method@Class -> ?method@Class@ (any namespace)
@@ -1588,12 +1681,21 @@ def main():
     os.makedirs(out)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
 
-    def build(tag, src_text, keep=False):
+    UNIT = [None]           # the cheap unit in use (cheapunit.Unit), None: the full unit
+
+    def build(tag, src_text, keep=False, unit=False):
+        """Compile one variant (apply()'s text) through the unit in use (or `unit`). <tag>.cpp is the variant as a
+        whole with the live include paths (what converge compiles again and a reader diffs); the compiled text is
+        <tag>.unit.cpp: the snapshot's paths, and the cheap unit's form when one is in use."""
         d = os.path.join(out, tag)
         os.makedirs(d, exist_ok=True)
         p = os.path.join(d, tag + ".cpp")
-        open(p, "w").write(src_text)
-        return Run(p, tfunc, cl, d, keep)
+        open(p, "w").write(snap.live(src_text))
+        u = UNIT[0] if unit is False else unit
+        ctext = u.make(src_text) if u else None
+        q = os.path.join(d, tag + ".unit.cpp")
+        open(q, "w").write(src_text if ctext is None else ctext)
+        return Run(q, tfunc, cl + (u.cl() if ctext is not None else []), d, keep)
 
     def rd(r):          # tsweep's own scores, so every tool reports the same baseline
         return None if orig is None else tsweep.regdiff(r.instrs, orig)
@@ -1604,16 +1706,21 @@ def main():
     def rv(r):
         return None if orig is None else tsweep.rdiff(r.instrs, orig)
 
-    base0 = build("orig", prelude_for(raw) + raw)
-    if prelude_for(raw):
+    # the baseline compiles (full units) side by side: the source as given with the helper prelude, without it (the
+    # prelude check), and with `this->` added when that changed the text
+    with ThreadPoolExecutor(max(1, min(a.jobs, 3))) as ex:
+        f0 = ex.submit(build, "orig", prelude_for(raw) + raw, text == raw)
+        fr = ex.submit(build, "raw", raw) if prelude_for(raw) else None
+        fb = ex.submit(build, "base", apply(text, []), True) if text != raw else None
+        base0 = f0.result()
+        raw0 = fr.result() if fr else None
+        base = fb.result() if fb else base0
+    if raw0 is not None and raw0.keys != base0.keys:
         # the helper templates are declarations before the function: on 13.10 their count alone has been seen to flip
         # a scheduling tie (Mount & Blade 0x4b9110, 2 vs 5 declarations); every variant carries them, so say so
-        raw0 = build("raw", raw)
-        if raw0.keys != base0.keys:
-            print("WARNING: the helper prelude alone changes the code (%s); variants are measured against the "
-                  "baseline with it" % ("bdiff %d -> %d" % (bd(raw0), bd(base0)) if orig is not None else "regs"),
-                  flush=True)
-    base = build("base", apply(text, []), keep=True)
+        print("WARNING: the helper prelude alone changes the code (%s); variants are measured against the "
+              "baseline with it" % ("bdiff %d -> %d" % (bd(raw0), bd(base0)) if orig is not None else "regs"),
+              flush=True)
     g0 = base.gap(A, Bn, a.k) if A else None
     print("baseline: %d instructions%s%s%s" % (
         len(base.instrs), "" if orig is None else ", rdiff %d, bdiff %d, regdiff %d" % (rv(base), bd(base), rd(base)),
@@ -1621,9 +1728,38 @@ def main():
                                                            helpersweep.prio_at(base.snap, Bn, a.k)),
         "" if not nthis else "; %d member calls given `this->` (%s)" % (
             nthis, "no change" if base.keys == base0.keys else "CODE CHANGED by that alone")), flush=True)
+    full_secs = base.secs
+    pick_unit(a, text, fn, variants, base, g0, A, Bn, build, cl, out, UNIT)
+    per = UNIT[0].secs if UNIT[0] else full_secs
+    est = len(variants) * per / max(1, a.jobs)
+    deadline = None
+    if a.budget is not None:
+        # the cap, and twice what the measured compile time predicts for the variants and the combinations to verify
+        # (a load spike or a hung compile cuts the run off instead of eating the whole budget)
+        scaled = time.time() + 2 * (est + a.verify * per) + 60
+        deadline = min(T0 + a.budget, scaled)
+    print("estimate: %d variants x %.1f s / %d jobs = ~%d s%s" % (
+        len(variants), per, a.jobs, est, "" if deadline is None else "; deadline in %d s (budget %d s from the start, "
+        "or twice the estimate)" % (deadline - time.time(), a.budget)), flush=True)
+
+    prog = dict(done=0, failed=0, t=time.time(), cut=0)
+    t_meas = time.time()
 
     def measure(i):
         fam, desc, edits = variants[i]
+        if deadline is not None and time.time() > deadline:
+            prog["cut"] += 1
+            return i, None, "cut off"
+        r = _measure(i, fam, desc, edits)
+        prog["done"] += 1
+        prog["failed"] += r[1] is None
+        if len(variants) >= 8 and (prog["done"] % max(1, len(variants) // 10) == 0 or time.time() - prog["t"] > 60):
+            prog["t"] = time.time()
+            print("progress: %d/%d variants measured (%d failed) in %d s" % (
+                prog["done"], len(variants), prog["failed"], time.time() - t_meas), flush=True)
+        return r
+
+    def _measure(i, fam, desc, edits):
         for attempt in (0, 1):
             try:
                 return i, build("v%04d" % i, apply(text, edits)), None
@@ -1636,8 +1772,15 @@ def main():
     with ThreadPoolExecutor(a.jobs) as ex:
         res = list(ex.map(measure, range(len(variants))))
     rows, failed = [], 0
+    if prog["cut"]:
+        print("CUT OFF: the deadline passed after %d of %d variants (%d s measuring, %d s in all); %d not measured "
+              "(the rest of the families' order: v%04d onwards)" % (
+                  len(variants) - prog["cut"], len(variants), time.time() - t_meas, time.time() - T0, prog["cut"],
+                  min(i for i, r, err in res if err == "cut off")), flush=True)
     for i, r, err in res:
         if r is None:
+            if err == "cut off":
+                continue
             failed += 1
             if a.all:
                 print("  v%04d failed: %s | %s" % (i, variants[i][1], err))
@@ -1670,6 +1813,10 @@ def main():
                 print("  v%04d %s: bdiff 0 against the original (MATCH candidate: check the bytes)" % (
                     r["i"], variants[r["i"]][1]))
     for pred, n, ids in combos[:a.verify]:
+        if deadline is not None and time.time() > deadline:
+            print("CUT OFF: the deadline passed before the combinations (%d left unverified)" % (
+                len(combos[:a.verify]) - combos[:a.verify].index((pred, n, ids))), flush=True)
+            break
         tag = "c_" + "_".join("%04d" % i for i in ids)
         try:
             r = build(tag, apply(text, [e for i in ids for e in variants[i][2]]), keep=True)

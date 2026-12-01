@@ -1485,7 +1485,7 @@ class Miner:
         # self.flags keep the live paths, so the database keys do not change (an edit of the tree during a run broke
         # every later variant: Mount & Blade, stream.h)
         import atexit, incsnap, tempfile
-        self.snap = incsnap.Snapshot(a.src, cl, tempfile.mkdtemp(prefix="effectmine_inc_"), text=self.text)
+        self.snap = incsnap.Snapshot(a.src, cl, incsnap.new_dest("effectmine_inc_"), text=self.text)
         atexit.register(shutil.rmtree, self.snap.dest, True)
         self.cl = self.snap.cl
         os.makedirs(TEXTS, exist_ok=True)

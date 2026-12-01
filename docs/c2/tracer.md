@@ -1653,6 +1653,58 @@ helper and dead use before Color **[C for this function]**; a rewrite has to cha
 real use to move a priority here. The match came from outside the function: the second callee's body (frontend.md,
 "Applied to 0x00a89680"). rwsweep's value there was closing off the caller's body quickly. A negative result takes about five minutes per 500 variants.
 
+#### Big units: the cheap unit, the deadline, bodies the unit lacks (2026-11-30)
+
+The include snapshot (`tools/incsnap.py`) lives under `work/incsnap/` (`INCSNAP_DIR`), not in `$TMPDIR`: under wine
+each header lookup in the snapshot resolves the path's components, and with 65,162 entries in macOS's `$TMPDIR` a
+traced compile of Mount & Blade's game_state_load.cpp took 133 s from the snapshot against 5 s from the live tree. That,
+not the size of the unit, was most of the "10-20 s per compile" (more under load) that timed out converge's mb1 run.
+
+A variant differs from the unit only in the target's body (and, for `byval`, a helper just before it), so rwsweep
+does not have to compile the whole unit each time (`tools/cheapunit.py`; `--cheap auto|full|pch|trim|pch+trim`):
+
+- `pch`: the unchanged text before the target is compiled once into a precompiled header (`#pragma hdrstop` at the
+  last file-scope point before the definition, `/Yc`, `/Zm400`); each variant compiles with `/Yu` and parses only the
+  target and what follows. Most of a Mount & Blade compile is the front end reading 200+ headers.
+- `trim`: the file-scope definitions the target does not reach by name are removed (closed over the kept bodies;
+  constructors and destructors through their class name; operators always kept), before and after it.
+
+Neither is trusted. With `auto` (the default, from 4 variants on) every candidate compiles the unmodified function
+first, and a candidate is used only when its code bytes and instruction keys (and the `--want` gap) are the full
+unit's, and it is clearly faster (under 0.8 x the full unit's measured time). Lines: `unit trial: KIND same bytes,
+S s per compile` or `DIFFERENT code (...; first change at OFFSET)`, then `unit: KIND ...` or `unit: full (...)`.
+A compile server cannot take `/Yu` (c2s_client refuses `/Y*`), so a pch unit compiles locally; with the server up
+the full unit is usually the faster one and `auto` keeps it. Each variant directory keeps `vNNNN.cpp` (the whole
+variant, include paths pointing at the live tree: what converge compiles again and a reader diffs) and
+`vNNNN.unit.cpp` (what was compiled: snapshot paths, the cheap form).
+
+`--budget SEC`: no variant starts after SEC seconds from the start, nor after twice what the measured compile time
+predicts (`estimate: N variants x S s / J jobs`) plus the verified combinations; what was measured is still
+reported, after `CUT OFF: the deadline passed after M of N variants (...)`. `progress: M/N variants measured` lines
+come every tenth of the variants or every minute.
+
+Measured on Mount & Blade (cl 13.10.3052, local wine, `--jobs 4`, a loaded machine), 0x51db70's `alias` stage (50
+variants): 1703 s before (snapshot in `$TMPDIR`), 246 s with the snapshot moved (full unit, 11-13 s per compile),
+40 s with `pch+trim` (0.8 s per compile), the same table each time. The first 12 of converge's 73 rows: all 11
+rewritable ones chose `pch+trim` (0.7-2.8 s per compile against 5-20 s for the full unit), and every trial
+reproduced the full unit's bytes; `trim` alone saves almost nothing (13.6 s against 11.4 s): the cost is the headers.
+
+A function whose body the unit does not have (a class template's member instantiated from a header, an inline
+member of a header's class) stops before the snapshot and any compile: `not rewritable here: body in <header>
+(template class hash_map (the member operator[] is inside the class body))` (Mount & Blade 0x4d92c0).
+
+### converge: the rewrite search over a corpus
+
+`tools/converge.py run CORPUS --from RUNDIR [--classes ...] [--jobs J] [--timeout S] [--cheap ...] [--tag T]` runs
+rwsweep in stages (alias first, then the wider families when a stage moved something closer) over the DIFF rows of an
+lbench `--task src` run and verifies every bdiff-0 variant under the CI rule (lbench.score); a match is written to
+`work/converge/<corpus>/<tag>/<va>.cpp` and `.diff`, never into the project's tree. Per row: a function the unit does
+not define is `SKIP` with rwsweep's `not rewritable here: ...` reason, found without a compile; `--timeout` (default
+1800) caps the row, each stage gets the rest as rwsweep's `--budget`, and the process is killed only when it overruns
+that by more than three of its compiles; stage 1's chosen unit is passed to the later stages (`--cheap KIND`: one
+baseline check, no trials). rwsweep's `unit:`, `estimate:`, `progress:` and `CUT OFF` lines are relayed as they come;
+results.jsonl records `unit`, `compile_s` and `cut` (how far a cut-off stage got).
+
 Shell note: pass cl flags literally (`-- /TP /MT /GS /EHsc /Gy`). In zsh an unquoted `$F` holding several flags
 is one argument, cl then compiles with other settings, and the traces silently describe a different compile.
 

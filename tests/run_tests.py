@@ -3101,6 +3101,96 @@ def glob_any(pat):
 incsnap_tests()
 
 
+def cheapunit_tests():
+    """tools/cheapunit.py: rwsweep / converge compile each variant through a cheaper unit (a precompiled header of
+    the unchanged text before the target, the definitions the target does not reach removed), only after the cheap
+    unit reproduced the full unit's bytes for the unmodified target; a body the unit does not define (a template
+    member instantiated from a header: Mount & Blade 0x4d92c0, hash_map::operator[]) is reported up front.
+    tests/data/cheapunit: target() calls helper(); unrelated(), after_unused() and uses_box() are not reached."""
+    import cheapunit, rwsweep, types, converge, incsnap
+    nd = incsnap.new_dest("t_inc_")
+    check("incsnap: snapshots go under work/incsnap, not $TMPDIR (65k entries there: 133 s against 5 s per compile)",
+          (os.path.dirname(nd) == incsnap.SNAPDIR, os.path.isdir(nd)), (True, True))
+    os.rmdir(nd)
+    tu = os.path.join(HERE, "tests", "data", "cheapunit", "unit.cpp")
+    text = open(tu).read()
+    fn = rwsweep.body_of(text, "target")
+    lo = max(p for p in cheapunit.file_scope_points(text) if p <= fn[4])
+    us = {u.kind: u for u in cheapunit.candidates(text, "", lo, fn[3], fn[4])}
+    names = lambda u: sorted(re.search(r"(\w+)\s*\(", text[s:e]).group(1) for s, e in u.cut)
+    check("cheapunit: candidates pch+trim, pch, trim; trim drops the unreached definitions, keeps helper()",
+          (sorted(us), names(us["trim"]), "helper" in us["trim"].make(text)),
+          (["pch", "pch+trim", "trim"], ["after_unused", "unrelated", "uses_box"], True))
+    v = text.replace("int z = helper(x) + y;", "int z; z = helper(x) + y;")
+    pu = us["pch"]
+    check("cheapunit: a variant inside the span keeps its edit; `#pragma hdrstop` just before the target; an edit "
+          "outside the span gives no cheap unit",
+          ("int z; z = helper(x) + y;" in pu.make(v), pu.make(v).index("#pragma hdrstop") < pu.make(v).index("int target"),
+           pu.make(text.replace("k * 7", "k * 8"))), (True, True, None))
+
+    # the baseline check: a cheap unit is used only when it reproduces the full unit's bytes (stub compiles)
+    def run(code, secs):
+        return types.SimpleNamespace(code=code, keys=[c[2] for c in code], secs=secs, gap=lambda *x: None)
+    full = run([(0, "8b44", "mov"), (4, "c3", "ret")], 10.0)
+    outs = {"unit_pch_trim": run([(0, "8b44", "mov"), (4, "c2", "ret")], 1.0),     # cheaper, but other bytes
+            "unit_pch": run(list(full.code), 2.0), "unit_trim": run(list(full.code), 9.0)}
+    a = types.SimpleNamespace(cheap="auto", jobs=1, k=2)
+    variants = [("split", "x", [(fn[2] + 3, fn[2] + 4, " ")])] * 5
+    U = [None]
+    saved = rwsweep.build_pch
+    rwsweep.build_pch = lambda u, d, cl: setattr(u, "pch", os.path.join(d, "unit.pch"))
+    try:
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rwsweep.pick_unit(a, text, fn, variants, full, None, None, None,
+                              lambda tag, t, keep=False, unit=False: outs[tag], [], tempfile.mkdtemp(), U)
+        o = buf.getvalue()
+        U2 = [None]
+        outs["unit_pch"] = run(list(full.code), 9.5)          # same bytes, not clearly faster than the full unit
+        with contextlib.redirect_stdout(io.StringIO()):
+            rwsweep.pick_unit(a, text, fn, variants, full, None, None, None,
+                              lambda tag, t, keep=False, unit=False: outs[tag], [], tempfile.mkdtemp(), U2)
+    finally:
+        rwsweep.build_pch = saved
+    check("cheapunit: the baseline check refuses a unit whose bytes differ, takes the fastest that reproduces them, "
+          "and keeps the full unit when none is clearly faster",
+          (U[0] and U[0].kind, bool(re.search(r"unit trial: pch\+trim DIFFERENT code .* first change at 4", o)), U2[0]),
+          ("pch", True, None))
+
+    # template member: reported without a compile, by rwsweep and by converge
+    sym = "?get@?$Box@H@@QBEHXZ"
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "rwsweep.py"), tu, "--func", sym, "--families",
+                        "alias", "--", "/TP"], capture_output=True, text=True, cwd=HERE)
+    why = converge.not_rewritable(dict(src=tu, sym=sym, flags="/O2 /TP"))
+    check("cheapunit: a template member from a header: `not rewritable here: body in tmpl.h`, before any compile",
+          (bool(re.search(r"not rewritable here: body in \S*tests/data/cheapunit/tmpl\.h \(template class Box",
+                          r.stdout + r.stderr)), "include snapshot" in r.stdout, why and why.startswith(
+                              "not rewritable here: body in ") and why.split()[5].endswith("tmpl.h")),
+          (True, False, True))
+    # a real compile: the cheap units reproduce the full unit's bytes and every variant compiles through the chosen one
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "rwsweep.py"), tu, "--func", "target",
+                        "--families", "split,swap", "--jobs", "2", "--verify", "0", "--cheap", "pch+trim", "--", "/TP"],
+                       capture_output=True, text=True, cwd=HERE)
+    o = r.stdout + r.stderr
+    if VERBOSE:
+        print(o[-3000:])
+    m = re.search(r"^(\d+) measured, (\d+) failed to compile", o, re.M)
+    check("cheapunit: rwsweep --cheap pch+trim: the precompiled header builds, the baseline is reproduced, every variant "
+          "compiles", (bool(re.search(r"^unit: pch\+trim .*reproduces the full unit's \d+ instructions", o, re.M)),
+                       m and int(m.group(1)) >= 4, m and m.group(2)), (True, True, "0"))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "rwsweep.py"), tu, "--func", "target",
+                        "--families", "split,swap", "--jobs", "1", "--verify", "0", "--cheap", "full", "--budget", "1",
+                        "--", "/TP"], capture_output=True, text=True, cwd=HERE)
+    o = r.stdout + r.stderr
+    check("rwsweep --budget: past the deadline no variant starts; the cut-off is reported with how far it got",
+          (bool(re.search(r"^CUT OFF: the deadline passed after 0 of \d+ variants", o, re.M)),
+           bool(re.search(r"^0 measured, 0 failed to compile", o, re.M))), (True, True))
+
+
+cheapunit_tests()
+
+
 def untraced_tests():
     """Temps with no Color pop and no RegAssign pick (Mount & Blade 0x529c30 t437, 0x43c9c0 t385/t386, 0x524420 t814),
     commutative two-address votes in regmap (0x524420 t728), and a closed stdout (rasim / c2trace | head)."""
