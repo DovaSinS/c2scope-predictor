@@ -329,6 +329,65 @@ as two tests (an inline accessor pair brings the shape closer but not the regist
 iterator` tail call in a destructor (needs the class rebuilt); `cmp eax, [m2]` where the lift gives
 `cmp [m1], eax` (the operand order of an `==` whose operands are both loads).
 
+## Near-miss causes, third pass
+
+The same sample again, its constant, load and compare groups split once more (zero kept in a register or stored as
+an immediate, a fresh `xor` or a copy of the zero register, a load the original repeats, `test` or `cmp`). Rules
+(always on; each has an opt that turns it off):
+- an int compare result (`Lifter.setcc_wide`, a rule; opts `nosetwide`): `xor eax, eax; cmp ..; sete al`, a setcc
+  whose register's one reaching def is a 32-bit `xor` of itself, is cl's int-wide result (`int r = a == b;`, a
+  function returning int). The bare `sete al` is a byte result, and the byte return rule no longer counts this form.
+  The compare's register operand that holds the zero (`cmp qword ptr [rbx], rax`) is cl's own late substitution of
+  the literal 0 (immcand.md 7.3). Read as a byte, the function returned `unsigned char` and cl wrote
+  `cmp qword ptr [rbx], 0; setne al`.
+- a word immediate store (`Lifter.word_pair`, a rule; opts `nowordpair`): `mov word ptr [m], 1` is two byte stores,
+  `*(unsigned char*)m = 1; *(unsigned char*)(m + 1) = 0;`. cl 17.00 never stores a 16-bit immediate (immcand.md
+  7.1: a length-changing prefix; it loads the value into a register and stores that), so the original's is two
+  adjacent byte stores it combined. Not for a named frame slot (a home slot or a scalar local, where the halves
+  would become two variables).
+- a byte result's own web (`Lifter.byte_keep`, a rule when the function returns a byte; opts `nobytesplit`):
+  `mov al, 1` / `xor al, al` / setcc keep the rest of the register, so their read of it joined every value rax held
+  before (a pointer loaded into rax, a call's result) to the result's web, and the pointer was declared with it.
+  When every use of the byte is an 8-bit read or the ret of the byte result, the partial write starts a web of its
+  own (the pointer and the call results get their own types and variables).
+- the byte result takes a call's result (`Lifter.byte_ret`, opts `noretzero`): a call whose result reaches a ret
+  only on the zero arm of its own test (`call f; test rax, rax; je R`, R returning rax unchanged: cl reusing the
+  known 0 for `return false`), or whose result is otherwise read only as al (`test al, al`: a bool callee, the
+  function's `return f(x);`), no longer stops the byte reading. A recursive call is no longer declared ahead of
+  the definition (the two return types disagreed once the result was a byte).
+- a 16-bit result (opts `noretword`): the byte rule for `xor ax, ax` / `mov ax, word ptr [m]`, the function returns
+  `unsigned short`.
+
+Variant:
+- `framelea` (offered when it changes the text): the frame object takes an address-taken slot above the accessed
+  ones. A slot only lea'd (its address passed to a callee, never read or written here) above the last slot the code
+  reads or writes becomes a field of the same object, not a local of its own; as two locals cl may order the slots
+  and size the frame differently. As a rule it lost on 3 of the 14 functions it changes.
+
+On the 360 (every variant, the best kept): matches 7 -> 7, edits 3577 -> 3522, 12 closer and none further. By rule:
+the int compare result and the word pair together 1 (10 -> 5), the word pair 2 more (16 -> 10, 20 -> 19), the byte
+result's own web 2 (11 -> 2, 11 -> 6), the call result in a byte return 4 (17 -> 7, 13 -> 8, 11 -> 3, 19 -> 18),
+`framelea` 3 (1 or 2 edits each); outside the sample `framelea` matched a function that passes the address of one
+field to a callee and of the object to another. The 16-bit result changed one function and no edit.
+
+Looked at and not fixed:
+- a kept null test after a hash-table lookup (`cmp [rax], key; je F` .. `F: test rax, rax; je miss`, 4 functions 2
+  edits off): every arc into F has the pointer tested non-null, and cl drops the test in the lift for every form
+  tried (an inline find returning the entry, `found = 0` on the miss arcs, `?:` with an inline accessor, a
+  `_ReadWriteBarrier()` before the test, a volatile read). The barrier not keeping it says the test is removed by
+  the dominating compares, not by the join threading of opt.md 8.1.
+- a ring buffer's previous slot, `(i + N - 1) & (N - 1)` over an array of 24-byte entries: cl folds every spelling
+  tried to `dec; and` (plus / minus 1, `% N`, a 64-bit index, int / unsigned, `!`, `1 - (i & 1)`, `(i & 1) ^ 1`
+  gives `not`) where the original keeps `inc` / `add 0x1ff` and an `lea` of the array offset.
+- a release through a ref-count at the end of a function as a tail jump (`add rsp; jmp [rax + 8]`) when the
+  counted pointer is an address-taken local: a struct with an inline destructor gives the code exactly but a
+  `call`; a block-scoped local, the pointer as an unused fourth parameter, a member function returning the
+  pointer through a hidden slot do not get the jump either (cl 17.00 makes no tail call while the local's address
+  has escaped; without the local a void virtual call is tail-called).
+- `mov ecx, [m]; and ecx, 2; je` where cl writes `test byte ptr [m], 2` for every `&` / bitfield / bool form tried
+  (a volatile read gives `test al, 2`); `xor ecx, ecx; cmp eax, ecx; sete cl` where cl writes `test eax, eax` for
+  every `== 0` / `!` form and flag set tried (the function is not 16-aligned: perhaps not cl 17.00 C++).
+
 ## Layout readings, aligned vector globals
 
 - opts `layout`: `dupret` (a goto to a short tail ending in `return` becomes a copy of the tail: the source's early

@@ -454,6 +454,10 @@ class Lifter:
                 for d in ds:
                     find(d)
                 continue
+            if isinstance(k, int) and self.byte_keep(k, r):
+                for d in ds:
+                    find(d)
+                continue
             ds = sorted(ds, key=str)
             find(ds[0])
             for d in ds[1:]:
@@ -483,6 +487,43 @@ class Lifter:
                 n += 1
                 names[root] = "t%d" % (1000 + n)
         self.names = names
+
+    def byte_keep(self, k, r):
+        """The read of r at k is only the partial write's "rest of the register" (`mov al, 1`, `xor al, al`, setcc)
+        and nothing reads the rest afterwards: every use of the byte is an 8-bit register read or the ret of a byte
+        result. The bytes are the source's bool / unsigned char, a value of its own; read as a merge, every value
+        rax held before (a pointer, a call's result) joined the result's web and was typed with it."""
+        if self.opts.get("nobytesplit") or not getattr(self, "ret_byte", False):
+            return False
+        i = self.ins[k]
+        o = i.operands
+        if not o or o[0].type != X.X86_OP_REG or o[0].size != 1 or canon(self.md.reg_name(o[0].reg)) != r or \
+                self.md.reg_name(o[0].reg).endswith("h"):
+            return False
+        m = i.mnemonic
+        if not (m.startswith("set") or m == "mov" and o[1].type == X.X86_OP_IMM or
+                m == "xor" and o[1].type == X.X86_OP_REG and o[1].reg == o[0].reg):
+            return False
+        B8 = {"al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} | {"r%db" % n for n in range(8, 16)}
+        uses = [k2 for (k2, r2), ds in self.reach_defs.items() if r2 == r and (k, r) in ds]
+        if not uses:
+            return False
+        for k2 in uses:
+            if not isinstance(k2, int):
+                return False
+            j = self.ins[k2]
+            if self.is_ret(j):
+                if r != "rax":
+                    return False
+                continue
+            rd = [x for x in j.operands if x.type == X.X86_OP_REG and canon(self.md.reg_name(x.reg)) == r]
+            mem = [x for x in j.operands if x.type == X.X86_OP_MEM and
+                   r in (canon(self.md.reg_name(x.mem.base)) if x.mem.base else None,
+                         canon(self.md.reg_name(x.mem.index)) if x.mem.index else None)]
+            if mem or not rd or any(self.md.reg_name(x.reg) not in B8 for x in rd) or \
+                    j.mnemonic == "call" or self.is_tailjmp(j):
+                return False
+        return True
 
     def var_read(self, k, r):
         if self.opts.get("zeroconst") and isinstance(k, int) and self.zero_reg(k, r):
@@ -689,7 +730,10 @@ class Lifter:
             for p in range((lo - 8) // 8, 4):
                 self.spilled.discard(p)
         if self.opts.get("frame") != "wide":
-            top = max([fo + n for fo, n in acc if fo >= lo] + [lo + 8])
+            top = max([fo + n for fo, n in acc if fo >= lo] + [lo + 8] +
+                      # an address-taken slot above the accessed ones (only callees touch it): the same object's
+                      # field (two locals, cl may order and size the frame differently)
+                      ([fo + 8 for fo in leas if fo < hi] if self.opts.get("framelea") else []))
             hi = min(lo + ((top - lo + 7) // 8) * 8, hi)
         self.frame_region = (lo, hi)
         self.lines.append("F frame %d" % (hi - lo))
@@ -924,7 +968,7 @@ class Lifter:
             i = self.ins[d[0]]
             op = i.operands[0] if i.operands else None
             if op is not None and op.type == X.X86_OP_REG and canon(self.md.reg_name(op.reg)) == r:
-                ws.add(RTY.get(op.size, "1008"))
+                ws.add("2004" if i.mnemonic.startswith("set") and self.setcc_wide(d[0]) else RTY.get(op.size, "1008"))
             else:
                 ws.add("1008")
         if ws == {"2004"} or ws == {"1004"}:
@@ -1763,11 +1807,16 @@ class Lifter:
             for k in rets:
                 self.real_maybe.add((k, self.ret_reg))
         self.ret_byte = self.ret_reg == "rax" and not self.opts.get("retwide") and self.byte_ret(rets)
+        self.ret_word = self.ret_reg == "rax" and not self.opts.get("retwide") and not self.ret_byte and \
+            not self.opts.get("noretword") and self.byte_ret(rets, 2)
 
-    def byte_ret(self, rets):
+    def byte_ret(self, rets, width=1):
         """A byte result (bool / unsigned char): some ret's rax is written as al alone (`mov al, 1`, `xor al, al`,
         setcc) and every other one is that or a zero-extension of a byte (`movzx eax, bl`: cl's return of a bool
-        variable). A 32-bit return of the same values would be `mov eax, 1` / `xor eax, eax`."""
+        variable). A 32-bit return of the same values would be `mov eax, 1` / `xor eax, eax`. width=2: the same for
+        a 16-bit result (`xor ax, ax`, `mov ax, word ptr [m]`: unsigned short). A call's result that reaches a ret
+        only on the zero arm of its own test (`call f; test rax, rax; je R`, R returning rax as it is) is cl reusing
+        the known 0 for the `return 0` of either."""
         kinds = set()
         for k in rets:
             for d in self.reach_defs.get((k, "rax"), set()):
@@ -1775,15 +1824,57 @@ class Lifter:
                     return False
                 i = self.ins[d[0]]
                 ops = i.operands
+                if i.mnemonic == "call" and not self.opts.get("noretzero") and \
+                        (self.zero_arm(d[0], k) or width == 1 and self.byte_uses(d[0])):
+                    continue
                 if not ops or ops[0].type != X.X86_OP_REG or canon(self.md.reg_name(ops[0].reg)) != "rax":
                     return False
-                if ops[0].size == 1:
+                if ops[0].size == width and not (i.mnemonic.startswith("set") and self.setcc_wide(d[0])):
                     kinds.add("b")
-                elif i.mnemonic == "movzx" and len(ops) == 2 and ops[1].size == 1:
+                elif i.mnemonic == "movzx" and len(ops) == 2 and ops[1].size == width:
                     kinds.add("z")
                 else:
                     return False
         return "b" in kinds
+
+    def byte_uses(self, kc):
+        """The result of the call at kc is read, and only as al (`test al, al`) or at a ret: a bool callee."""
+        B8 = {"al"}
+        n = 0
+        for (k2, r2), ds in self.reach_defs.items():
+            if r2 != "rax" or (kc, "rax") not in ds or not isinstance(k2, int):
+                continue
+            j = self.ins[k2]
+            if self.is_ret(j):
+                continue
+            rd = [x for x in j.operands if x.type == X.X86_OP_REG and canon(self.md.reg_name(x.reg)) == "rax"]
+            if not rd or any(self.md.reg_name(x.reg) not in B8 for x in rd) or j.mnemonic == "call" or \
+                    any(x.type == X.X86_OP_MEM for x in j.operands):
+                return False
+            n += 1
+        return n > 0
+
+    def zero_arm(self, kc, kr):
+        """The ret at kr is reached from the call at kc only through `test rax, rax` / `test eax, eax` and a je to
+        the ret's block (rax is 0 there)."""
+        b = next((b for b in self.bl if kr in b), None)
+        if b is None or any(self.ins[j].mnemonic != "mov" and "rax" in self.acc[j][1] for j in b if j < kr):
+            return False
+        t = self.ins[b[0]].address
+        jes = [j for j, i in enumerate(self.ins) if i.mnemonic == "je" and i.operands and
+               i.operands[0].type == X.X86_OP_IMM and i.operands[0].imm == t]
+        if not jes:
+            return False
+        for j in jes:
+            tz = self.ins[j - 1] if j else None
+            if tz is None or tz.mnemonic != "test" or tz.op_str not in ("rax, rax", "eax, eax"):
+                return False
+            if (kc, "rax") not in self.reach_defs.get((j - 1, "rax"), set()):
+                return False
+        # no other way in: the block before does not fall through into it
+        if b[0] and not (self.ins[b[0] - 1].mnemonic == "jmp" or self.is_ret(self.ins[b[0] - 1]) or b[0] - 1 in jes):
+            return False
+        return True
 
     def rv_copies(self):
         """`t1999 = <def>` after the IL of every instruction whose rax value reaches a ret (retvar)."""
@@ -1823,7 +1914,7 @@ class Lifter:
             if not o or o[0].type != X.X86_OP_REG or canon(self.md.reg_name(o[0].reg)) != r:
                 return False
             if o[0].size == width:
-                return True
+                return not (width == 1 and i.mnemonic.startswith("set") and self.setcc_wide(k))
             if width == 1 and i.mnemonic == "xor" and len(o) == 2 and o[1].type == X.X86_OP_REG and \
                     o[1].reg == o[0].reg:
                 return "zero"            # `xor edi, edi`: cl's 0 arm of a bool built from || / && (mov dil, 1)
@@ -1898,6 +1989,47 @@ class Lifter:
                 (nx is None or nx.mnemonic not in ("je", "jne", "ja", "jb", "jae", "jbe")):
             return None
         return "%s:2004" % self.var_read(k, r), "%d:1004" % (ops[1].imm & 0xFF)
+
+    def setcc_wide(self, k):
+        """`xor eax, eax; cmp ..; sete al`: a setcc whose register's one reaching def is a 32-bit `xor` of itself
+        (placed before the compare, which it would clobber otherwise) is cl's int-wide compare result (`int r = a ==
+        b;`, a function returning int). A byte result is the bare `sete al`. The compare's operand that reads the
+        zero register is cl's own substitution of the literal 0 (docs/c2/immcand.md 7.3)."""
+        if self.opts.get("nosetwide"):
+            return False
+        o = self.ins[k].operands
+        if not o or o[0].type != X.X86_OP_REG or o[0].size != 1 or self.md.reg_name(o[0].reg).endswith("h"):
+            return False
+        r = canon(self.md.reg_name(o[0].reg))
+        ds = self.reach_defs.get((k, r), set())
+        if len(ds) != 1:
+            return False
+        d = next(iter(ds))[0]
+        if not isinstance(d, int):
+            return False
+        z = self.ins[d]
+        return z.mnemonic == "xor" and len(z.operands) == 2 and z.operands[0].type == X.X86_OP_REG and \
+            z.operands[0].size == 4 and z.operands[1].type == X.X86_OP_REG and z.operands[0].reg == z.operands[1].reg
+
+    def word_pair(self, k, op, v):
+        """`mov word ptr [m], imm16` as two byte stores [(dst, value)]: cl 17.00 never stores a 16-bit immediate
+        (a length-changing prefix; it loads the value into a register, docs/c2/immcand.md 7.1), so the original's
+        word immediate is two adjacent byte stores it combined. None for a named frame slot (a home slot or a
+        scalar local: split, the halves would be two variables)."""
+        t = self.opnd(k, op, "2001")
+        base, ty = t.rsplit(":", 1)
+        if base.startswith("[") and base.endswith("]"):
+            terms = base[1:-1].split("+")
+            if re.fullmatch(r"-?\d+", terms[-1]) and len(terms) > 1:
+                hi = "[%s]" % "+".join(terms[:-1] + ["%d" % (int(terms[-1]) + 1)])
+            else:
+                hi = "[%s+1]" % base[1:-1]
+        else:
+            g = re.fullmatch(r"\?g_([0-9a-f]+)@@3HA", base)
+            if not g:
+                return None
+            hi = "?g_%x@@3HA" % (int(g.group(1), 16) + 1)
+        return [(t, v & 0xFF), ("%s:2001" % hi, v >> 8)]
 
     def zero_reg(self, k, r):
         """Register r at k holds 0: its one reaching def is `xor r, r` (any width)."""
@@ -2026,7 +2158,7 @@ class Lifter:
                 if self.is_ret(i):
                     if self.ret_reg == "rax":
                         self.value_ret = True
-                        w = "2001" if self.ret_byte else self.width_at(k, "rax")
+                        w = "2001" if self.ret_byte else "2002" if self.ret_word else self.width_at(k, "rax")
                         self.ret_ty = w if self.ret_ty in (None, w) else "1008"
                         if self.rv_defs:
                             self.emit(k, "OPRET", [], ["t1999:%s" % w])
@@ -2080,6 +2212,13 @@ class Lifter:
                 if m in SSE_CMP:
                     flags = (self.opnd(k, ops[0]), self.opnd(k, ops[1]), "f")
                     continue
+                if m == "mov" and ops[0].type == X.X86_OP_MEM and ops[0].size == 2 and ops[1].type == X.X86_OP_IMM \
+                        and not self.opts.get("nowordpair"):
+                    pair = self.word_pair(k, ops[0], ops[1].imm & 0xFFFF)
+                    if pair:
+                        for d, v in pair:
+                            self.emit(k, "OPASSIGN", [d], ["%d:2001" % v])
+                        continue
                 if m in ("mov", "movzx", "movabs"):
                     s = self.opnd(k, ops[1])
                     self.emit(k, "OPASSIGN", [self.dst(k, ops[0])], [s])
@@ -2223,7 +2362,10 @@ class Lifter:
                     t = self.temp("9000")
                     self.emit(k, "OPCMP", [t], [a, b2])
                     if m.startswith("set"):
-                        self.emit(k, "OPSETCC", [self.dst(k, ops[0])], [t], "cc=%s" % cc)
+                        d = self.dst(k, ops[0])
+                        if self.setcc_wide(k):
+                            d = d.rsplit(":", 1)[0] + ":2004"
+                        self.emit(k, "OPSETCC", [d], [t], "cc=%s" % cc)
                     else:
                         self.emit(k, "OPCMOV", [self.dst(k, ops[0])], [t, self.opnd(k, ops[1]), self.opnd(k, ops[0])],
                                   "cc=%s" % cc)
@@ -3659,8 +3801,14 @@ def variants(img, va, size):
         alts = alts + [dict(a, deadload=1) for a in [{}] + alts]   # a kept unused load as a volatile member read
     if getattr(lf, "xleft", False):            # rcx and xmm0 both set before a call, xmm0 also read elsewhere
         alts = alts + [dict(a, xleft=1) for a in [{}] + alts]
-    if getattr(lf, "ret_byte", False):
+    if getattr(lf, "ret_byte", False) or getattr(lf, "ret_word", False):
         alts.append({"retwide": 1})            # the byte result typed by the widest write (the old reading)
+    if lf.frame_region:
+        try:
+            if unit(img, va, size, {"framelea": 1})[0] != text:   # a slot only lea'd, above the accessed ones,
+                alts = alts + [dict(a, framelea=1) for a in [{}] + alts]   # as a field of the frame object
+        except Exception:
+            pass
     if select_arms(text) != text:
         alts = alts + [dict(a, selarm=1) for a in [{}] + alts]   # an inline buffer or its heap pointer as ?:
     if float_negs(text) != text:
@@ -3799,6 +3947,8 @@ def unit(img, va, size, opts=None):
              for g in sorted(em.gl)]
     head += ["extern __declspec(thread) unsigned char g_%x[];" % g for g in sorted(em.tls)]
     for cva, c in sorted(em.calls.items()):
+        if cva == va and len(c["sigs"]) == 1:
+            continue                         # a recursive call: the definition declares it (with its own type)
         r = c["ret"] or "void"
         for sig in sorted(c["sigs"]):
             head.append("%s FUN_%x(%s);" % (r, cva, ", ".join(sig)))
