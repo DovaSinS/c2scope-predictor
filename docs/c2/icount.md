@@ -14,8 +14,9 @@ uv run tools/icount.py SRC --func F --vs-func G -- <cl flags>      # "original" 
 
 The conventions are those of tsweep, realize and regmap: `--func` is any `--func` form, and ORIG.s holds
 `VA mnemonic operands` lines (capstone). One traced compile goes to the compile server. When a server is configured,
-icount refuses to fall back to wine (`--allow-local` permits it); with none configured, or `C2TRACE_REMOTE=0`, it compiles
-under wine. The compile takes 1 to 5 s on the server, plus about 1 s of analysis
+icount refuses to fall back to wine (`--allow-local`, which every tool accepts, or `EFFECTMINE_ALLOW_LOCAL=1` permits it);
+with none configured, or `C2TRACE_REMOTE=0`, it compiles under wine. The exported c2scope tree never refuses
+(`c2trace.local_refused`). The compile takes 1 to 5 s on the server, plus about 1 s of analysis
 (alignment is O(n·m), about 3 s for a 500-instruction function).
 
 ## 1. How it works

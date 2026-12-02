@@ -108,13 +108,13 @@ _LOCAL = []
 
 def _guarded_run_tool(args, trace=True, extra_env=None):
     """c2trace.run_trace calls this only when the compile server declined (or none is configured): the compile would
-    run under wine here. Refused when a server is configured, unless EFFECTMINE_ALLOW_LOCAL=1 or C2S_OFF=1 (local
-    compiles asked for: the test suite's own setting; any tool importing this module in-process inherits the guard)."""
-    if trace and os.environ.get("EFFECTMINE_ALLOW_LOCAL") != "1" and os.environ.get("C2S_OFF") != "1" and \
-            c2trace.remote_configured():
+    run under wine here. Refused when a server is configured, unless --allow-local, EFFECTMINE_ALLOW_LOCAL=1 or
+    C2S_OFF=1 (local compiles asked for: the test suite's own setting; any tool importing this module in-process
+    inherits the guard; c2trace.local_refused)."""
+    if trace and c2trace.local_refused():
         _LOCAL.append(1)
         raise RemoteDeclined("the compile server declined a traced compile (it would run under wine here): refused; "
-                             "C2TRACE_REMOTE_DEBUG=1 says why; EFFECTMINE_ALLOW_LOCAL=1 compiles here")
+                             "C2TRACE_REMOTE_DEBUG=1 says why; --allow-local (EFFECTMINE_ALLOW_LOCAL=1) compiles here")
     return _real_run_tool(args, trace, extra_env)
 
 

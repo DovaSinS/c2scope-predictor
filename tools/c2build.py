@@ -20,7 +20,10 @@ A non-default build is described by tools/c2builds/<build>.json:
   setup                   optional defaults of `setup`: {"from", "sdk", "sal"} directories relative to the repository
   dll                     c2trace.dll settings written to the trace config: regname, opname (hex VAs) and tuple /
                           symbol layout overrides (see DLL_SRC in c2trace.py, directive `set`)
-  functions               {decorated name: [rva hex, contiguous size, confidence, how it was found]}
+  functions               {decorated name: [rva hex, contiguous size, confidence, how it was found]}: every c2
+                          function a tool hooks or looks up by name on this build (`c2build.py names` checks it)
+  absent_functions        base names the tools hook that this build does not carry (not in its c2.dll, not ported,
+                          or not under the tools' spelling): the tool that needs one does not run on this build
   probes                  {va hex: label} mid-function hook addresses that are legal for this build
   globals                 {name: va hex}
   hooks                   {tool key: hook list or spec} replacing the 14.00 lists (regs, scratch, sched, il_spec,
@@ -37,10 +40,13 @@ A non-default build is described by tools/c2builds/<build>.json:
 The toolchain lives in work/toolchain/c2-<build> (VS2005-style layout VC/Bin, VC/INCLUDE, VC/LIB, SDK/Include,
 SDK/Lib, so tools/msvc.py runs it unchanged) and work/toolchain/c2-<build>-trace (patched c2.dll + c2trace.dll).
 Create both with:  uv run tools/c2build.py setup --c2 13.10 [--from DIR] [--sdk DIR] [--sal DIR]
-A full function index (every name carried over by tools/c2port.py, or built from the build's own public PDB with
-tools/pdbindex.py --out) is optional: work/index/<build>/c2.dll.csv.
+Setup ends by checking that the table carries every function the tools hook (`c2build.py names [--all] [--full]`
+runs the same check). A full function index work/index/<build>/c2.dll.csv (every name carried over by
+tools/c2port.py, or built from the build's own public PDB with tools/pdbindex.py --out) is not needed by any tool:
+it only adds names beyond the hooked ones (`il --at` on any function, callers named instead of printed as
+addresses). Setup does not create it.
 """
-import csv, hashlib, json, os, shutil, sys
+import csv, hashlib, json, os, re, shutil, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT = "14.00"
@@ -57,9 +63,15 @@ _cache = {}
 
 
 def _argv():
-    """Take `--c2 BUILD` / `--c2=BUILD` (before any `--`) out of sys.argv and into the environment."""
+    """Take `--c2 BUILD` / `--c2=BUILD` and `--allow-local` (before any `--`) out of sys.argv and into the environment.
+    `--allow-local` = EFFECTMINE_ALLOW_LOCAL=1: a traced compile the compile server does not take runs under wine here
+    (c2trace.local_refused); every tool that imports this module accepts it (a no-op where nothing refuses)."""
     a = sys.argv
     end = a.index("--") if "--" in a else len(a)
+    if "--allow-local" in a[1:end]:
+        os.environ["EFFECTMINE_ALLOW_LOCAL"] = "1"
+        del a[a.index("--allow-local", 1)]
+        end -= 1
     for k in range(1, end):
         if a[k] == "--c2" and k + 1 < end:
             os.environ["C2_BUILD"] = a[k + 1]
@@ -182,24 +194,192 @@ def orig_c2():
     return tcpath(toolchain(), "VC", "Bin", "c2.dll")
 
 
-def index_rows():
-    """Function rows for image.Image: the table's functions and probes, then the optional full index."""
-    t = table()
+def index_rows(build=None, full=True):
+    """Function rows for image.Image: the table's functions and probes, then (full) the optional full index. A
+    function whose table entry names its PDB symbol (`?Color@@YIXPAUtagFUNC@@@Z`, cl 15.00 / 17.00) carries it as
+    "pdb", so a tool's exact C++ spelling finds the table row as well as the 14.00 one (image.Image.by_sym)."""
+    t = table() if build is None else _table_of(build)
     base = int(t["image_base"], 16)
     rows, seen = [], set()
     for sym, v in t.get("functions", {}).items():
         rows.append(dict(va=base + int(v[0], 16), size=int(v[1]), symbol=sym, flags="function"))
+        if len(v) > 3 and str(v[3]).startswith("?") and v[3] != sym:
+            rows[-1]["pdb"] = v[3]
         seen.add(rows[-1]["va"])
     for va, label in t.get("probes", {}).items():
         rows.append(dict(va=int(va, 16), size=16, symbol=label, flags="probe"))
         seen.add(rows[-1]["va"])
-    full = os.path.join(ROOT, "work", "index", name(), "c2.dll.csv")
-    if os.path.exists(full):
-        for r in csv.DictReader(open(full)):
+    idx = index_path(build)
+    if full and os.path.exists(idx):
+        for r in csv.DictReader(open(idx)):
             r["va"], r["size"] = int(r["va"], 16), int(r["size"])
             if r["va"] not in seen:
                 rows.append(r)
     return rows
+
+
+def index_path(build=None):
+    """The optional full function index of a build (work/index/<build>/c2.dll.csv): only names beyond what the tools
+    use (`il --at` on any function, names in listings); the build table carries every name a shipped tool hooks."""
+    return os.path.join(ROOT, "work", "index", build or name(), "c2.dll.csv")
+
+
+def _table_of(build):
+    n = ALIASES.get(build, build)
+    if n not in _cache:
+        _cache[n] = json.load(open(os.path.join(ROOT, "tools", "c2builds", n + ".json")))
+    return _cache[n]
+
+
+def by_symbol(rows):
+    """{symbol: row} of index_rows (first row wins), with each row's PDB name ("pdb") as a second key."""
+    out = {}
+    for r in rows:
+        out.setdefault(r["symbol"], r)
+    for r in rows:
+        if r.get("pdb"):
+            out.setdefault(r["pdb"], r)
+    return out
+
+
+def lookup(by_sym, key):
+    """image.Image.func for a name: the exact symbol, or on a build whose names are C++ (cl 15.00:
+    ?Color@@YIXPAUtagFUNC@@@Z) the 14.00 spelling (@Color@4, _Name) when exactly one function has that base name."""
+    r = by_sym.get(key)
+    if r is None and key[:1] in "@_" and any(k.startswith("?") for k in by_sym):
+        base = key[1:].split("@")[0]
+        hit = {v["va"]: v for k, v in by_sym.items() if k.startswith("?%s@@Y" % base)}
+        r = next(iter(hit.values())) if len(hit) == 1 else None
+    return r
+
+
+# ---------------------------------------------------------------- the names the shipped tools hook
+# A tool names a c2 function by its decorated name: `@Name@N` (fastcall, 13.10 / 14.00 spelling) or `?Name@@YI...`
+# (the C++ names of the cl 15.00 / 17.00 PDBs); a few look up bare base names (BARE_LISTS). Every
+# such name that a build's c2.dll has must be in its table's "functions"; one it does not have (or that is not
+# ported) is listed in the table's "absent_functions" (base names). `c2build.py names` and setup check this without
+# the full index; tests/run_tests.py (build_table_names_tests) also checks it against the index where one exists.
+NAME_RE = re.compile(r"(?<![\w?@$])(@[A-Za-z_]\w*@\d+|\?[A-Za-z_]\w*@@YI[A-Za-z0-9_@$?]*)")
+
+
+def base_name(sym):
+    """`@Color@4`, `?Color@@YIXPAUtagFUNC@@@Z`, `Color` -> `Color`."""
+    return sym[1:].split("@")[0] if sym[:1] in "@?_" else sym.split("@")[0]
+
+
+# lists of bare base names the tools look up (a pattern over the index rows, or a name compared with a row's)
+BARE_LISTS = {"icount.py": ("PIPE", "FINE"), "c2force.py": ("FLOW_ENTRY",), "c2x87.py": ("FUNCS",),
+              "realize.py": ("KEEP_PASSES",)}
+PREFIXES = ("dop2_",)        # every function of these base-name prefixes (c2loops' pass markers: the driver phases)
+
+
+def _bare_names(path, names):
+    """The string constants of module-level assignments to `names` in path (a list / tuple, a dict's values, or a
+    string's .split()), read without importing it."""
+    import ast
+    out = []
+    for n in ast.parse(open(path, encoding="utf-8").read()).body:
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets):
+            v = n.value
+            if isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "split" \
+                    and isinstance(v.func.value, ast.Constant):
+                out += v.func.value.value.split()
+            elif isinstance(v, (ast.List, ast.Tuple)):
+                out += [e.value for e in v.elts if isinstance(e, ast.Constant)]
+            elif isinstance(v, ast.Dict):
+                out += [e.value for e in v.values if isinstance(e, ast.Constant)]
+    return [x for x in out if isinstance(x, str) and re.fullmatch(r"[A-Za-z_]\w*", x)]
+
+
+def tool_names(build=None):
+    """{name: [files]} of the c2 function names this tree hooks: decorated names in the tools, the tests and the docs
+    (the hook lists a user copies), in the build table's hook lists, and the base names of BARE_LISTS."""
+    out = {}
+    files = []
+    for sub, ext in (("tools", ".py"), ("tests", ".py"), ("docs/c2", ".md")):
+        for dp, dn, fn in os.walk(os.path.join(ROOT, sub)):
+            dn[:] = [d for d in dn if d not in ("remote", "c2rs", "__pycache__", "data")]
+            files += [os.path.join(dp, f) for f in fn if f.endswith(ext)]
+    for d in (ROOT, os.path.join(ROOT, "release")):          # README.md / AGENTS.md (release/ here, the root there)
+        if os.path.isdir(d):
+            files += [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".md")]
+    for p in files:
+        rel = relpath(p, ROOT).replace(os.sep, "/")
+        for m in NAME_RE.finditer(open(p, encoding="utf-8", errors="replace").read()):
+            out.setdefault(m.group(1), set()).add(rel)
+    for f, names in BARE_LISTS.items():
+        p = os.path.join(ROOT, "tools", f)
+        if os.path.isfile(p):
+            for n in _bare_names(p, names):
+                out.setdefault(n, set()).add("tools/" + f)
+    t = table() if build is None else _table_of(build)
+    if t is not None:
+        for m in NAME_RE.finditer(json.dumps(t.get("hooks", {}))):
+            out.setdefault(m.group(1), set()).add("table hooks")
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def resolves(by_sym, key):
+    """Does a tool's name find a function: a decorated name as image.Image.func does, a base name (icount) as one
+    function whose decorated name starts with it."""
+    if key[:1] in "@?_":
+        return lookup(by_sym, key) is not None
+    pat = re.compile(r"^[@_?]%s@" % re.escape(key))
+    return len({r["va"] for k, r in by_sym.items() if pat.match(k)}) == 1
+
+
+def check_names(build=None, full=False):
+    """The tools' names that the build table does not carry: (missing, absent_stale).
+    missing: {base name: [names]} of names some build table carries (or full: that this build's index resolves) which
+    this table neither resolves nor lists in "absent_functions"; absent_stale: names listed as absent that the table
+    carries or (full) that the index resolves. Without full the index is never read (a fresh setup has none)."""
+    b = ALIASES.get(build, build) if build else name()
+    t = _table_of(b)
+    names = tool_names(b)
+    tab = by_symbol(index_rows(b, full=False))
+    have = {base_name(k) for k, r in tab.items() if r["flags"] == "function"}
+    known = set()           # base names of c2 functions (some table carries them, or 14.00 has them), not examples
+    i14 = os.path.join(ROOT, "work", "index", "c2.dll.csv")       # 14.00's, built by setup.py from its PDB
+    if os.path.isfile(i14):
+        known |= {base_name(r["symbol"]) for r in csv.DictReader(open(i14)) if r["symbol"][:1] in "@?_"}
+    for f in os.listdir(os.path.join(ROOT, "tools", "c2builds")):
+        if f.endswith(".json"):
+            tf = _table_of(f[:-5])
+            known |= {base_name(k) for k in tf.get("functions", {})}
+            known |= {base_name(v[3]) for v in tf.get("functions", {}).values() if len(v) > 3 and str(v[3])[:1] == "?"}
+    absent = set(t.get("absent_functions", []))
+    idx = by_symbol(index_rows(b)) if full and os.path.exists(index_path(b)) else None
+    missing, stale = {}, []
+    for k in names:
+        bn = base_name(k)
+        if resolves(tab, k):
+            continue
+        if idx is not None and resolves(idx, k):
+            if bn in absent:
+                stale.append(k)
+            elif k[:1] in "@?_" or bn not in have:
+                missing.setdefault(bn, []).append(k)
+            continue
+        if bn in known and bn not in have and bn not in absent:
+            missing.setdefault(bn, []).append(k)
+    for k, r in (idx or {}).items():           # a prefix the tools match over the rows (c2loops: the dop2_ phases)
+        if r.get("flags") == "function" and k[:1] in "@?" and base_name(k).startswith(PREFIXES) \
+                and base_name(k) not in have:
+            missing.setdefault(base_name(k), []).append(k)
+    stale += sorted(absent & have)             # listed as absent and carried
+    return missing, sorted(set(stale))
+
+
+def names_report(build=None, full=False):
+    missing, stale = check_names(build, full)
+    b = ALIASES.get(build, build) if build else name()
+    out = []
+    if missing:
+        out.append("c2 %s: the build table tools/c2builds/%s.json lacks %d function(s) the tools hook: %s" % (
+            b, b, len(missing), ", ".join(sorted(missing))))
+    if stale:
+        out.append("c2 %s: listed in absent_functions but in the table or the index: %s" % (b, ", ".join(stale)))
+    return out
 
 
 def sha256(path):
@@ -258,11 +438,33 @@ def setup(argv):
             link_dir(os.path.join(tc, rel), os.path.join(tr, rel))
     import c2trace
     c2trace.install()
+    # every c2 function a shipped tool hooks must come from the table itself: a fresh setup has no full index
+    # (2026-12: 13.10.3052's regmap / icount failed with "no c2 function @RewriteAsReal@4" without it)
+    bad = names_report()
+    if bad:
+        sys.exit("setup: " + "\n".join(bad) + "\nthe tools that hook these fail with \"no c2 function ...\"; "
+                 "this is a bug in the release (report it), not in the setup")
+    print("c2 %s: the build table carries every function the tools hook (%d names checked)" % (
+        name(), len(tool_names())))
+
+
+def names_main(argv):
+    """c2build.py names [--all] [--full]: the setup check (every hooked name in the table) for the selected build,
+    or every table; --full also compares with the full index work/index/<build>/c2.dll.csv where there is one."""
+    builds = sorted(f[:-5] for f in os.listdir(os.path.join(ROOT, "tools", "c2builds")) if f.endswith(".json")) \
+        if "--all" in argv else [name()]
+    if builds == [DEFAULT]:
+        sys.exit("names: the default build reads work/index/c2.dll.csv (built by setup.py); pass --c2 BUILD or --all")
+    bad = [ln for b in builds for ln in names_report(b, "--full" in argv)]
+    print("\n".join(bad) if bad else "%s: every name the tools hook is in the table" % ", ".join(builds))
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["setup"]:
         setup(sys.argv[2:])
+    elif sys.argv[1:2] == ["names"]:
+        names_main(sys.argv[2:])
     else:
         t = table()
         print("c2 build: %s%s" % (name(), "" if t is None else "  (table tools/c2builds/%s.json, toolchain %s)" % (

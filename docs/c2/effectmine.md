@@ -11,8 +11,9 @@ grows with every function it is run on. The database's per-class rates are the m
 
 Builds: all four (14.00 default, 15.00, 13.10.3077, 13.10.3052; `--c2`), and cl 17.00 x64 (section 8: the R model is NColor, read through ncolsim). Every traced compile goes to the compile
 server; a compile the server declines would run under wine here and is refused instead (`RemoteDeclined`, the run
-stops after the first one; `EFFECTMINE_ALLOW_LOCAL=1` lifts it). With no compile server configured (or
-`C2TRACE_REMOTE=0`) every traced compile runs under wine, as in any other tool.
+stops after the first one; `EFFECTMINE_ALLOW_LOCAL=1` or `--allow-local` lifts it). With no compile server configured (or
+`C2TRACE_REMOTE=0`) every traced compile runs under wine, as in any other tool. The exported c2scope tree never
+refuses: a compile no server takes runs under wine (`c2trace.local_refused`).
 
 ## 1. Use
 

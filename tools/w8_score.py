@@ -16,6 +16,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 import capstone, pefile
+import c2build  # noqa: F401  (takes --c2 / --allow-local off the command line, as every compiling tool does)
 from coff import parse_coff, REL_SIZES
 
 IMAGE = os.path.join(ROOT, "work", "SporeApp.analysis.bin")

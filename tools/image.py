@@ -37,10 +37,10 @@ class Image:
         self.rows, self.by_va, self.by_sym = [], {}, {}
         idx = os.path.join(ROOT, "work", "index", self.name + ".csv")
         if tbl:
-            for r in c2build.index_rows():
-                self.rows.append(r)
+            self.rows = c2build.index_rows()
+            for r in self.rows:
                 self.by_va.setdefault(r["va"], r)
-                self.by_sym.setdefault(r["symbol"], r)
+            self.by_sym = c2build.by_symbol(self.rows)     # a table row also under its PDB name
         elif os.path.exists(idx):
             for r in csv.DictReader(open(idx)):
                 r["va"] = int(r["va"], 16)
@@ -89,14 +89,10 @@ class Image:
     def func(self, key):
         if isinstance(key, int):
             return self.by_va.get(key)
-        r = self.by_sym.get(key)
-        if r is None and key[:1] in "@_" and any(k.startswith("?") for k in self.by_sym):
-            # a build whose PDB has C++ names (cl 15.00: ?Color@@YIXPAUtagFUNC@@@Z): accept the 14.00 spelling
-            # (@Color@4, _Name) when exactly one function has that base name
-            base = key[1:].split("@")[0]
-            hit = [v for k, v in self.by_sym.items() if k.startswith("?%s@@Y" % base)]
-            r = hit[0] if len(hit) == 1 else None
-        return r
+        import c2build
+        # a build whose PDB has C++ names (cl 15.00: ?Color@@YIXPAUtagFUNC@@@Z): the 14.00 spelling (@Color@4, _Name)
+        # is accepted when exactly one function has that base name
+        return c2build.lookup(self.by_sym, key)
 
     def in_image(self, v):
         return self.base <= v < self.base + self.size

@@ -6,7 +6,10 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 ## Ground rules
 
 - Run everything with `uv run` from this directory. Setup once: `uv sync && uv run python setup.py --vs2005 DIR`;
-  for the other compilers also `uv run tools/c2build.py setup --c2 13.10` (or `--c2 15.00`).
+  for the other compilers also `uv run tools/c2build.py setup --c2 13.10` (or `--c2 15.00`). Nothing else is needed:
+  the build tables carry every c2 function the tools hook (setup checks this at its end), so no
+  `work/index/<build>/c2.dll.csv` function index is required for any build. It would only add names for functions no
+  tool hooks (hooking one of those by name, `il --at` on it, or a caller printed as its name instead of an address).
 - Pick the compiler with `--c2 13.10` (3077), `--c2 13.10.3052` or `--c2 15.00` on any tool, or `C2_BUILD=...`.
   The default is 14.00.50727.762. Using the wrong build gives plausible but wrong answers.
 - Pass compiler flags literally after `--`: `-- /TP /MT /GS /EHsc /Gy`. In zsh a `$FLAGS` variable arrives as one
@@ -15,7 +18,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 - Traced compiles can run on a Windows compile server: `c2trace.py` sends them to the clients listed in
   `~/.config/c2trace-remote` (see the comment above `REMOTE_CLIENTS` in tools/c2trace.py) and says so once per run.
   `C2TRACE_REMOTE=0` keeps them local, for example when a brief says local only or the source must not leave the
-  machine. Without a configured client everything compiles locally.
+  machine. Without a configured client everything compiles locally, and a compile a client does not take is compiled
+  locally too. Every tool accepts `--allow-local` (a no-op here; kept so commands written for setups that refuse
+  local compiles still run).
 - A candidate checked inside a bigger unit (hoisted headers, unit headers, a pragma): pass `--unit SPEC.json` (or
   `--f3pack PACKDIR` for an f3decomp pack) to any tool; SRC is the candidate, the tool traces the composed unit and
   reports candidate line numbers. docs/c2/tracer.md "Composed units".

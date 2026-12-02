@@ -269,7 +269,7 @@ def run(src, func, cl, fine=False, keep=None):
 
     def guarded(args, cfg, log):                 # traced compiles go to the compile server, never wine
         r = real(args, cfg, log)
-        if r is None and not ALLOW_LOCAL and c2trace.remote_configured():
+        if r is None and not ALLOW_LOCAL and c2trace.local_refused():
             sys.exit("icount: the compile server did not take this compile (C2TRACE_REMOTE_DEBUG=1 says why); "
                      "not compiling under wine (--allow-local does)")
         return r

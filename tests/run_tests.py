@@ -4280,6 +4280,32 @@ def tool_portability_tests():
 tool_portability_tests()
 
 
+def build_table_names_tests():
+    """Every build table carries every c2 function the tools hook (c2build.check_names; no compile). A fresh
+    `c2build.py setup` has no work/index/<build>/c2.dll.csv (2026-12: a c2scope 13.10.3052 setup failed regmap and
+    icount with "no c2 function @RewriteAsReal@4"); where this checkout has that index, nothing it resolves may be
+    missing from the table and no absent_functions entry may be in it."""
+    import c2build
+    builds = sorted(f[:-5] for f in os.listdir(os.path.join(HERE, "tools", "c2builds")) if f.endswith(".json"))
+    bad = [ln for b in builds for ln in c2build.names_report(b)]
+    check("build tables: every hooked c2 function is in the table, no index read (%d tables)" % len(builds), bad, [])
+    full = [b for b in builds if os.path.exists(c2build.index_path(b))]
+    if not full:
+        skip("build tables against the full index", "no work/index/<build>/c2.dll.csv here")
+        return
+    bad = [ln for b in full for ln in c2build.names_report(b, full=True)]
+    check("build tables against the full index: none missing, no absent one indexed (%d)" % len(full), bad, [])
+    t = {b: c2build.by_symbol(c2build.index_rows(b, full=False)) for b in ("13.10.3052", "15.00.30729.1")}
+    check("build tables: 3052 @RewriteAsReal@4 / @FgDoLateFlowOpts@8, 15.00 by its PDB name, without the index",
+          [c2build.lookup(t["13.10.3052"], "@RewriteAsReal@4") is not None,
+           c2build.lookup(t["13.10.3052"], "@FgDoLateFlowOpts@8") is not None,
+           c2build.lookup(t["15.00.30729.1"], "?FgDoLateFlowOpts@@YIXPAUtagFUNC@@W4FG_MERGE_ENUM@@@Z") is not None],
+          [True, True, True])
+
+
+build_table_names_tests()
+
+
 def unit_tests():
     """T14: composed units (tools/unitcompose.py, tracer.md "Composed units") on a tiny fake f3decomp pack
     (tests/data/unit/pack) and a JSON spec: the composed text, the argv rewrite, the line map, one traced compile."""

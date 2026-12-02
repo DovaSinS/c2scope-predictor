@@ -3207,6 +3207,14 @@ def remote_configured():
     return bool(v) or bool(REMOTE_CLIENTS)
 
 
+def local_refused():
+    """Would a traced compile that the compile server did not take be refused here rather than run under wine?
+    icount and effectmine (and tools that import it) refuse while a server is configured, unless local compiles were
+    asked for: --allow-local (any tool: c2build takes it from the command line) = EFFECTMINE_ALLOW_LOCAL=1, C2S_OFF=1,
+    or C2TRACE_REMOTE=0 (no server tried at all). The release never refuses: local wine is its normal path."""
+    return False
+
+
 def run_remote(args, cfg, log):
     """The traced compile on a Windows machine instead of under wine, or None to compile here (see REMOTE_CLIENTS).
     The client ships the source, the headers it reaches and the hook list, and writes the listing, object and trace
