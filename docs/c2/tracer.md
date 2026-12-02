@@ -1690,6 +1690,53 @@ variants): 1703 s before (snapshot in `$TMPDIR`), 246 s with the snapshot moved 
 rewritable ones chose `pch+trim` (0.7-2.8 s per compile against 5-20 s for the full unit), and every trial
 reproduced the full unit's bytes; `trim` alone saves almost nothing (13.6 s against 11.4 s): the cost is the headers.
 
+**When the text before the target does not compile alone (2026-12-01).** Mount & Blade 0x4e6a70 (PolyMesh::
+build_ribbons): `template class std::vector<Skin>;` near the top makes the head's end instantiate
+`vector<ArrSet>::size`, and `ArrSet` is completed only after the target (arr_set.h is included at line 1177), so the
+pch of the head failed (`vector(516) : error C2036`) and converge ran the row on the full unit at 47 s per compile.
+`cheapunit.build_pch` now tries, at most `PCH_TRIES` (5) times: the head alone; the same point with `/Yc` over the
+whole unit (the precompiled header still holds the compiler's state at the `#pragma hdrstop`, and the pending
+instantiations run at the end of the unit, where the types are complete); then earlier file-scope points (1, 2, 4, 8
+.. back) with the head alone. Each failure is a line `unit trial: KIND pch at line L (head) did not build: <first
+error>`, and the unit says which attempt built: `unit: pch+trim (pch of 31818 of 49231 bytes, to line 937, /Yc over
+the whole unit, 1 pch attempt before failed: line 937 head: vector(516) : error C2036 ..., 38 unreached definitions
+removed ...)`. On 0x4e6a70 (local wine, a loaded machine): pch+trim reproduces the full unit's 637 instructions byte
+for byte, 5.8 s per compile against 50.4 s for the full unit (pch alone 6.1 s, trim 24.9 s). The whole-unit `/Yc`
+costs one full compile, once. Test: tests/data/cheapunit/pchlate.cpp.
+
+**`#line` (2026-12-01).** A pch unit inserts `#pragma hdrstop` and a trimmed one replaces each removed definition by
+a line break, so every later line had another number than in the full unit: `__LINE__` (an assert's line argument is
+an immediate in the code) differed, and the baseline check refused the unit. Every cheap unit now carries `#line N`
+after those places (and after the target when a variant added or removed lines), so each line has its full unit's
+number (pre + text, the prelude counted, for rwsweep); `cheapunit.LINES = False` turns it off. With a `path` (unit_for
+below) the first line is `#line 1 "<path>"`, so `__FILE__` is the source's too. Two things checked on 13.10.3052 and
+14.00: `#line` does not change where cl looks for a quoted include (the directory of the file compiled, not the one
+`#line` names: `#include "h.h"` after `#line 1 "B/x.cpp"` is C1083 when h.h is only in B), so a unit compiled from
+elsewhere still needs `/I<the source's directory>` (`Unit.cl_extra()`); and a `/FAsc` listing opens the file a
+`#line` names (C1083 when it does not exist), so the name is always the real source. A line number past the end of
+the file is fine. tests/data/cheapunit/lineno.cpp: the trim unit is the full unit's bytes with `#line`, not without.
+With `#line` on, both M&B units above kept the baseline check (0x4e6a70 pch+trim, 637 instructions).
+
+**A plain caller: `cheapunit.unit_for(text, span, path=None, lines=None, kinds=None)`** (2026-12-01; for chk.py
+--fast in Mount & Blade, which rebuilt rwsweep's `pre`, span and variant model by hand). `span` is the function's
+`(start, end)` in the source, or a position (a `// @ 0x<va>` marker before it) or a name for `cheapunit.span_of`;
+the result is the candidate units, cheapest first, with no prelude; the span is widened back to a file-scope point
+and the pch point is never after the definition's start.
+
+```python
+units = cheapunit.unit_for(text, (lo, hi), path=src)         # or unit_for(text, "Class::method", path=src)
+for u in units:
+    if u.pch_at is not None:
+        cheapunit.build_pch(u, yc)                            # yc(u, source): cl /Yc /Fp<u.pch> /Zm400 on source; raise on failure
+    open(tmp, "w").write(u.make(edited))                      # edited: the source changed inside the span only
+    cl(flags + u.cl() + u.cl_extra() + [tmp])                 # /Yu /Fp.. /Zm400, /I<the source's directory>
+```
+
+`Unit.make(text)` with the unchanged source is the baseline; `Unit.describe()` says what the unit is, which pch
+attempt built and why the earlier ones failed. Check a unit against the full compile (code bytes and relocated
+offsets of the target) before using its figures, as rwsweep and chk.py do. `Unit(...)` and `candidates(...)` keep
+their signatures (rwsweep's form), with the `#line` options as keywords.
+
 A function whose body the unit does not have (a class template's member instantiated from a header, an inline
 member of a header's class) stops before the snapshot and any compile: `not rewritable here: body in <header>
 (template class hash_map (the member operator[] is inside the class body))` (Mount & Blade 0x4d92c0). Families with
@@ -1735,6 +1782,18 @@ results.jsonl records `unit`, `compile_s`, `cut` (how far a cut-off stage got) a
 `alias` stage ended it as "no improvement": M&B 0x463cc0 has 34 variants in stage 3 only); a crash of rwsweep is
 `ERROR` with its last line, not "no improvement" with 0 variants (0x513b40, a `cflow` IndexError, now fixed).
 The stop after a stage that moved nothing closer is a heuristic, not a proof: `--all-stages` runs every stage.
+
+**Variant ids per stage (2026-12-01).** rwsweep numbers its variants from v0000 in every run, and every stage of a
+row used one directory (`work/rwsweep/<unit>@<build>/vNNNN`), emptied at the start of each stage: an id in the log of
+an earlier stage pointed at the last stage's variant on disk (M&B mb4a, 0x44eb00: stage 1's v0266 was `ref e at
+body line 34`, on disk v0266 was stage 3's `hs_nopr(other)`). Now converge runs each stage with `rwsweep --stage
+s<k>`: its variants go to `work/rwsweep/<unit>@<build>/s<k>/vNNNN` (the stage directories of an earlier run of the
+row are removed by the first stage that has variants), and rwsweep writes `variants.jsonl` there: per id its
+family, rewrite and the source line of its first edit. `<va>.log` heads each stage with its directory (`### stage 2:
+split,... (variants: .../s2)`), each `<va>.verify` line reads `stage 2 v0003 MATCH <detail> | swap line 19: <rewrite>
+| <file>`, and results.jsonl gives a MATCH's `stage`, `variant`, `family`, `rewrite`, `line` and `path`, and for
+any row the closest variant as `best` (stage, variant, family, rewrite, line, bdiff, rdiff, path). The CI
+verification reads the path rwsweep printed for the variant, which is now its stage's.
 
 What can be skipped soundly (no variant of the enabled families could MATCH), 2026-12-01: only a row whose body is
 not in its unit (`SKIP`) and a stage whose families have no site (`no variant`). Both follow from what the families

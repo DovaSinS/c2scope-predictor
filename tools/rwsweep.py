@@ -3,7 +3,7 @@
 
 usage: rwsweep.py <tu.cpp> --func DECORATED [--asm-vs ORIG.s] [--want 'A>B'] [--pass K] [--families a,b,...] [--vars v,w]
                   [--jobs 8] [--max-combo 2] [--verify 8] [--limit N] [--list] [--cheap auto|full|pch|trim|pch+trim]
-                  [--budget SEC] [--ci CORPUS:VA] [-- <cl args>]
+                  [--budget SEC] [--ci CORPUS:VA] [--stage NAME] [-- <cl args>]
 
 Every compile of a run reads a snapshot of the unit's headers taken at its start (tools/incsnap.py), so the tree may
 be edited while it runs.
@@ -13,6 +13,9 @@ unit's bytes for the unmodified target (--cheap auto, tools/cheapunit.py: a prec
 before the target, the definitions it does not reach removed); --budget stops starting variants at a deadline (also
 twice what the measured compile time predicts) and reports what was measured; a body the unit does not define (a
 template member from a header) is reported as `not rewritable here: body in <header>` before any compile.
+
+Variants are written to work/rwsweep/<unit>@<build>[/<stage>]/vNNNN/ (--stage: converge's s1, s2, ..., so a later
+stage does not overwrite an earlier one's vNNNN), with variants.jsonl there: per id its family, rewrite and source line.
 
 helpersweep covers one rule (reference bindings in inline helpers of EH functions). This tool is the general
 form: it does not know which rewrite will work, it enumerates every site of several rewrite families in the
@@ -89,7 +92,7 @@ FOUND (docs/c2/ncolor.md 10).
 Output: every variant that changed something, best first; then combinations of the code-neutral ones that
 helped (gaps add up, as in helpersweep), compiled and reported. Variants stay in work/rwsweep/<tu>-<dirhash>/.
 """
-import argparse, difflib, itertools, os, re, shutil, sys, time
+import argparse, difflib, itertools, json, os, re, shutil, sys, time
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1503,9 +1506,8 @@ def sweep_x64(out, make, descs, func, cl, A=None, Bn=None, want=None, max_combo=
 def main_x64(a, cl, text, raw, variants, tfunc, nthis):
     """rwsweep under cl 17.00 x64: the same families and variants, measured on NColor (sweep_x64)."""
     A, Bn = a.want.split(">") if a.want else (None, None)
-    out = os.path.join(ROOT, "work", "rwsweep", tsweep.out_name(a.tu, a.func)) + "@" + c2trace.c2build.name()
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(out)
+    out = variant_dir(a, "@" + c2trace.c2build.name())
+    write_variants(out, text, variants)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
     if prelude_for(raw):
         try:
@@ -1616,17 +1618,41 @@ def ci_verify(ci, todo, out, jobs, secs):
 
 def build_pch(u, d, cl):
     """Compile the unit's text before its pch point into a precompiled header (/Yc at `#pragma hdrstop`), with the
-    traced toolchain the variants compile with; u.pch is set to it."""
+    traced toolchain the variants compile with; u.pch is set to it. When that text does not compile on its own, the
+    whole unit with /Yc at the same point, then earlier points (cheapunit.build_pch; each failure is printed as a
+    `unit trial:` line and kept in u.pch_failed, the point used in u.describe())."""
     os.makedirs(d, exist_ok=True)
     src = os.path.join(d, "pch.cpp")
-    open(src, "w").write(u.pch_source())
     u.pch = os.path.join(d, "unit.pch")
-    if os.path.exists(u.pch):
-        os.remove(u.pch)
-    rc, out = c2trace.run_tool(["/nologo", "/c", "/O2"] + cl + ["/Yc", "/Fp" + u.pch] + cheapunit.ZM +
-                               ["/Fo" + os.path.join(d, "pch.obj"), src])
-    if rc or not os.path.exists(u.pch):
-        raise RuntimeError("the precompiled header did not build (rc %d): %s" % (rc, tsweep.cl_errors(out)))
+
+    def yc(u, source):
+        open(src, "w").write(source)
+        if os.path.exists(u.pch):
+            os.remove(u.pch)
+        rc, out = c2trace.run_tool(["/nologo", "/c", "/O2"] + cl + ["/Yc", "/Fp" + u.pch] + cheapunit.ZM +
+                                   ["/Fo" + os.path.join(d, "pch.obj"), src])
+        if rc or not os.path.exists(u.pch):
+            raise RuntimeError("the precompiled header did not build (rc %d): %s" % (rc, tsweep.cl_errors(out)))
+    cheapunit.build_pch(u, yc, log=lambda m: print("unit trial: %-8s %s" % (u.kind, m), flush=True))
+
+
+def variant_dir(a, suffix):
+    """work/rwsweep/<unit>@<build>[/<stage>], emptied: only this run's (stage's) variants are in it."""
+    out = os.path.join(ROOT, "work", "rwsweep", tsweep.out_name(a.tu, a.func) + suffix)
+    if getattr(a, "stage", None):
+        out = os.path.join(out, a.stage)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    return out
+
+
+def write_variants(out, text, variants):
+    """<out>/variants.jsonl: per variant id its family, rewrite and the source line of its first edit, so an id in a
+    log names one rewrite (converge's stages reuse the numbers, each in its own --stage directory)."""
+    with open(os.path.join(out, "variants.jsonl"), "w") as f:
+        for i, (fam, desc, edits) in enumerate(variants):
+            f.write(json.dumps(dict(id="v%04d" % i, family=fam, rewrite=desc,
+                                    line=text.count("\n", 0, edits[0][0]) + 1 if edits else None)) + "\n")
 
 
 def main():
@@ -1657,6 +1683,8 @@ def main():
     ap.add_argument("--budget", type=float, help="seconds from the start: no variant is started after this (nor "
                     "after twice the time the measured compiles predict); what was measured is reported, with how far "
                     "it got")
+    ap.add_argument("--stage", help="a subdirectory of the variant directory for this run (converge: s1, s2, ..): "
+                    "its vNNNN ids do not overwrite another stage's")
     ap.add_argument("--ci", metavar="CORPUS:VA", help="score every variant at bdiff 0 (and every such combination) "
                     "under the CI rule against that corpus row (lbench.ci_verify: the full unit compiled again with "
                     "these cl args by the row's own compiler build; size, every unmasked byte, relocations, fixups) "
@@ -1737,11 +1765,9 @@ def main():
     if ncolsim.is_x64():               # cl 17.00 x64: NColor, predicted with ncolsim (docs/c2/ncolor.md 10)
         return main_x64(a, cl, text, raw, variants, tfunc, nthis)
     # the source's directory enters the name (as in tsweep): two agents' v3.cpp must not share, and rmtree, one directory
-    out = os.path.join(ROOT, "work", "rwsweep", tsweep.out_name(a.tu, a.func))
-    if c2trace.c2build.table():       # another c2 build (--c2 / C2_BUILD): its own variant directory
-        out += "@" + c2trace.c2build.name()
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(out)
+    # another c2 build (--c2 / C2_BUILD): its own variant directory
+    out = variant_dir(a, "@" + c2trace.c2build.name() if c2trace.c2build.table() else "")
+    write_variants(out, text, variants)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
 
     UNIT = [None]           # the cheap unit in use (cheapunit.Unit), None: the full unit

@@ -177,6 +177,38 @@ uv run tools/symkeys.py levers --from a.json --var 'X' --hash-below 0x9b41 [--ma
 uv run tools/symkeys.py compare --from a.json 'add:frame@_r:1' --vs variant.json  # prediction vs a real compile
 ```
 
+**Big units (2026-12-01).** The trace is one compile of the whole unit with every function logged (it cannot use the
+tracer's function filter: keys are assigned before `_CurFunc` names the function), so on a big unit it is the
+other functions that cost: Mount & Blade 0x44eb00 (`rgl::mesh::append_skinned`, agent_logic.cpp, 11,800 lines and
+1000+ functions compiled) ran into a 900 s timeout with no output. Now:
+
+- every traced command prints progress to stderr, flushed: `symkeys: [N s] tracing agent_logic.cpp (...)`, every
+  30 s `compiling (N s): K functions started by c2, log M MB`, then `traced: log M MB; parsing` and `parsed 1
+  function` (the symkeys command line only; tools that call `symkeys.trace()` stay quiet);
+- only the functions `--func` selects are parsed (`parse(..., want=)`: each function's events run from its SymInit
+  to the next and nothing carries over, so the Func is the one a full parse gives; run_tests checks it);
+- `--trim` (with `--func` naming one function): the unit is traced without the file-scope definitions the function
+  does not reach by name (tools/cheapunit.py's trim, the plan rwsweep's cheap units use), written with `#line` so
+  every line keeps its number and `__FILE__` is the source's, compiled with `/I<the source's directory>` first. On
+  tests/data/symkeys.cpp the export of `kinl`, `kx87` and `kthis` is the full unit's but for raw symbol and SSR
+  pointers and event sequence numbers (run_tests symkeys_export_tests). On agent_logic.cpp it removes 202 of 283
+  definitions, but the headers' inline members and the explicit instantiations still give ~800 functions. One
+  difference there: c1xx numbers its temporaries across the unit, so 28 of 0x44eb00's 4121 symbols have other
+  `$T<n>` names (`$T141575` for `$T177065`); every key, class, line, event and sort is the full unit's. Name such a
+  symbol in an edit as the trimmed export prints it (or by `NAME@KEY`);
+- `sites` / `levers --asm-vs` (opsites.py's bundle) parse only `--func` too and take `--trim`;
+- c2trace.dll's pointer reads (`>` chains in a hook spec) no longer fault on the NULL page: a read below 0x10000
+  fails without the access violation. Under wine each fault is a signal and an exception dispatch, 0.18 ms
+  (measured: 20,000 in 3.7 s), and symkeys' `sortx` hook follows ~60 chains per event that end in a NULL pointer
+  (`?` in the log): millions of faults on a big unit. Same values logged (exports of tests/data/symkeys.cpp and
+  symkeys_nary.cpp identical on 13.10.3052; agent_logic's --trim export identical). Needs `uv run tools/c2trace.py
+  install` per build (not yet run on the shared toolchains).
+
+Measured on 0x44eb00 (13.10.3052, local wine, a loaded machine; the untraced compile of the unit takes 39 s):
+the whole unit 3129 s before (246 MB of log, 1400+ functions; the parse of only the target 2 s), 542 s with the
+DLL fix (the same export but for raw pointers), 687 s with `--trim` alone, 170 s with both. The fix and `--trim`
+change no key; `--trim` changes the `$T` names above.
+
 Also (tracer.md): `whatif --batch FILE|-` (one edit set per line, one load; stdin doubles as a persistent mode),
 `levers --site LINE:A>B` (several wanted orders at once, below), and optimiser symbols as `$o<n>`: every symbol
 made after the first OptFuncExpr is named by its rank among the optimiser's allocations (`$o34` = the 34th), which

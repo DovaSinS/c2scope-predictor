@@ -18,6 +18,9 @@ For each function of the chosen classes, smallest first:
      were verified with 14.00, and 0x43f6d0's 7 matching variants scored DIFF.)
 Output: work/converge/<corpus>/<tag>/{results.jsonl, <va>.cpp (the matching variant), <va>.diff}. Nothing is written
 to the source tree: a match goes into the project through its own check (spore-decomp: tools/contrib/check.py).
+Each stage's variants are in their own directory (rwsweep --stage s1, s2, ..: work/rwsweep/<unit>@<build>/s<k>/vNNNN):
+ids restart in every stage, so a variant is named by stage and id; results.jsonl gives the match's (and otherwise the
+best one's: `best`) stage, id, family, rewrite, source line and file, and <va>.verify / <va>.log say the stage too.
 
 Big units (Mount & Blade: 200+ headers per unit): rwsweep compiles each variant through a cheaper unit once that unit
 reproduced the full unit's bytes for the target (--cheap, tools/cheapunit.py); stage 1's choice is passed to the later
@@ -131,15 +134,17 @@ def ci_secs(log, jobs):
     return 0 if not m else (int(m.group(1)) + jobs - 1) // jobs * float(m.group(2)) * 1.5
 
 
-def sweep(a, x, root, lst, families, budget, unit="auto", ci=None):
+def sweep(a, x, root, lst, families, budget, unit="auto", ci=None, stage=None):
     """One rwsweep run over the given families: (log, {id: row}, {id: (CI status, detail, .cpp)} of the variants and
-    combinations at bdiff 0, vdir, base, improved). ci: rwsweep's --ci CORPUS:VA.
+    combinations at bdiff 0, vdir, base, improved). ci: rwsweep's --ci CORPUS:VA. stage: rwsweep's --stage (each
+    stage's variants in their own directory: ids restart at v0000 in every stage).
     budget: rwsweep's --budget (it stops starting variants then and reports how far it got); the process itself is
     killed only when it overruns that by more than a few of its compiles."""
     import lbench
     argv = ["uv", "run", "--project", ROOT, os.path.join(HERE, "rwsweep.py"), os.path.relpath(x["src"], root),
             "--func", x["sym"], "--asm-vs", lst, "--jobs", str(a.jobs), "--families", families,
             "--budget", "%d" % max(30, budget), "--cheap", unit] + (["--ci", ci] if ci else []) + \
+        (["--stage", stage] if stage else []) + \
         ["--"] + rel_flags(x["flags"], root)
     env = dict(os.environ, C2_BUILD=lbench.c2_name(x["c2"]))
     log, killed = run_streaming(argv, root, env, max(30, budget), x["va"],
@@ -151,7 +156,8 @@ def sweep(a, x, root, lst, families, budget, unit="auto", ci=None):
         # rwsweep stops before its last line when a combination fails to compile (two alias rewrites both named
         # rw_a: C2374); its variant directory still appears in the compiler's paths
         m = re.search(r"work[\\/]rwsweep[\\/]([^\\/\s]+)[\\/]", log)
-        vdir = re.match(r"(.*)", os.path.join(ROOT, "work", "rwsweep", m.group(1))) if m else None
+        vdir = re.match(r"(.*)", os.path.join(ROOT, "work", "rwsweep", m.group(1), *([stage] if stage else []))) \
+            if m else None
     table = {}
     for ln in log.splitlines():
         m = re.match(r"\s*(v\d+)\s+(\w+)\s+\d+\s+\d+\s+(\d+)\*?\s+(\d+)\s+\d+\s+(.*)", ln)
@@ -165,15 +171,36 @@ def sweep(a, x, root, lst, families, budget, unit="auto", ci=None):
     return log, table, cis, vdir.group(1) if vdir else None, base, improved
 
 
-def verify(x, outdir, table, cis):
+def described(table, vdir, v):
+    """{family, rewrite, line} of a variant id (or a combination `v0003+v0010`) from the stage's table and its
+    variants.jsonl (rwsweep writes every variant's there, measured or not)."""
+    ds = {}
+    try:
+        for ln in open(os.path.join(vdir, "variants.jsonl")):
+            d = json.loads(ln)
+            ds[d["id"]] = d
+    except (OSError, TypeError, ValueError):
+        pass
+    parts = [dict(ds.get(i, {}), **{k: table[i][k] for k in ("family", "rewrite") if k in table.get(i, {})})
+             for i in v.split("+")]
+    if len(parts) == 1:
+        return {k: parts[0].get(k) for k in ("family", "rewrite", "line")}
+    return dict(family="combo", rewrite=" + ".join("%s: %s" % (i, p.get("rewrite")) for i, p in zip(v.split("+"), parts)),
+                line=[p.get("line") for p in parts])
+
+
+def verify(x, outdir, table, cis, stage=None, vdir=None):
     """rwsweep's CI verdicts (cis) written to <va>.verify; the first MATCH, singles by how readable their family is,
-    then combinations, kept as <va>.cpp and <va>.diff. -> dict(variant, family, rewrite) or None."""
+    then combinations, kept as <va>.cpp and <va>.diff. -> dict(variant, family, rewrite, line, stage, path) or None.
+    Each .verify line names the stage, the variant's file and its rewrite: ids restart in every stage."""
     def rank(v):
         fam = table.get(v, {}).get("family")
         return ("+" in v, READABLE.index(fam) if fam in READABLE else 99, v)
     with open(os.path.join(outdir, x["va"] + ".verify"), "a") as f:
         for v in sorted(cis, key=rank):
-            f.write("%s %s %s\n" % (v, cis[v][0], cis[v][1]))
+            d = described(table, vdir, v)
+            f.write("%s%s %s %s | %s line %s: %s | %s\n" % ("stage %s " % stage if stage else "", v, cis[v][0], cis[v][1],
+                                                         d.get("family"), d.get("line"), d.get("rewrite"), cis[v][2]))
     for v in sorted(cis, key=rank):
         st, _det, p = cis[v]
         if st != "MATCH":
@@ -183,7 +210,9 @@ def verify(x, outdir, table, cis):
         d = subprocess.run(["diff", "-u", x["src"], p], capture_output=True, text=True).stdout
         with open(os.path.join(outdir, x["va"] + ".diff"), "w") as f:
             f.write(d)
-        return dict(variant=v, family=table.get(v, {}).get("family", "combo"), rewrite=table.get(v, {}).get("rewrite", v))
+        d = described(table, vdir, v)
+        return dict(variant=v, family=d.get("family") or "combo", rewrite=d.get("rewrite") or v, line=d.get("line"),
+                    stage=stage, path=p)
     return None
 
 
@@ -217,11 +246,19 @@ def run_one(a, corp, x, outdir):
     lst = os.path.join(outdir, x["va"] + ".s")
     write_listing(corp.image(), row, lst)
     stages = [a.families] if a.families else STAGES
-    logs, best, unit = [], None, a.cheap
+    logs, best, unit, cleaned = [], None, a.cheap, False
     for k, fams in enumerate(stages):
+        stage = "s%d" % (k + 1)
         log, table, cis, vdir, base, improved = sweep(a, x, root, lst, fams, a.timeout - (time.time() - t0), unit,
-                                                      ci="%s:%s" % (os.path.abspath(corp.path), x["va"]))
-        logs.append("### stage %d: %s\n%s" % (k + 1, fams, log))
+                                                      ci="%s:%s" % (os.path.abspath(corp.path), x["va"]), stage=stage)
+        if not cleaned and vdir and os.path.basename(vdir) == stage:
+            # an earlier run's later stages: gone, so every stage directory left is this run's
+            import shutil
+            cleaned = True
+            for sib in os.listdir(os.path.dirname(vdir)):
+                if re.fullmatch(r"s\d+", sib) and sib != stage:
+                    shutil.rmtree(os.path.join(os.path.dirname(vdir), sib), ignore_errors=True)
+        logs.append("### stage %d: %s (variants: %s)\n%s" % (k + 1, fams, vdir, log))
         res["stages"] = k + 1
         if re.search(r"^no variant: ", log, re.M):
             # no site for these families: no evidence either way, so the next stage runs (until 2026-12-01 an empty
@@ -247,11 +284,15 @@ def run_one(a, corp, x, outdir):
             res["baseline_bdiff"] = base[1]
         if table:
             b = min(t["bdiff"] for t in table.values())
+            if best is None or b < best:
+                v = min((t["bdiff"], t["rdiff"], i) for i, t in table.items())[2]
+                res["best"] = dict(described(table, vdir, v), variant=v, stage=k + 1, bdiff=table[v]["bdiff"],
+                                   rdiff=table[v]["rdiff"], path=os.path.join(vdir, v, v + ".cpp") if vdir else None)
             best = b if best is None else min(best, b)
         if cis:
             for st, _d, _p in cis.values():
                 res.setdefault("ci", {})[st] = res.get("ci", {}).get(st, 0) + 1
-            hit = verify(x, outdir, table, cis)
+            hit = verify(x, outdir, table, cis, k + 1, vdir)
             if hit:
                 res.update(status="MATCH", **hit)
                 break

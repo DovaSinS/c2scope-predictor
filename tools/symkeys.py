@@ -10,8 +10,12 @@ usage: symkeys.py keys    <src> --func F [--all] [--brief] [--grep RE] [--phase 
        symkeys.py levers  <src> --func F --site LINE:A>B [--site ..] [--sites-file F] [--classes frame,tmp,glob]
                           [--n ..|--max N] [--depth 1|2|3] [--pool K] [--per-expansion]   (several wanted orders at once)
        symkeys.py compare <src> --func F [EDIT..] --vs VARIANT.json      (prediction vs a traced variant)
-       symkeys.py export  <src> --func F --out FILE.json
+       symkeys.py export  <src> --func F --out FILE.json [--trim]
    Every command takes --from FILE.json (an export) instead of <src>: no compile.  --c2 13.10 / 15.00 / 17.00 (x64) as usual.
+   A traced command prints progress to stderr (`symkeys: [N s] ...`: the compile's functions so far and log size every
+   30 s, then the parse) and parses only the --func functions.  --trim (--func one function): the unit is traced
+   without the file-scope definitions F does not reach by name (cheapunit's trim, #line kept): on Mount & Blade's
+   agent_logic.cpp the whole unit logs 1000+ functions for one (symkeys.md section 5; `$T<n>` names then differ: c1xx numbers them across the unit).
 
 keys     one row per symbol in key order: key, pool class, kind, name (user variable or parameter; `base+off.ty`
          field view; `$T<fekey>` a c1xx temporary, named as in the /FAsc listing; `$tN` / `$fN` unnamed temp / frame
@@ -58,7 +62,7 @@ frame only) and are reused first.  The replay is exact for the traced stream; an
 change makes those allocations and no others (the construct table in symkeys.md section 4 says what each construct
 allocates).
 """
-import argparse, collections, json, os, re, sys
+import argparse, collections, json, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace
 
@@ -193,13 +197,16 @@ def _str(v):
     return v[1:-1] if v.startswith('"') else None
 
 
-def parse(text, hooks, img):
+def parse(text, hooks, img, want=None):
     """-> [Func] in compile order.  c2 17.00 compiles each function on one of its worker threads (SymInit and the
     symbol table are per thread): the log's `# thread N` lines say whose events follow, and each thread's events
-    are parsed on their own; functions are ordered by their SymInit."""
+    are parsed on their own; functions are ordered by their SymInit.
+    want(name): parse only the functions whose name (OptFuncExpr's) it accepts; the others' lines are dropped first
+    (each function's events start at its SymInit and nothing carries over, so this is the same Func for those kept).
+    A big unit's log holds hundreds of functions and the target is one (Mount & Blade 0x44eb00)."""
     lines = text.splitlines()
     if not any(ln.startswith("# thread ") for ln in lines):
-        return _parse(list(enumerate(lines)), img)
+        return _parse(_select(list(enumerate(lines)), want), img)
     groups, head, thr = {}, [], "0"
     for i, ln in enumerate(lines):
         if ln.startswith("# thread "):
@@ -210,9 +217,44 @@ def parse(text, hooks, img):
             groups.setdefault(thr, []).append((i, ln))
     funcs = []
     for t in groups:
-        funcs += _parse(head + groups[t], img)
+        funcs += _parse(_select(head + groups[t], want), img)
     funcs.sort(key=lambda f: f.order)
     return funcs
+
+
+SEEN_NAMES = []         # the function names _select saw (for "no function matching" when it kept none)
+
+
+def _select(lines, want):
+    """The numbered lines without the functions (SymInit to the next SymInit) whose name want() rejects; a function
+    without a name (no OptFuncExpr) is dropped too (no command selects it). Lines before the first SymInit stay."""
+    if want is None:
+        return lines
+    rk = {v: k for k, v in ROLE.items()}
+    init, opt = rk.get("init"), rk.get("opt")
+    if init is None or opt is None:
+        return lines
+    pi, po = re.compile(r"E \S+ \S+ %d\b" % init), re.compile(r"E \S+ \S+ %d\b" % opt)
+    out, cur, name = [], None, None
+    del SEEN_NAMES[:]
+    for item in lines:
+        ln = item[1]
+        if ln[:2] == "E " and pi.match(ln):
+            if cur is not None and name is not None and want(name):
+                out += cur
+            cur, name = [item], None
+        elif cur is None:
+            out.append(item)
+        else:
+            cur.append(item)
+            if name is None and ln[:2] == "E " and po.match(ln):
+                v = _vals(ln.partition("|")[2])
+                name = _str(v[0]) if v else None
+                if name:
+                    SEEN_NAMES.append(name)
+    if cur is not None and name is not None and want(name):
+        out += cur
+    return out
 
 
 def _parse(lines, img):
@@ -2690,15 +2732,104 @@ OPNAMES = c2trace.c2build.get("opnames", {}) or {}
 IMM_ROLES = ("immnew", "immwalk", "immfree", "newgr")    # keys --imm (a build table's optional roles)
 
 
-def trace(src, cl, imm=False):
+T0 = time.time()
+PROGRESS_EVERY = 30         # seconds between progress lines while the traced compile runs
+
+
+SHOW_PROGRESS = False       # symkeys' own command line turns it on (main); a tool that calls trace() stays quiet
+
+
+def progress(msg):
+    """One `symkeys: [N s] ...` line on stderr, flushed (a big unit's export takes minutes: say where it is)."""
+    if not SHOW_PROGRESS:
+        return
+    sys.stderr.write("symkeys: [%d s] %s\n" % (time.time() - T0, msg))
+    sys.stderr.flush()
+
+
+def _watch_log(path, init_idx, stop):
+    """While the traced compile runs: every PROGRESS_EVERY s, the log's size and the functions c2 has started (SymInit
+    entries), read incrementally from the growing log."""
+    pos, nfun, rest = 0, 0, b""
+    pat = re.compile(rb"^E \S+ \S+ %d\b" % init_idx, re.M)
+    t0 = time.time()
+    while not stop.wait(PROGRESS_EVERY):
+        try:
+            with open(path, "rb") as fp:
+                fp.seek(pos)
+                chunk = fp.read()
+        except OSError:
+            progress("compiling (%d s; no log yet: the front end is reading the unit)" % (time.time() - t0))
+            continue
+        pos += len(chunk)
+        chunk = rest + chunk
+        cut = chunk.rfind(b"\n") + 1
+        nfun += len(pat.findall(chunk, 0, cut))
+        rest = chunk[cut:]
+        progress("compiling (%d s): %d functions started by c2, log %.1f MB" % (time.time() - t0, nfun, pos / 1e6))
+
+
+def trimmed(src, func, keep):
+    """--trim: the unit without the file-scope definitions `func` does not reach by name (cheapunit's trim, with
+    #line so every line keeps its number and __FILE__ is the source's), written to keep/<the source's name>.
+    -> (path, extra cl args (/I<the source's directory>, which #line does not give), what was removed) or None when
+    `func` names no single definition of the unit or nothing can be removed."""
+    import cheapunit
+    try:
+        text = open(src, errors="replace").read()
+    except OSError:
+        return None
+    us = cheapunit.unit_for(text, func, path=src, kinds=("trim",)) if func and not func.startswith("~") else []
+    if not us:
+        return None
+    u = us[0]
+    p = os.path.join(keep, "src", os.path.basename(src))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as fp:
+        fp.write(u.make(text))
+    return p, u.cl_extra(), "%d of %d file-scope definitions removed" % (len(u.cut), len(cheapunit._fs_functions(text)))
+
+
+def trace(src, cl, imm=False, func=None, trim=False):
+    """The unit's Func list (every function, or with `func` only those whose name c2trace.func_match()es it: the
+    others' events are skipped before they are parsed). Progress lines go to stderr (progress()).
+    trim: compile the unit without the definitions `func` does not reach (trimmed()): on a big unit most of the
+    traced compile is the other functions (Mount & Blade agent_logic.cpp: 1000+ functions logged for one)."""
+    import shutil, tempfile, threading
     roles = [r for r in HOOKS if imm or r not in IMM_ROLES]
     ROLE.clear()
     ROLE.update(enumerate(roles))
-    img, hooks, rc, out, text = c2trace.run_trace(src, [HOOKS[r] for r in roles], cl, maxn=None,
-                                                  func=False)   # unfiltered: keys are assigned outside F's compile
+    keep = tempfile.mkdtemp(prefix="symkeys_")
+    tr = trimmed(src, func, keep) if trim else None
+    if trim and not tr:
+        progress("--trim: %s names no single definition of the unit (or none can be removed): the whole unit"
+                 % (func or "no --func"))
+    stop = threading.Event()
+    w = threading.Thread(target=_watch_log, args=(os.path.join(keep, "c2trace.log"), roles.index("init"), stop),
+                         daemon=True)
+    progress("tracing %s (%s)" % (os.path.basename(src), "trimmed: " + tr[2] if tr else
+                                  "one compile of the whole unit, every function logged%s" % (
+                                      "" if trim or not func else "; --trim compiles only what --func reaches")))
+    if SHOW_PROGRESS:
+        w.start()
+    try:
+        # unfiltered (func=False): keys are assigned before _CurFunc names the function
+        img, hooks, rc, out, text = c2trace.run_trace(tr[0] if tr else src, [HOOKS[r] for r in roles],
+                                                      (tr[1] + cl) if tr else cl, maxn=None, keep=keep, quiet=True,
+                                                      func=False)
+    finally:
+        stop.set()
+        if w.is_alive():
+            w.join()
+        shutil.rmtree(keep, ignore_errors=True)
+    hit = c2trace.STATS.get("cached")
+    progress("traced%s: log %.1f MB; parsing" % (" (from the compile cache)" if hit else "", len(text) / 1e6))
     if rc:
         sys.stdout.write(out)
-    return parse(text, hooks, img)
+    funcs = parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None)
+    progress("parsed %d function%s%s" % (len(funcs), "" if len(funcs) == 1 else "s",
+                                         " (those matching --func; the others skipped unparsed)" if func else ""))
+    return funcs
 
 
 def to_json(funcs):
@@ -2847,7 +2978,7 @@ def run_rust(a, cl):
             sys.exit("need <src> or --from")
         fd, tmp = tempfile.mkstemp(suffix=".json", prefix="symkeys_")
         with os.fdopen(fd, "w") as fp:
-            json.dump(to_json(trace(a.src, cl)), fp)
+            json.dump(to_json(trace(a.src, cl, func=a.func, trim=a.trim)), fp)
         path = tmp
     argv = [a.cmd] + edits + ["--from", path, "--func", a.func or ""]
     for opt, v in (("--phase", a.phase), ("--grep", a.grep), ("--show", a.show), ("--var", a.var), ("--to", a.to),
@@ -2873,6 +3004,8 @@ def run_rust(a, cl):
 
 
 def main(argv=None):
+    global SHOW_PROGRESS
+    SHOW_PROGRESS = True
     argv = sys.argv[1:] if argv is None else argv
     cl = []
     if "--" in argv:
@@ -2906,6 +3039,8 @@ def main(argv=None):
     ap.add_argument("--line")
     ap.add_argument("--pass", dest="pass_", type=int)
     ap.add_argument("--leaves", action="store_true")
+    ap.add_argument("--trim", action="store_true", help="trace the unit without the file-scope definitions --func (one "
+                    "function) does not reach by name: a big unit's export in a fraction of the time (symkeys.md 5)")
     ap.add_argument("--imm", action="store_true", help="keys (13.00.9044): also trace and print the immediate table "
                     "(constants / addresses held in registers: no key; their bucket, c1 number and globreg numbers)")
     ap.add_argument("--n")
@@ -2950,11 +3085,13 @@ def main(argv=None):
             ap.error("need <src> or --from")
         if a.imm and not all(r in HOOKS for r in IMM_ROLES):
             sys.exit("--imm: this build table has no immediate-table hooks (13.00.9044 only)")
-        funcs = trace(a.src, cl, imm=a.imm)
+        funcs = trace(a.src, cl, imm=a.imm, func=a.func, trim=a.trim)
     sel = [f for f in funcs if f.name and c2trace.func_match(a.func, f.name)]
     if a.func and not sel:
-        sys.exit("no function matching %s (compiled: %s)" % (a.func, ", ".join(f.name or "?" for f in funcs)))
+        sys.exit("no function matching %s (compiled: %s)" % (a.func, ", ".join(SEEN_NAMES or [f.name or "?" for f in funcs])))
     if a.cmd == "export":
+        if not a.from_:
+            progress("writing %s" % a.out)
         json.dump(to_json(sel), open(a.out, "w"))
         print("wrote %s (%d functions)" % (a.out, len(sel)))
         return 0

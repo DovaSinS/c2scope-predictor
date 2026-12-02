@@ -1105,9 +1105,11 @@ def il_passes():
     return cg, low, final
 
 
-def trace_bundle(src, cl, keep=None):
+def trace_bundle(src, cl, keep=None, func=None, trim=False):
     """One traced compile: the symkeys events (Func list), and per function the sort pointers, the IL at codegen and
-    at the encoder, and our listing.  -> (funcs, bundle dict)."""
+    at the encoder, and our listing.  -> (funcs, bundle dict).  func: only the functions c2trace.func_match()es
+    (symkeys.parse's want: the rest of a big unit is neither parsed nor exported). trim: symkeys --trim (the unit
+    without the definitions func does not reach)."""
     import symkeys, c2il, tsweep
     roles = [r for r in symkeys.HOOKS if r not in symkeys.IMM_ROLES]
     specs = [symkeys.HOOKS[r] for r in roles]
@@ -1119,11 +1121,17 @@ def trace_bundle(src, cl, keep=None):
     symkeys.ROLE.update(enumerate(roles))
     import tempfile
     keep = keep or tempfile.mkdtemp(prefix="opsites_")
-    img, hooks, rc, out, text = c2trace.run_trace(src, specs + [p + c2il.SPEC for p in ils], cl, maxn=None,
-                                                  func=False, keep=keep, quiet=True)
+    tr = symkeys.trimmed(src, func, keep) if trim else None
+    symkeys.progress("tracing %s (%s, IL dumps)" % (os.path.basename(src), "trimmed: " + tr[2] if tr else
+                                                    "one compile of the whole unit, every function logged"))
+    img, hooks, rc, out, text = c2trace.run_trace(tr[0] if tr else src, specs + [p + c2il.SPEC for p in ils],
+                                                  (tr[1] + cl) if tr else cl, maxn=None, func=False, keep=keep,
+                                                  quiet=True)
     if rc:
         sys.stdout.write(out)
-    funcs = symkeys.parse(text, hooks, img)
+    symkeys.progress("traced: log %.1f MB; parsing" % (len(text) / 1e6))
+    funcs = symkeys.parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None)
+    symkeys.progress("parsed %d function%s" % (len(funcs), "" if len(funcs) == 1 else "s"))
     ptrs, ildump = _parse_extra(text, img, si, len(roles), [p for p in ils], symkeys)
     asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
     b = dict(version=BUNDLE_VERSION, build=c2trace.c2build.name(), src=os.path.abspath(src), cl=cl,
@@ -1235,7 +1243,9 @@ def prepare(a, cl, symkeys):
     else:
         if not a.src:
             sys.exit("need <src> or --asm-ours")
-        funcs, b = trace_bundle(a.src, cl, keep=a.keep)
+        # --asm-save keeps every function (a saved bundle may be read again with another --func)
+        funcs, b = trace_bundle(a.src, cl, keep=a.keep, func=None if a.asm_save else a.func,
+                                trim=getattr(a, "trim", False))
     if a.asm_save:
         json.dump(b, open(a.asm_save, "w"))
         print("# wrote %s" % a.asm_save)

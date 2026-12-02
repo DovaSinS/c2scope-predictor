@@ -302,7 +302,11 @@ static void out(const char *fmt, ...) {
     if (n > 0) blen += n;
 }
 
+/* The first 64 KB are never mapped (Windows reserves them): a NULL-based read fails here without the fault, which
+ * under wine is a signal and an exception dispatch (0.18 ms each, measured): a chain through a NULL pointer (symkeys'
+ * sortx hook: ~60 per event) made Mount & Blade agent_logic.cpp's trace minutes slower. Same result as the fault. */
 static int readd(DWORD a, DWORD *v) {
+    if (a < 0x10000) return 0;
     __try { *v = *(DWORD *)a; return 1; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 

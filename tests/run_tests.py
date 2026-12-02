@@ -458,6 +458,36 @@ def symkeys_tests():
           bool(m) and m.group(1) == m.group(2) and int(m.group(1)) >= 6, True)
 
 
+def symkeys_export_tests():
+    """symkeys on a big unit (Mount & Blade 0x44eb00, agent_logic.cpp: `export` ran into a 900 s timeout with no
+    output): progress lines on stderr; only the --func functions are parsed (the same Func as from a full parse);
+    --trim traces the unit without the definitions --func does not reach, the same export but for raw pointers."""
+    SK = os.path.join(HERE, "tests", "data", "symkeys.cpp")
+    d = tempfile.mkdtemp(prefix="skx_")
+    outs = {}
+    for tag, extra in (("all", ["--func", ""]), ("one", ["--func", "kinl"]), ("trim", ["--func", "kinl", "--trim"])):
+        outs[tag] = symkeys("export", SK, "--out", os.path.join(d, tag + ".json"), *(extra + FLAGS))
+
+    def norm(fs, name=None):
+        out = []
+        for f in fs:
+            if name and name not in f["name"]:
+                continue
+            f = dict(f, syms=[{k: v for k, v in s.items() if k not in ("ptr", "ssr")} for s in f["syms"]],
+                     events=[e[:3] if e[0] == "free" else e for e in f["events"]])
+            out.append(f)
+        return out
+    js = {t: json.load(open(os.path.join(d, t + ".json"))) for t in outs}
+    check("symkeys export: progress on stderr (tracing, parsed); --func parses only its functions, the same as from a "
+          "full parse; --trim (7 of 9 definitions removed here) gives the same export but for symbol pointers",
+          (bool(re.search(r"^symkeys: \[\d+ s\] tracing symkeys\.cpp", outs["one"], re.M)),
+           bool(re.search(r"^symkeys: \[\d+ s\] parsed 1 function \(those matching --func", outs["one"], re.M)),
+           len(js["all"]) > 3, norm(js["all"], "kinl") == norm(js["one"]),
+           bool(re.search(r"tracing symkeys\.cpp \(trimmed: \d+ of \d+ file-scope definitions removed\)", outs["trim"])),
+           norm(js["trim"]) == norm(js["one"])),
+          (True, True, True, True, True, True))
+
+
 def symkeys_more_tests():
     """n-ary sorts, optimiser temporaries, whatif --batch, levers --site (symkeys.md sections 3, 5, 7)."""
     NA = os.path.join(HERE, "tests", "data", "symkeys_nary.cpp")
@@ -734,6 +764,7 @@ else:
 
 if c2build.table() is None or "symkeys" in (c2build.get("hooks") or {}):
     symkeys_tests()
+    symkeys_export_tests()
     symkeys_more_tests()
     if BUILD.startswith(("13.10", "14.00", "15.00")):
         symkeys_levers_tests()
@@ -3245,6 +3276,146 @@ def cheapunit_tests():
 cheapunit_tests()
 
 
+def cheapunit_more_tests():
+    """cheapunit 2026-12-01 (Mount & Blade papercuts): the pch falls back when the text before the target does not
+    compile alone (0x4e6a70: vector<ArrSet>::size instantiated at the head's end, ArrSet completed after the target),
+    #line keeps the full unit's line numbers (and the source's name), unit_for() takes a plain source span, and
+    rwsweep --stage keeps each converge stage's vNNNN apart (mb4a: v0266 in the log was another stage's on disk)."""
+    import cheapunit, rwsweep, converge, msvc, types, io, contextlib
+    D = os.path.join(HERE, "tests", "data", "cheapunit")
+    tu = os.path.join(D, "unit.cpp")
+    text = open(tu).read()
+
+    # #line: every line of a cheap unit carries its full-unit number (base and a variant that adds lines)
+    def numbered_ok(unit_text, full_text):
+        full, n, bad = full_text.split("\n"), 1, []
+        for ln in unit_text.split("\n"):
+            m = re.match(r"#line (\d+)", ln)
+            if m:
+                n = int(m.group(1))
+                continue
+            if ln.strip() and ln != "#pragma hdrstop" and (n > len(full) or ln not in full[n - 1]):
+                bad.append(n)
+            n += 1
+        return bad
+    us = cheapunit.unit_for(text, "target", path=tu)
+    v = text.replace("int z = helper(x) + y;", "int z;\n\n    z = helper(x) + y;")
+    check("cheapunit #line: unit_for(text, name, path) gives pch+trim, pch, trim; each line keeps its number (base, and "
+          "a variant with 2 more lines); the first line names the source; cl_extra() is /I<its directory>",
+          ([u.kind for u in us], [numbered_ok(u.make(t), t) for u in us for t in (text, v)],
+           us[0].make(text).split("\n")[0], us[0].cl_extra()),
+          (["pch+trim", "pch", "trim"], [[]] * 6, '#line 1 "%s"' % tu.replace("\\", "/"), ["/I" + D]))
+    lo = text.index("int target")
+    check("cheapunit unit_for: a span, a position before the definition (a `// @ 0x..` marker) and the name give the "
+          "same unit", len({cheapunit.unit_for(text, w, path=tu)[1].make(text) for w in
+                            ("target", lo - 1, cheapunit.span_of(text, "target"))}), 1)
+
+    # __LINE__ in the code: the cheap unit reproduces the full unit's bytes with #line, not without (plain cl)
+    ln_src = os.path.join(D, "lineno.cpp")
+    lt = open(ln_src).read()
+    d = tempfile.mkdtemp(prefix="cu_line_")
+
+    def cbytes(name, src_text, extra=()):
+        p = os.path.join(d, name + ".cpp")
+        open(p, "w").write(src_text)
+        rc, out = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/FAsc", "/Fa" + os.path.join(d, name + ".asm"),
+                                  "/Fo" + os.path.join(d, name + ".obj")] + list(extra) + [p], capture=True)
+        return cheapunit.code_bytes(os.path.join(d, name + ".asm"), "?target@@YAHH@Z") if rc == 0 else out[-300:]
+    full = cbytes("full", lt)
+    tl = cheapunit.unit_for(lt, "target", path=ln_src, kinds=("trim",))[0]
+    t0 = cheapunit.unit_for(lt, "target", lines=False, kinds=("trim",))[0]
+    check("cheapunit #line: target() returns __LINE__ after a removed definition: the trim unit is the full unit's "
+          "bytes with #line (the source named, /FAsc compiles), other bytes without",
+          (cbytes("trim_line", tl.make(lt)) == full, cbytes("trim_noline", t0.make(lt)) == full, bool(full)),
+          (True, False, True))
+
+    # the pch fallback without a compile: the order of the attempts, what is kept, the failure when none builds
+    late = os.path.join(D, "pchlate.cpp")
+    lt2 = open(late).read()
+    u = cheapunit.unit_for(lt2, "target", kinds=("pch",))[0]
+    seen = []
+
+    def fake(u, source):
+        seen.append((u.pch_at, "#pragma hdrstop" in source and "struct Late {" in source))
+        if "struct Late {" not in source:
+            raise RuntimeError("pch.cpp(13) : error C2027: use of undefined type 'Late'")
+    p0 = u.pch_at
+    cheapunit.build_pch(u, fake)
+    att = cheapunit.pch_attempts(cheapunit.unit_for(lt2, "target", kinds=("pch",))[0])
+    u2 = cheapunit.unit_for(lt2, "target", kinds=("pch",))[0]
+    try:
+        cheapunit.build_pch(u2, lambda u, s: (_ for _ in ()).throw(RuntimeError("error C1076: limit")), tries=3)
+        err = None
+    except RuntimeError as e:
+        err = str(e)
+    check("cheapunit build_pch: the head alone fails, /Yc over the whole unit at the same point builds (reported); "
+          "the attempts go back over earlier points; when none builds: every reason, pch_at restored",
+          (seen, u.pch_at == p0, u.pch_whole, [f[2] for f in u.pch_failed], "C2027" in u.describe(),
+           [w for _p, w in att[:2]], all(a[0] < p0 for a in att[2:]), len(att) <= cheapunit.PCH_TRIES,
+           err and err.count("error C1076"), u2.pch_at == p0),
+          ([(p0, False), (p0, True)], True, True, ["head"], True, [False, True], True, True, 3, True))
+
+    # a real compile: rwsweep --cheap pch on pchlate.cpp: the head fails, the whole-unit pch reproduces the bytes;
+    # --stage puts the variants (and variants.jsonl: family, rewrite, line per id) under <dir>/<stage>
+    def rw(stage, *extra):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "rwsweep.py"), late, "--func", "target",
+                            "--families", "split,swap", "--jobs", "2", "--verify", "0", "--stage", stage] + list(extra) +
+                           ["--", "/TP"], capture_output=True, text=True, cwd=HERE)
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-1500:])
+        return r.stdout + r.stderr
+    o = rw("s1", "--cheap", "pch")
+    m = re.search(r"^(\d+) measured, (\d+) failed to compile", o, re.M)
+    vd = re.search(r"^variants: (\S+)/v<id>/v<id>\.cpp", o, re.M)
+    vj = [json.loads(l) for l in open(os.path.join(vd.group(1), "variants.jsonl"))] if vd else []
+    check("cheapunit: rwsweep --cheap pch on a head that does not compile alone: `pch at line 19 (head) did not build`, "
+          "the unit is the whole-unit pch and reproduces the full unit's bytes; every variant compiles",
+          (bool(re.search(r"^unit trial: pch +pch at line 19 \(head\) did not build: pch\.cpp\(13\) : error C20(27|36)", o, re.M)),
+           bool(re.search(r"^unit: pch \(pch of \d+ of \d+ bytes, to line 19, /Yc over the whole unit, 1 pch attempt "
+                          r"before failed: line 19 head: .*reproduces the full unit's \d+ instructions", o, re.M)),
+           m and int(m.group(1)) >= 2, m and m.group(2)), (True, True, True, "0"))
+    o2 = rw("s2", "--cheap", "full", "--budget", "1")
+    vd2 = re.search(r"^variants: (\S+)/v<id>/v<id>\.cpp", o2, re.M)
+    check("rwsweep --stage: stage directories side by side under the unit's (s1 kept when s2 runs); variants.jsonl "
+          "names each id's family, rewrite and source line",
+          (vd and os.path.basename(vd.group(1)), vd2 and os.path.dirname(vd2.group(1)) == os.path.dirname(vd.group(1)),
+           vd and os.path.isdir(os.path.join(vd.group(1), "v0000")),
+           bool(vj) and vj[0]["id"] == "v0000" and vj[0]["family"] in ("split", "swap") and vj[0]["rewrite"] and
+           22 <= vj[0]["line"] <= 26), ("s1", True, True, True))
+
+    # converge: rwsweep --stage per stage; a .verify line and the result name the stage, the file and the rewrite
+    seen_argv = []
+    vdir = os.path.join(tempfile.mkdtemp(prefix="cv_stage_"), "unit@b", "s2")
+    os.makedirs(os.path.join(vdir, "v0003"))
+    open(os.path.join(vdir, "v0003", "v0003.cpp"), "w").write(text)
+    open(os.path.join(vdir, "variants.jsonl"), "w").write(json.dumps(dict(id="v0003", family="swap",
+                                                                         rewrite="swap 2 at body line 4", line=19)) + "\n")
+    log = ("   id   family shape regs rdiff bdiff regdiff  rewrite\n"
+           "  v0003 swap       0    1     0      0     0  swap 2 at body line 4\n"
+           "ci: v0003        MATCH    bdiff 0 osz 40 of 40: %s\nvariants: %s/v<id>/v<id>.cpp\n" % (
+               os.path.join(vdir, "v0003", "v0003.cpp"), vdir))
+    saved = converge.run_streaming
+    converge.run_streaming = lambda argv, *x: (seen_argv.append(argv), (log, False))[1]
+    try:
+        lg, table, cis, vd3, base, improved = converge.sweep(
+            types.SimpleNamespace(jobs=1), dict(src=tu, sym="target", flags="/TP", va="00401000", c2="14.00"), HERE,
+            "x.s", "swap", 60, stage="s2")
+    finally:
+        converge.run_streaming = saved
+    od = tempfile.mkdtemp(prefix="cv_out_")
+    hit = converge.verify(dict(va="00401000", src=tu), od, table, cis, 2, vd3)
+    vline = open(os.path.join(od, "00401000.verify")).read()
+    check("converge: each stage runs rwsweep --stage s<k>; the match is named by stage, id, family, rewrite, line and "
+          "file; the .verify line says the stage and the rewrite",
+          (seen_argv[0][seen_argv[0].index("--stage") + 1], vd3 == vdir, hit and (hit["stage"], hit["variant"],
+           hit["family"], hit["line"], hit["path"]), vline.startswith("stage 2 v0003 MATCH") and "swap 2 at body line 4"
+           in vline),
+          ("s2", True, (2, "v0003", "swap", 19, os.path.join(vdir, "v0003", "v0003.cpp")), True))
+
+
+cheapunit_more_tests()
+
+
 def civerify_tests():
     """converge / rwsweep --ci: a variant at bdiff 0 is scored under the CI rule with the row's own compiler build.
     2026-12-01, Mount & Blade 0x43f6d0 (cl 13.10.3052): rwsweep printed 7 variants at bdiff 0 and converge scored them
@@ -3334,7 +3505,8 @@ def civerify_tests():
     if VERBOSE:
         print(log[-3000:], ver)
     check("civerify: converge verifies a 13.10.3052 row with 13.10.3052 (rwsweep --ci): MATCH at 64 bytes (14.00: 68)",
-          (size, res.get("status"), bool(re.search(r"^v\d+ MATCH bdiff 0 osz 64 of 64", ver, re.M)),
+          (size, res.get("status"), bool(re.search(r"^stage 1 v\d+ MATCH bdiff 0 osz 64 of 64 \| cmp line \d+: ", ver,
+                                                   re.M)),
            "bdiff 0 against the listing" in log, "MATCH candidate" in log), (64, "MATCH", True, True, False))
     a.families = "guard"                        # no `delete` in scan(): no variant, nothing compiled
     with contextlib.redirect_stdout(io.StringIO()):
