@@ -3519,6 +3519,171 @@ def civerify_tests():
 civerify_tests()
 
 
+def converge_share_tests():
+    """converge papercuts from Mount & Blade 0x4556d0 (Agent::update_controls, 8 KB, class structure; 2026-12-02):
+    the default --classes selected 0 rows without a word; stage 1 (alias) measured 424 of 951 variants in the whole
+    2 h and no later family ran; the measured table was lost when the run was killed after its cut-off; the unit
+    trials (why pch, not pch+trim) were not in the summary. No compile: rwsweep is stubbed."""
+    import types, io, contextlib, rwsweep, converge
+    import corpus as corpusmod
+    # rwsweep's spread order: families take turns, sites spread over the body, every id once
+    vs = [("alias", "a%d" % i, [(i * 10, i * 10, "x")]) for i in range(8)] + \
+         [("alias", "a%db" % i, [(i * 10 + 1, i * 10 + 1, "x")]) for i in range(8)] + \
+         [("swap", "s%d" % i, [(i * 10, i * 10, "x")]) for i in range(4)]
+    text = "".join("line %04d\n" % i for i in range(100))         # 10 characters a line: offset 10 * i is line i
+    o = rwsweep.spread_order(vs, text)
+    check("rwsweep spread_order: a permutation; families alternate; alias's first 4 sites are lines 0, 4, 2, 6 of 0-7 "
+          "(van der Corput), one variant per site before the second at any",
+          (sorted(o) == list(range(len(vs))), [vs[i][0] for i in o[:4]], [vs[i][1] for i in o if vs[i][0] == "alias"][:8],
+           [vs[i][1] for i in o if vs[i][0] == "swap"]),
+          (True, ["alias", "swap", "alias", "swap"], ["a0", "a4", "a2", "a6", "a1", "a5", "a3", "a7"],
+           ["s0", "s2", "s1", "s3"]))
+
+    # the pick_unit lines: a refused unit's time and first difference (both instructions); why the others were not taken
+    src_cu = os.path.join(HERE, "tests", "data", "cheapunit", "unit.cpp")
+    t = open(src_cu).read()
+    fn = rwsweep.body_of(t, "target")
+    run = lambda code, secs: types.SimpleNamespace(code=code, keys=[c[2] for c in code], secs=secs, gap=lambda *x: None)
+    full = run([(0, "8b44", "mov"), (4, "c3", "ret")], 10.0)
+    outs = {"unit_pch_trim": run([(0, "8b44", "mov"), (4, "c2", "ret")], 1.0), "unit_pch": run(list(full.code), 2.0),
+            "unit_trim": run(list(full.code), 9.0)}
+    U, buf, saved = [None], io.StringIO(), rwsweep.build_pch
+    rwsweep.build_pch = lambda u, d, cl: setattr(u, "pch", os.path.join(d, "unit.pch"))
+    try:
+        with contextlib.redirect_stdout(buf):
+            rwsweep.pick_unit(types.SimpleNamespace(cheap="auto", jobs=1, k=2), t, fn,
+                              [("split", "x", [(fn[2] + 3, fn[2] + 4, " ")])] * 5, full, None, None, None,
+                              lambda tag, tx, keep=False, unit=False: outs[tag], [], tempfile.mkdtemp(), U)
+    finally:
+        rwsweep.build_pch = saved
+    o = buf.getvalue()
+    tr = converge.unit_trials(o)
+    check("rwsweep pick_unit: a refused unit says its first difference (ours against the full unit's) and its time; "
+          "the unit line says why the others were not taken; converge reads every trial",
+          ("first change at 4: ret c2 against ret c3; 1.0 s per compile)" in o,
+           bool(re.search(r"^unit: pch .*; not taken: (pch\+trim refused: DIFFERENT code, trim slower, 9\.0 s|"
+                          r"trim slower, 9\.0 s, pch\+trim refused: DIFFERENT code)$", o, re.M)),
+           sorted((x["kind"], x["ok"], x["secs"]) for x in tr)),
+          (True, True, [("pch", True, 2.0), ("pch+trim", False, 1.0), ("trim", True, 9.0)]))
+
+    # stage shares: even splits the time left over the stages left; none gives stage 1 everything
+    A = lambda share, timeout=7200: types.SimpleNamespace(stage_share=share, timeout=timeout)
+    check("converge stage_budget: even = time left / stages left (unused time passes on); none = all of it",
+          (converge.stage_budget(A("even"), 0, 3), converge.stage_budget(A("even"), 1000, 2),
+           converge.stage_budget(A("even"), 5000, 1), converge.stage_budget(A("none"), 0, 3)),
+          (2400.0, 3100.0, 2200.0, 7200))
+
+    # run_one with rwsweep stubbed: stage 1 cut at its share hands on to stages 2 and 3, each with the time left
+    def stage_log(k, fams, cut):
+        return ("1 variables, 3 statements, 951 variants (%s 951)\n"
+                "baseline: 2090 instructions, rdiff 6, bdiff 13, regdiff 26\n" % fams.split(",")[0] +
+                ("unit trial: pch+trim same bytes, 24.6 s per compile\nunit trial: pch      same bytes, 21.7 s per "
+                 "compile\nunit trial: trim     DIFFERENT code (2090 instructions against 2090; first change at 1a: "
+                 "mov 8b45 against mov 8b4d; 42.0 s per compile)\n" if k == 1 else
+                 "unit trial: pch      same bytes, 21.5 s per compile\n") +
+                "unit: pch (pch of 1 of 2 bytes): reproduces the full unit's 2090 instructions byte for byte, 21.7 s "
+                "per compile against 43.8 s for the full unit\n"
+                "estimate: 951 variants x 21.7 s / 3 jobs = ~6877 s\n" +
+                ("CUT OFF: the deadline passed after 300 of 951 variants (2300 s measuring, 2400 s in all); 651 not "
+                 "measured (measured in spread order: a sample over the families and the body; skipped: %s 651)\n"
+                 % fams.split(",")[0] if cut else "") +
+                "300 measured, 0 failed to compile, 299 changed nothing\n   id   family shape regs rdiff bdiff regdiff  "
+                "rewrite\n  v0007 %s       0    1     6     12     25  r%d\nvariants: /nowhere/s%d/v<id>/v<id>.cpp\n"
+                % (fams.split(",")[0], k, k))
+    calls, clock = [], [0.0]
+
+    def fake_sweep(a, x, root, lst, fams, budget, unit="auto", ci=None, stage=None):
+        calls.append((stage, round(budget), unit))
+        clock[0] += budget if stage != "s3" else 10
+        lg = stage_log(int(stage[1:]), fams, stage != "s3")
+        tb = {"v0007": dict(family=fams.split(",")[0], rdiff=6, bdiff=12, rewrite="r")}
+        return lg, tb, {}, os.path.join(vroot, stage), (6, 13), False
+    vroot = tempfile.mkdtemp(prefix="cv_vroot_")
+    saved = (converge.sweep, converge.not_rewritable, converge.write_listing, converge.time.time)
+    converge.sweep, converge.not_rewritable = fake_sweep, lambda x: None
+    converge.write_listing = lambda img, row, path: None
+    converge.time.time = lambda: clock[0]
+    x = dict(va="004556d0", size=8252, cls="structure", sym="?update_controls@Agent@@QAEXM@Z", src=src_cu, flags="/TP",
+             c2="13.10.3052")
+    corp = types.SimpleNamespace(rows=[dict(x)], image=lambda: None, path="mb.jsonl")
+    od = tempfile.mkdtemp(prefix="cv_share_")
+    try:
+        a = types.SimpleNamespace(families=None, jobs=3, timeout=7200, cheap="auto", all_stages=False,
+                                  stage_share="even")
+        res = converge.run_one(a, corp, x, od)
+        calls_even = list(calls)
+        del calls[:]
+        clock[0] = 0.0
+        a.stage_share = "none"
+        res_none = converge.run_one(a, corp, x, od)
+    finally:
+        converge.sweep, converge.not_rewritable, converge.write_listing, converge.time.time = saved
+    check("converge --stage-share even: stage 1 (2400 s of 7200) is cut and the next stages run on the time left "
+          "(2400, 2400), the cheap unit passed on; results.jsonl has budgets, cuts with skipped per family, unit "
+          "trials (trim's first difference); --stage-share none: stage 1 takes 7200 s and its cut ends the row",
+          (calls_even, res["budgets"], [(c["stage"], c["measured"], c["of"], c["skipped"]) for c in res["cuts"]],
+           res["stages"], [(u["stage"], u["kind"], u["ok"]) for u in res["unit_trials"]],
+           "first change at 1a: mov 8b45 against mov 8b4d" in res["unit_trials"][2]["result"],
+           res["unit"], res["best"]["stage"], calls[:], res_none["stages"], res_none["stop"]),
+          ([("s1", 2400, "auto"), ("s2", 2400, "pch"), ("s3", 2400, "pch")], [2400, 2400, 2400],
+           [(1, 300, 951, {"alias": 651}), (2, 300, 951, {"split": 651})], 3,
+           [(1, "pch+trim", True), (1, "pch", True), (1, "trim", False), (2, "pch", True), (3, "pch", True)], True,
+           "pch", 1, [("s1", 7200, "auto")], 1, "cut off: stage 1: 300 of 951 variants measured"))
+
+    # cmd_run: 0 rows of the chosen classes are counted per class (and how to include them); --from defaults to the
+    # newest src run with DIFF rows, refused when two are equally new
+    d = tempfile.mkdtemp(prefix="cv_from_")
+    cp = os.path.join(d, "corpus", "cvt.jsonl")
+    os.makedirs(os.path.dirname(cp))
+    with open(cp, "w") as f:
+        f.write(json.dumps(dict(corpus="cvt", image="none.exe", arch="x86", c2="13.10.3052", flags="/O2")) + "\n")
+        f.write(json.dumps(dict(va="004556d0", size=8252, status="nonmatching")) + "\n")
+
+    def lrun(tag, when, rows):
+        p = os.path.join(d, "lbench", "cvt", tag)
+        os.makedirs(p)
+        json.dump(dict(task="src", corpus="cvt", when=when), open(os.path.join(p, "summary.json"), "w"))
+        open(os.path.join(p, "results.jsonl"), "w").write("".join(json.dumps(r) + "\n" for r in rows))
+    row = dict(va="004556d0", size=8252, status="DIFF", cls="structure", sym="?update_controls@Agent@@QAEXM@Z")
+    lrun("old", "2026-11-30 20:59", [row, dict(row, va="00401000", cls="structure")])
+    lrun("matched", "2026-12-01 09:53", [dict(row, status="MATCH")])
+    saved = (converge.LBENCH, converge.CORPORA)
+    converge.LBENCH, converge.CORPORA = os.path.join(d, "lbench"), os.path.join(d, "corpus")
+    args = lambda **kw: types.SimpleNamespace(**dict(dict(corpus=cp, from_=None, classes="schedule,copies", vas=None,
+                                                          max_size=None, limit=None, tag="t"), **kw))
+
+    def cmd(**kw):
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                converge.cmd_run(args(**kw))
+            return buf.getvalue(), 0
+        except SystemExit as e:
+            return buf.getvalue() + (e.code if isinstance(e.code, str) else ""), e.code
+    try:
+        o1, rc1 = cmd(vas="0x4556d0")
+        o2, rc2 = cmd()
+        help_text = converge.where_help()
+        lrun("new_a", "2026-12-02 10:00", [row])
+        lrun("new_b", "2026-12-02 10:00", [row])
+        o3, rc3 = cmd()
+    finally:
+        converge.LBENCH, converge.CORPORA = saved
+    check("converge run: 0 rows of --classes: the left-out rows are counted per class and how to include them is said "
+          "(exit 1, nothing run); --from defaults to the newest src run with DIFF rows (a run of matched rows is "
+          "passed over) and says so; two equally new runs are refused; --help lists the corpus and its runs",
+          (bool(re.search(r"^--from \S*old \(the newest lbench --task src run of cvt with --vas", o1, re.M)),
+           "0 rows selected (class structure not in --classes schedule,copies: structure 1); --classes "
+           "schedule,copies,structure includes them" in o1, rc1,
+           "structure 2" in o2, rc2, "2 src runs of cvt are equally new" in o3, rc3 != 0,
+           bool(re.search(r"^  cvt: matched 2026-12-01 1/0, old 2026-11-30 2/2$", help_text, re.M))),
+          (True, True, 1, True, 1, True, True, True))
+
+
+converge_share_tests()
+
+
+
 def untraced_tests():
     """Temps with no Color pop and no RegAssign pick (Mount & Blade 0x529c30 t437, 0x43c9c0 t385/t386, 0x524420 t814),
     commutative two-address votes in regmap (0x524420 t728), and a closed stdout (rasim / c2trace | head)."""

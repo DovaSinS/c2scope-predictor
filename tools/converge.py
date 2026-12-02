@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """The convergence driver: written sources that miss only in the back end, searched to a byte-exact rewrite.
 
-usage: converge.py run CORPUS --from RUNDIR [--classes schedule,copies,regalloc,frame] [--limit N] [--vas VA,VA] [--jobs J]
-                         [--tag NAME] [--families F,F] [--max-size B] [--timeout S] [--cheap auto|full|pch|trim|pch+trim]
+usage: converge.py run CORPUS [--from RUNDIR] [--classes schedule,copies,regalloc,frame] [--limit N] [--vas VA,VA]
+                         [--jobs J] [--tag NAME] [--families F,F] [--max-size B] [--timeout S] [--stage-share even|none]
+                         [--cheap auto|full|pch|trim|pch+trim]
        converge.py show OUTDIR
 
-RUNDIR is an lbench `--task src` run: each function's own source compiled and its miss classified (diffclass.py).
+RUNDIR is an lbench `--task src` run: each function's own source compiled and its miss classified (diffclass.py);
+without --from, the newest finished one of the corpus with DIFF rows (with --vas: with those rows) is used and named.
+`converge.py run --help` lists the corpora (work/corpus) and their src runs (work/lbench/<corpus>/<tag>). Rows of
+classes outside --classes (default schedule,copies) are counted per class when they leave a selection.
 For each function of the chosen classes, smallest first:
   1. the original's listing is written from the image (tsweep's `VA mnemonic operands` form);
   2. rwsweep searches the meaning-preserving rewrite families (alias, split, swap, cmp, cflow, subst, touch, wrap, ...)
@@ -24,12 +28,16 @@ best one's: `best`) stage, id, family, rewrite, source line and file, and <va>.v
 
 Big units (Mount & Blade: 200+ headers per unit): rwsweep compiles each variant through a cheaper unit once that unit
 reproduced the full unit's bytes for the target (--cheap, tools/cheapunit.py); stage 1's choice is passed to the later
-stages. --timeout caps a row; each stage gets the rest as rwsweep's --budget and stops at twice what its measured
-compile time predicts, keeping what it measured (results.jsonl: unit, compile_s, cut). A function whose body is not in
+stages; each candidate's trial (same bytes and time, or why it was refused) is in results.jsonl (`unit_trials`) and on
+the row's `unit trials:` line. --timeout caps a row; with --stage-share even (the default) each stage gets the row's
+time left / the stages left as rwsweep's --budget (unused time passes on), measures in spread order (families take
+turns, sites spread over the body) and a stage cut at its share hands on to the next one; it also stops at twice what
+its measured compile time predicts, keeping what it measured (results.jsonl: unit, compile_s, budgets, cut, cuts with
+the skipped variants per family). A function whose body is not in
 its unit (a template member instantiated from a header) is SKIP with where the body is, without a compile. rwsweep's
 unit / estimate / progress / CUT OFF lines are relayed while a row runs (docs/c2/tracer.md "converge").
 """
-import argparse, collections, json, os, re, subprocess, sys, time
+import argparse, collections, glob, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -216,6 +224,36 @@ def verify(x, outdir, table, cis, stage=None, vdir=None):
     return None
 
 
+def stage_budget(a, elapsed, stages_left):
+    """rwsweep's --budget for the next stage: with --stage-share even, the row's time left split evenly over the
+    stages left (what a stage does not use passes on to the later ones); with none, all of the time left (stage 1 of a
+    big function then measured 424 of 951 alias variants in 2 h and no later family ran: M&B 0x4556d0)."""
+    left = a.timeout - elapsed
+    return left / max(1, stages_left) if getattr(a, "stage_share", "even") == "even" else left
+
+
+UNIT_TRIAL = re.compile(r"^unit trial: (\S+)\s+(.*)$", re.M)
+
+
+def unit_trials(log):
+    """rwsweep's cheap-unit trials: [{kind, ok, secs, result}] (result: `same bytes, ..` or why it was refused:
+    `DIFFERENT code (..; first change at OFF: ours against the full unit's; S s per compile)`, a pch that did not
+    build, ...). The full unit's own time is in the `unit:` line."""
+    out = []
+    for kind, what in UNIT_TRIAL.findall(log):
+        m = re.search(r"([\d.]+) s per compile", what)
+        out.append(dict(kind=kind, ok=what.startswith("same bytes"), secs=float(m.group(1)) if m else None,
+                        result=what.strip()[:400]))
+    return out
+
+
+def trials_summary(trials):
+    """One line of a row's unit trials: `pch+trim same bytes 24.6 s, pch same bytes 21.7 s, trim DIFFERENT code
+    (..)`; a pch attempt that did not build is shown with its reason too."""
+    return ", ".join("%s %s" % (t["kind"], "same bytes %.1f s" % t["secs"] if t["ok"] and t["secs"] is not None
+                                else t["result"]) for t in trials)
+
+
 def not_rewritable(x):
     """Why the row's function cannot be rewritten in its source (its body is not in the unit: a template member
     instantiated from a header, an inline member of a header's class), or None. No compile."""
@@ -249,7 +287,9 @@ def run_one(a, corp, x, outdir):
     logs, best, unit, cleaned = [], None, a.cheap, False
     for k, fams in enumerate(stages):
         stage = "s%d" % (k + 1)
-        log, table, cis, vdir, base, improved = sweep(a, x, root, lst, fams, a.timeout - (time.time() - t0), unit,
+        budget = stage_budget(a, time.time() - t0, len(stages) - k)
+        res.setdefault("budgets", []).append(round(budget))
+        log, table, cis, vdir, base, improved = sweep(a, x, root, lst, fams, budget, unit,
                                                       ci="%s:%s" % (os.path.abspath(corp.path), x["va"]), stage=stage)
         if not cleaned and vdir and os.path.basename(vdir) == stage:
             # an earlier run's later stages: gone, so every stage directory left is this run's
@@ -270,16 +310,26 @@ def run_one(a, corp, x, outdir):
             res.update(status="ERROR", stop="rwsweep crashed in stage %d: %s" % (k + 1, log.strip().splitlines()[-1][:200]))
             break
         res["variants"] += len(table)
-        m = re.search(r"^unit: (\S+?)[: ]", log, re.M)
+        trials = unit_trials(log)
+        if trials:
+            res.setdefault("unit_trials", []).extend(dict(t, stage=k + 1) for t in trials)
+        m = re.search(r"^unit: (\S+?)[: ](.*)", log, re.M)
         if m:
             res["unit"] = m.group(1)
+            res["unit_line"] = ("unit: " + m.group(1) + " " + m.group(2).strip())[:600]
             if unit == "auto":
                 unit = m.group(1)           # later stages check that unit's baseline only (no trial of the others)
         if unit_secs(log):
             res["compile_s"] = unit_secs(log)
-        m = re.search(r"^CUT OFF: the deadline passed after (\d+) of (\d+) variants", log, re.M)
+        m = re.search(r"^CUT OFF: the deadline passed after (\d+) of (\d+) variants.*?(?:skipped: ([^)]*)\))?$", log,
+                      re.M)
+        cut_here = bool(m)
         if m:
-            res["cut"] = "stage %d: %s of %s variants measured" % (k + 1, m.group(1), m.group(2))
+            skipped = {f: int(n) for f, n in re.findall(r"(\w+) (\d+)", m.group(3) or "")}
+            res.setdefault("cuts", []).append(dict(stage=k + 1, measured=int(m.group(1)), of=int(m.group(2)),
+                                                   skipped=skipped, budget=round(budget)))
+            res["cut"] = "; ".join("stage %d: %d of %d variants measured" % (c["stage"], c["measured"], c["of"])
+                                   for c in res["cuts"])
         if base:
             res["baseline_bdiff"] = base[1]
         if table:
@@ -296,13 +346,20 @@ def run_one(a, corp, x, outdir):
             if hit:
                 res.update(status="MATCH", **hit)
                 break
-        if "TIMEOUT" in log[-20:] or "CUT OFF" in log or (not improved and not a.all_stages) or \
-                time.time() - t0 > a.timeout:
-            res["stop"] = "timeout" if "TIMEOUT" in log[-20:] else "cut off: " + res["cut"] if "cut" in res else \
+        nr = re.search(r"^not rewritable here.*", log, re.M)
+        if nr:
+            res.update(status="SKIP", stop=nr.group(0))
+            break
+        killed = "TIMEOUT" in log[-20:]
+        last = k == len(stages) - 1
+        # a stage cut off (or killed) at its share of the row's time is a sample, not evidence that its families do
+        # not help: the next stage runs on its own share (--stage-share even). Without shares the cut ends the row.
+        shared = getattr(a, "stage_share", "even") == "even" and not last and time.time() - t0 < a.timeout - 30
+        if (killed or cut_here) and shared:
+            continue
+        if killed or cut_here or (not improved and not a.all_stages) or time.time() - t0 > a.timeout:
+            res["stop"] = "timeout" if killed else "cut off: " + res["cut"] if "cut" in res else \
                 "no improvement" if not improved else "budget"
-            nr = re.search(r"^not rewritable here.*", log, re.M)
-            if nr:
-                res.update(status="SKIP", stop=nr.group(0))
             break
     with open(os.path.join(outdir, x["va"] + ".log"), "w") as f:
         f.write("\n".join(logs))
@@ -313,15 +370,105 @@ def run_one(a, corp, x, outdir):
     return res
 
 
+LBENCH = os.path.join(ROOT, "work", "lbench")
+CORPORA = os.path.join(ROOT, "work", "corpus")
+
+
+def src_runs(name):
+    """The lbench `--task src` runs of corpus `name` that finished (results.jsonl written), newest first:
+    [(dir, when, rows, {va of each DIFF row})]; `when` is summary.json's (minutes), else results.jsonl's mtime."""
+    out = []
+    d = os.path.join(LBENCH, name)
+    for sub in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        p = os.path.join(d, sub)
+        try:
+            summ = json.load(open(os.path.join(p, "summary.json")))
+            rp = os.path.join(p, "results.jsonl")
+            if summ.get("task") != "src" or not os.path.exists(rp):
+                continue
+            when = summ.get("when") or time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(rp)))
+            rows = [json.loads(l) for l in open(rp) if l.strip()]
+            out.append((p, when, len(rows), {x["va"] for x in rows if x.get("status") == "DIFF"}))
+        except (OSError, ValueError, KeyError):
+            continue
+    return sorted(out, key=lambda t: (t[1], os.path.getmtime(os.path.join(t[0], "results.jsonl"))), reverse=True)
+
+
+def default_from(name, want=None):
+    """--from when it is not given: the newest finished `--task src` run of the corpus with a DIFF row (with --vas:
+    the newest with all of those rows DIFF). A run of matched rows only (M&B cc3052, a compiler check) has nothing
+    for converge. -> (dir, note); SystemExit when there is none or the two newest are equally new."""
+    allruns = src_runs(name)
+    runs = [r for r in allruns if r[3] and (not want or want <= r[3])]
+    if not runs:
+        raise SystemExit("--from: no finished lbench --task src run of %s with %s under %s (%d src runs); make one "
+                         "with `uv run tools/lbench.py run %s --task src --status nonmatching --tag NAME`, or pass "
+                         "--from RUNDIR" % (name, "all of --vas as DIFF rows" if want else "a DIFF row",
+                                            os.path.join(LBENCH, name), len(allruns), name))
+    same = [r for r in runs if r[1] == runs[0][1]]
+    if len(same) > 1:
+        raise SystemExit("--from: %d src runs of %s are equally new (%s): %s; pass --from RUNDIR" % (
+            len(same), name, runs[0][1], ", ".join(os.path.relpath(r[0], ROOT) for r in same)))
+    p, when, n, diff = runs[0]
+    return p, "--from %s (the newest lbench --task src run of %s with %s: %s, %d rows, %d DIFF; %d src runs in "         "all; --from picks another)" % (os.path.relpath(p, ROOT), name, "--vas" if want else "DIFF rows", when, n,
+                                         len(diff), len(allruns))
+
+
+def where_help():
+    """The --help epilog: the corpora and the lbench src runs usable as --from, and how both are made."""
+    lines = ["corpora (work/corpus/<name>.jsonl, made by `uv run tools/corpus.py mb|spore|f3|fnv ...`) and their",
+             "lbench --task src runs (work/lbench/<corpus>/<tag>: tag date rows/DIFF rows, newest first):"]
+    for p in sorted(glob.glob(os.path.join(CORPORA, "*.jsonl"))):
+        try:
+            name = json.loads(open(p).readline()).get("corpus")
+        except (OSError, ValueError):
+            continue
+        stem = os.path.basename(p)[:-6]
+        runs = src_runs(name)
+        lines.append("  %s%s: %s" % (stem, " (corpus %s)" % name if name != stem else "", "no src run" if not runs else
+                                     ", ".join("%s %s %d/%d" % (os.path.basename(r[0]), r[1][:10], r[2], len(r[3]))
+                                               for r in runs[:4]) + (", ... (%d)" % len(runs) if len(runs) > 4 else "")))
+    lines += ["",
+              "--from RUNDIR: an lbench --task src run (each function's own source compiled and its miss classified),",
+              "  made by `uv run tools/lbench.py run CORPUS --task src --status nonmatching --tag TAG`. Without --from,",
+              "  the newest finished src run of the corpus with DIFF rows (with --vas: with those rows) is used and",
+              "  named in the first line.",
+              "classes (diffclass.py, the run's `cls`): schedule, copies, regalloc, frame, structure, ...; when rows",
+              "  of other classes than --classes are left out of a selection, they are counted per class."]
+    return "\n".join(lines)
+
+
 def cmd_run(a):
     corp = corpusmod.Corpus(a.corpus)
+    want = {v.lower().replace("0x", "").zfill(8) for v in a.vas.split(",")} if a.vas else None
+    if not a.from_:
+        a.from_, note = default_from(corp.name, want)
+        print(note, flush=True)
     rows = [json.loads(l) for l in open(os.path.join(a.from_, "results.jsonl"))]
     classes = set(a.classes.split(","))
-    todo = sorted((x for x in rows if x.get("status") == "DIFF" and x.get("cls") in classes and x.get("sym")
-                   and (not a.max_size or x["size"] <= a.max_size)), key=lambda x: (x["size"], x["va"]))
-    if a.vas:
-        want = {v.lower().replace("0x", "").zfill(8) for v in a.vas.split(",")}
-        todo = [x for x in todo if x["va"] in want]
+    cand = [x for x in rows if x.get("status") == "DIFF" and x.get("sym") and (not a.max_size or x["size"] <= a.max_size)
+            and (want is None or x["va"] in want)]
+    todo = sorted((x for x in cand if x.get("cls") in classes), key=lambda x: (x["size"], x["va"]))
+    excluded = collections.Counter(x.get("cls") for x in cand if x.get("cls") not in classes)
+    if want:
+        byva = {x["va"]: x for x in rows}
+        for v in sorted(want - {x["va"] for x in cand}):
+            x = byva.get(v)
+            print("  %s: %s" % (v, "not in %s" % a.from_ if x is None else "status %s, not DIFF" % x.get("status")
+                                if x.get("status") != "DIFF" else "no symbol" if not x.get("sym") else
+                                "%d bytes, over --max-size" % x["size"]), flush=True)
+    if excluded and (not todo or want):
+        # the default classes are schedule,copies: a row of another class was selected silently as 0 functions
+        # (M&B 0x4556d0, class structure, a 2 h run that did nothing)
+        cls = ",".join(sorted(map(str, excluded)))
+        print("%d rows selected (class%s %s not in --classes %s: %s); --classes %s,%s includes them" % (
+            len(todo), "es" if len(excluded) > 1 else "", cls, a.classes,
+            ", ".join("%s %d" % kv for kv in excluded.most_common()), a.classes, cls), flush=True)
+    if not todo:
+        if not excluded:
+            print("0 rows selected (no DIFF row with a symbol%s%s in %s)" % (
+                " among --vas" if want else "", " under --max-size" if a.max_size else "", a.from_), flush=True)
+        sys.exit(1)
     if a.limit:
         todo = todo[:a.limit]
     outdir = os.path.join(OUT, corp.name, a.tag or time.strftime("%m%d-%H%M"))
@@ -347,6 +494,13 @@ def cmd_run(a):
                                                 " ".join("%s %d" % kv for kv in sorted(r["ci"].items())),
                                                 "; CUT OFF at " + r["cut"] if r.get("cut") else
                                                 "; " + r["stop"] if r.get("stop") == "timeout" else "")), flush=True)
+        for c in r.get("cuts", []):
+            print("           stage %d cut at its %d s share: %d of %d measured (spread order), skipped %s" % (
+                c["stage"], c["budget"], c["measured"], c["of"],
+                ", ".join("%s %d" % kv for kv in c["skipped"].items()) or "?"), flush=True)
+        if r.get("unit_trials"):
+            print("           unit trials: %s%s" % (trials_summary(r["unit_trials"]),
+                                                    "; chose " + r["unit"] if r.get("unit") else ""), flush=True)
     show(outdir)
 
 
@@ -362,12 +516,18 @@ def show(outdir):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    # the corpora and src runs on disk, only when help is asked for (it reads every run's summary.json)
+    epi = where_help() if {"-h", "--help"} & set(sys.argv[1:]) else None
+    fmt = argparse.RawDescriptionHelpFormatter
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], epilog=epi, formatter_class=fmt)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run")
-    r.add_argument("corpus")
-    r.add_argument("--from", dest="from_", required=True)
-    r.add_argument("--classes", default="schedule,copies", help="the pilot matched none of regalloc/frame (5 tried)")
+    r = sub.add_parser("run", epilog=epi, formatter_class=fmt)
+    r.add_argument("corpus", help="a corpus name (work/corpus/<name>.jsonl, listed below) or path")
+    r.add_argument("--from", dest="from_", metavar="RUNDIR", help="an lbench --task src run of the corpus "
+                   "(work/lbench/<corpus>/<tag>); default: the newest finished one, named in the first line")
+    r.add_argument("--classes", default="schedule,copies", help="the run's miss classes to search (default "
+                   "schedule,copies; the pilot matched none of regalloc/frame, 5 tried); rows of other classes are "
+                   "counted when they leave nothing selected")
     r.add_argument("--limit", type=int)
     r.add_argument("--vas", help="comma-separated VAs: only these rows (of the chosen classes)")
     r.add_argument("--max-size", type=int)
@@ -377,6 +537,10 @@ def main():
                    "variant closer (the default stop is a heuristic: it can skip a row a later family would match)")
     r.add_argument("--timeout", type=int, default=1800, help="seconds per row at most (all stages); within it each "
                    "stage stops at twice what its measured compile time predicts")
+    r.add_argument("--stage-share", choices=["even", "none"], default="even", help="even (default): each stage gets "
+                   "at most the row's time left / the stages left (unused time passes on to the later stages), "
+                   "measures its variants in spread order (rwsweep --order spread) and a cut stage does not end the "
+                   "row; none: stage 1 may take the whole --timeout and a cut ends the row")
     r.add_argument("--cheap", default="auto", help="rwsweep --cheap: auto (the fastest unit that reproduces the full "
                    "unit's bytes), full, pch, trim, pch+trim")
     r.add_argument("--tag")

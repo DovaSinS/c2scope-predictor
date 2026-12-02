@@ -3,7 +3,7 @@
 
 usage: rwsweep.py <tu.cpp> --func DECORATED [--asm-vs ORIG.s] [--want 'A>B'] [--pass K] [--families a,b,...] [--vars v,w]
                   [--jobs 8] [--max-combo 2] [--verify 8] [--limit N] [--list] [--cheap auto|full|pch|trim|pch+trim]
-                  [--budget SEC] [--ci CORPUS:VA] [--stage NAME] [-- <cl args>]
+                  [--budget SEC] [--order auto|ids|spread] [--ci CORPUS:VA] [--stage NAME] [-- <cl args>]
 
 Every compile of a run reads a snapshot of the unit's headers taken at its start (tools/incsnap.py), so the tree may
 be edited while it runs.
@@ -11,8 +11,10 @@ be edited while it runs.
 Big units (docs/c2/tracer.md "Big units"): the variants compile through the cheapest unit that reproduces the full
 unit's bytes for the unmodified target (--cheap auto, tools/cheapunit.py: a precompiled header of the unchanged text
 before the target, the definitions it does not reach removed); --budget stops starting variants at a deadline (also
-twice what the measured compile time predicts) and reports what was measured; a body the unit does not define (a
-template member from a header) is reported as `not rewritable here: body in <header>` before any compile.
+twice what the measured compile time predicts) and reports what was measured; under a budget the variants are
+measured in spread order (--order: families take turns, sites spread over the body), so a cut run has sampled the
+whole search, and the CUT OFF line counts the skipped ones per family; a body the unit does not define (a template
+member from a header) is reported as `not rewritable here: body in <header>` before any compile.
 
 Variants are written to work/rwsweep/<unit>@<build>[/<stage>]/vNNNN/ (--stage: converge's s1, s2, ..., so a later
 stage does not overwrite an earlier one's vNNNN), with variants.jsonl there: per id its family, rewrite and source line.
@@ -1566,14 +1568,14 @@ def pick_unit(a, text, fn, variants, base, g0, A, Bn, build, cl, out, UNIT):
             return u
         u.secs = r.secs
         if r.code != base.code or r.keys != base.keys:
-            u.why = "DIFFERENT code (%d instructions against %d; first change at %s)" % (
-                len(r.code), len(base.code), next(("%x" % x[0] for x, y in zip(r.code, base.code) if x != y),
-                                                  "the end"))
+            u.why = "DIFFERENT code (%d instructions against %d; first change at %s; %.1f s per compile)" % (
+                len(r.code), len(base.code), first_change(r.code, base.code), r.secs)
         elif getattr(r, "relocs", None) != getattr(base, "relocs", None):
-            u.why = "DIFFERENT relocations (same bytes; relocated offsets %s against %s)" % (
-                sorted(set(r.relocs or ()) ^ set(base.relocs or ()))[:6], "the full unit's")
+            u.why = "DIFFERENT relocations (same bytes; relocated offsets %s against %s; %.1f s per compile)" % (
+                sorted(set(r.relocs or ()) ^ set(base.relocs or ()))[:6], "the full unit's", r.secs)
         elif A and r.gap(A, Bn, a.k) != g0:
-            u.why = "same code, another --want gap (%s against %s)" % (r.gap(A, Bn, a.k), g0)
+            u.why = "same code, another --want gap (%s against %s; %.1f s per compile)" % (r.gap(A, Bn, a.k), g0,
+                                                                                          r.secs)
         return u
 
     with ThreadPoolExecutor(max(1, min(a.jobs, len(cands)))) as ex:
@@ -1583,11 +1585,55 @@ def pick_unit(a, text, fn, variants, base, g0, A, Bn, build, cl, out, UNIT):
     ok = sorted((u for u in res if not u.why), key=lambda u: u.secs)
     if ok and (a.cheap != "auto" or ok[0].secs < 0.8 * base.secs):
         UNIT[0] = ok[0]
+        # why the others were not taken: slower (same bytes) or refused (the trial line above says how)
+        others = ["%s %s" % (u.kind, "slower, %.1f s" % u.secs if not u.why else "refused: " + u.why.split(" (")[0])
+                  for u in res if u is not ok[0]]
         print("unit: %s: reproduces the full unit's %d instructions byte for byte, %.1f s per compile against %.1f s "
-              "for the full unit" % (ok[0].describe(), len(base.code), ok[0].secs, base.secs), flush=True)
+              "for the full unit%s" % (ok[0].describe(), len(base.code), ok[0].secs, base.secs,
+                                       "; not taken: " + ", ".join(others) if others else ""), flush=True)
     else:
         print("unit: full (%.1f s per compile; %s)" % (base.secs, "no cheaper unit reproduces its bytes" if not ok else
               "the cheapest, %s at %.1f s, is not clearly faster" % (ok[0].kind, ok[0].secs)), flush=True)
+
+
+def first_change(code, base_code):
+    """Where a cheap unit's code first differs from the full unit's: `OFFSET: mnemonic bytes against mnemonic bytes`
+    (code_bytes rows: offset, bytes hex, mnemonic), or `the end` when one is a prefix of the other."""
+    for x, y in zip(code, base_code):
+        if x != y:
+            return "%x: %s %s against %s %s" % (x[0], x[2], x[1], y[2], y[1])
+    return "the end (%d against %d instructions)" % (len(code), len(base_code))
+
+
+def spread_order(variants, text):
+    """The order variants are measured in when a deadline may cut the run (--budget): a prefix of it is a sample of
+    the whole search, not its first N ids. Families take turns (in the --families order); within a family the sites
+    (the source line of a variant's first edit) are visited in van der Corput order over the body (first, middle,
+    quarters, ...), one variant per site per round. rwsweep has no ranking before a variant is compiled (on x86 the
+    scores come only from the compile), so this spreads the sample instead of guessing. -> a permutation of ids."""
+    fams = {}
+    for i, (fam, _d, edits) in enumerate(variants):
+        line = text.count("\n", 0, edits[0][0]) if edits else 0
+        fams.setdefault(fam, {}).setdefault(line, []).append(i)
+
+    def vdc(n):              # van der Corput permutation of range(n): 0, n/2, n/4, 3n/4, ...
+        bits = max(1, (n - 1).bit_length())
+        return sorted(range(n), key=lambda k: int(format(k, "0%db" % bits)[::-1], 2))
+    per = []
+    for sites in fams.values():
+        lines = sorted(sites)
+        order, r = [], 0
+        while len(order) < sum(len(v) for v in sites.values()):
+            for k in vdc(len(lines)):
+                ids = sites[lines[k]]
+                if r < len(ids):
+                    order.append(ids[r])
+            r += 1
+        per.append(order)
+    out = []
+    for k in range(max([len(o) for o in per] or [0])):
+        out += [o[k] for o in per if k < len(o)]
+    return out
 
 
 def ci_verify(ci, todo, out, jobs, secs):
@@ -1656,6 +1702,11 @@ def write_variants(out, text, variants):
 
 
 def main():
+    # line by line into a pipe (converge): a run killed past its deadline kept nothing of its buffered table
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
     argv = sys.argv[1:]
     cl = []
     if "--" in argv:
@@ -1683,6 +1734,9 @@ def main():
     ap.add_argument("--budget", type=float, help="seconds from the start: no variant is started after this (nor "
                     "after twice the time the measured compiles predict); what was measured is reported, with how far "
                     "it got")
+    ap.add_argument("--order", choices=["auto", "ids", "spread"], default="auto", help="the order variants are "
+                    "measured in: ids, or spread (families take turns, sites spread over the body, so what a deadline "
+                    "leaves measured is a sample of the whole search); auto: spread under --budget, else ids")
     ap.add_argument("--stage", help="a subdirectory of the variant directory for this run (converge: s1, s2, ..): "
                     "its vNNNN ids do not overwrite another stage's")
     ap.add_argument("--ci", metavar="CORPUS:VA", help="score every variant at bdiff 0 (and every such combination) "
@@ -1830,6 +1884,14 @@ def main():
     print("estimate: %d variants x %.1f s / %d jobs = ~%d s%s" % (
         len(variants), per, a.jobs, est, "" if deadline is None else "; deadline in %d s (budget %d s from the start, "
         "or twice the estimate)" % (deadline - time.time(), a.budget)), flush=True)
+    spread = a.order == "spread" or (a.order == "auto" and deadline is not None)
+    order = spread_order(variants, text) if spread else list(range(len(variants)))
+    if deadline is not None:
+        fit = int(max(0, deadline - time.time()) * a.jobs / max(per, 0.1))
+        if fit < len(variants):
+            print("order: %s; the deadline leaves room for about %d of %d variants (~%d not measured)" % (
+                "spread (families take turns, sites spread over the body)" if spread else "ids", fit, len(variants),
+                len(variants) - fit), flush=True)
 
     prog = dict(done=0, failed=0, t=time.time(), cut=0)
     t_meas = time.time()
@@ -1840,6 +1902,10 @@ def main():
             prog["cut"] += 1
             return i, None, "cut off"
         r = _measure(i, fam, desc, edits)
+        if r[1] is not None:
+            # scored here, while the other jobs compile: after a cut-off the scores of hundreds of 2,000-instruction
+            # variants took minutes and converge killed the run before its table (M&B 0x4556d0: 424 measured, 0 kept)
+            r = (r[0], score(r[0], r[1]), None)
         prog["done"] += 1
         prog["failed"] += r[1] is None
         if len(variants) >= 8 and (prog["done"] % max(1, len(variants) // 10) == 0 or time.time() - prog["t"] > 60):
@@ -1858,14 +1924,24 @@ def main():
                     break
         return i, None, err
 
+    def score(i, r):
+        return dict(i=i, shape=adiff(r.shape, base.shape), regs=adiff(r.keys, base.keys), rd=rd(r), bd=bd(r), rv=rv(r),
+                    dgap=None if g0 is None or r.gap(A, Bn, a.k) is None else r.gap(A, Bn, a.k) - g0, n=len(r.instrs))
+
     with ThreadPoolExecutor(a.jobs) as ex:
-        res = list(ex.map(measure, range(len(variants))))
+        res = sorted(ex.map(measure, order), key=lambda t: t[0])
     rows, failed = [], 0
     if prog["cut"]:
+        skipped = {}
+        for i, r, err in res:
+            if err == "cut off":
+                skipped[variants[i][0]] = skipped.get(variants[i][0], 0) + 1
         print("CUT OFF: the deadline passed after %d of %d variants (%d s measuring, %d s in all); %d not measured "
-              "(the rest of the families' order: v%04d onwards)" % (
+              "(%s; skipped: %s)" % (
                   len(variants) - prog["cut"], len(variants), time.time() - t_meas, time.time() - T0, prog["cut"],
-                  min(i for i, r, err in res if err == "cut off")), flush=True)
+                  "measured in spread order: a sample over the families and the body" if spread else
+                  "the rest of the families' order: v%04d onwards" % min(i for i, r, err in res if err == "cut off"),
+                  ", ".join("%s %d" % kv for kv in skipped.items())), flush=True)
     for i, r, err in res:
         if r is None:
             if err == "cut off":
@@ -1874,8 +1950,7 @@ def main():
             if a.all:
                 print("  v%04d failed: %s | %s" % (i, variants[i][1], err))
             continue
-        rows.append(dict(i=i, shape=adiff(r.shape, base.shape), regs=adiff(r.keys, base.keys), rd=rd(r), bd=bd(r), rv=rv(r),
-                         dgap=None if g0 is None or r.gap(A, Bn, a.k) is None else r.gap(A, Bn, a.k) - g0, n=len(r.instrs)))
+        rows.append(r)
     same = [r for r in rows if r["regs"] == 0 and not r["dgap"]]
     print("%d measured, %d failed to compile, %d changed nothing (no register, no priority)" % (len(rows), failed, len(same)))
     r0, b0, v0 = rd(base), bd(base), rv(base)

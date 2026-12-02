@@ -1684,6 +1684,22 @@ predicts (`estimate: N variants x S s / J jobs`) plus the verified combinations;
 reported, after `CUT OFF: the deadline passed after M of N variants (...)`. `progress: M/N variants measured` lines
 come every tenth of the variants or every minute.
 
+Under `--budget` the variants are measured in spread order (`--order auto|ids|spread`; auto: spread under a budget),
+so a run the deadline cuts has measured a sample of the whole search, not its first N ids: the families take turns
+(in the `--families` order), and within a family the sites (the source line of a variant's first edit) are visited
+in van der Corput order over the body (first, middle, quarters, ...), one variant per site per round. rwsweep has no
+ranking before a compile on x86 (the scores come from the compile), so it spreads rather than guesses. An `order:`
+line says how many variants the deadline leaves room for when that is fewer than all, and the cut-off line counts the
+skipped ones per family: `CUT OFF: ... 527 not measured (measured in spread order: ...; skipped: alias 527)`. Each
+variant is scored (rdiff, bdiff, shape) in its worker as it finishes, and stdout is line-buffered: on Mount & Blade
+0x4556d0 (8 KB, 2,090 instructions) the scores of 424 measured variants were computed after the cut-off, took longer
+than converge's grace, and the killed run kept none of them (results.jsonl: `variants 0`, `best_bdiff null`).
+
+The `unit trial:` lines give every candidate's time, also for a refused one, and a refusal's first difference as
+both instructions, the cheap unit's against the full unit's: `DIFFERENT code (N instructions against M; first change
+at OFF: MNEMONIC BYTES against MNEMONIC BYTES; S s per compile)`; the `unit:` line ends with why the others were not taken (`not taken: pch+trim slower,
+24.6 s, trim slower, 42.0 s` or `... refused: DIFFERENT code`).
+
 Measured on Mount & Blade (cl 13.10.3052, local wine, `--jobs 4`, a loaded machine), 0x51db70's `alias` stage (50
 variants): 1703 s before (snapshot in `$TMPDIR`), 246 s with the snapshot moved (full unit, 11-13 s per compile),
 40 s with `pch+trim` (0.8 s per compile), the same table each time. The first 12 of converge's 73 rows: all 11
@@ -1774,7 +1790,8 @@ above; before 2026-12-01 converge compiled them itself, with its own process's c
 found on disk); `<va>.verify` lists each verdict; a match is written to
 `work/converge/<corpus>/<tag>/<va>.cpp` and `.diff`, never into the project's tree. Per row: a function the unit does
 not define is `SKIP` with rwsweep's `not rewritable here: ...` reason, found without a compile; `--timeout` (default
-1800) caps the row, each stage gets the rest as rwsweep's `--budget`, and the process is killed only when it overruns
+1800) caps the row, each stage gets its share of the rest as rwsweep's `--budget` (`--stage-share`, below), and the
+process is killed only when it overruns
 that by more than three of its compiles; stage 1's chosen unit is passed to the later stages (`--cheap KIND`: one
 baseline check, no trials). rwsweep's `unit:`, `estimate:`, `progress:` and `CUT OFF` lines are relayed as they come;
 results.jsonl records `unit`, `compile_s`, `cut` (how far a cut-off stage got) and `ci` (the CI verdicts at bdiff
@@ -1804,6 +1821,34 @@ instructions and the relocations a variant compiles to are only known by compili
 relocation targets (a call set would not decide it either). On M&B's 73 rows of ne2all (schedule, copies, regalloc,
 frame): 3 not rewritable (0x427590, 0x4d92c0, 0x4d9450), 0 without a variant in every stage, 1 with an empty first
 stage (0x463cc0, which the old stop skipped).
+
+**Selection, `--from`, stage shares, unit trials (2026-12-02; Mount & Blade 0x4556d0, Agent::update_controls).**
+That run (8,252 bytes, `--timeout 7200`) ended NONE: stage 1 (`alias`, 951 variants at 21.7 s per compile on the
+pch unit) measured 424 in the whole 2 h, the later families never ran, and the measured table was lost (above).
+- `--classes` keeps its default (schedule,copies). When rows of other classes are left out of a selection that
+  ends empty (or out of `--vas`), converge counts them per class and says how to include them, and exits 1 without
+  running: `0 rows selected (class structure not in --classes schedule,copies: structure 1); --classes
+  schedule,copies,structure includes them`. A `--vas` row that is not DIFF, has no symbol or is over `--max-size`
+  is named with the reason.
+- `--from` is optional: the newest finished lbench `--task src` run of the corpus with a DIFF row (with `--vas`:
+  with all of them as DIFF rows) is used and named in the first line (`--from work/lbench/mb/ne2all (the newest
+  ...)`); two equally new candidates (M&B cc3052 / cc3077, 2026-12-01 09:53) are refused with both names. `converge.py
+  run --help` lists the corpora (work/corpus/*.jsonl) with their src runs (tag, date, rows/DIFF rows) and how both
+  are made (`corpus.py mb`, `lbench.py run mb --task src --status nonmatching --tag T`).
+- `--stage-share even|none` (default even; `--timeout` and its default 1800 are unchanged): each stage gets at most
+  the row's time left / the stages left as rwsweep's `--budget`, so what a stage does not use passes on to the later
+  ones (7200 s and three stages: 2400 s for stage 1; if it takes 600 s, 3300 s each for stages 2 and 3). The
+  variants of a cut stage are a spread sample (rwsweep's spread order), and a cut at the share does not end the row:
+  a sample is not evidence that the wider families do not help, so the next stage runs (as with an empty stage).
+  `none` is the old behaviour (stage 1 may take everything; a cut ends the row). results.jsonl: `budgets` (per
+  stage), `cuts` (stage, measured, of, skipped per family, budget) besides `cut`; the row's line is followed by
+  `stage K cut at its S s share: M of N measured (spread order), skipped alias 527`.
+- The unit trials go into results.jsonl (`unit_trials`: stage, kind, ok, secs, result; `unit_line`, rwsweep's
+  choice) and on a `unit trials:` line under the row. On 0x4556d0 nothing was refused: `pch+trim same bytes,
+  24.6 s`, `pch same bytes, 21.7 s`, `trim same bytes, 42.0 s` against 43.8 s for the full unit; pch was the
+  fastest that reproduced the bytes. The pch removes the 200+ headers (22 s); trim saves under 2 s there, so most
+  of the rest is the 8 KB target's own traced compile (inferred, not measured apart), which every unit pays: no trim
+  fix applies to this row.
 
 Shell note: pass cl flags literally (`-- /TP /MT /GS /EHsc /Gy`). In zsh an unquoted `$F` holding several flags
 is one argument, cl then compiles with other settings, and the traces silently describe a different compile.
