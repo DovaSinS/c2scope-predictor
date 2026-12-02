@@ -248,7 +248,31 @@ def c2force64_colour_tests():
           ("cwidth c1$ 4", True))
 
 
+def c2force64_retval_tests():
+    """The return-value review on x64 (docs/c2/c2force.md "Return values"): tests/data/c2force/retval.c's void pick
+    forced to pick_r's code (the same body returning a - b): rax left set at the ret is REVIEW (exit 7); pick_r
+    against itself has nothing to review."""
+    import tempfile as _tf
+    src = os.path.join(HERE, "tests", "data", "c2force", "retval.c")
+    keep = _tf.mkdtemp(prefix="c2force64_retval_")
+    _c2force64(src, "--func", "pick_r", "--force", "reg:b$1=r8", "--keep", os.path.join(keep, "r"))
+    orig = _orig64(os.path.join(keep, "r", "base", "retval.obj"), "pick_r", os.path.join(keep, "orig_pick_r.txt"))
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", "pick",
+                 "--asm-vs", orig, "--force", "reg:t131=rdx", "--force", "reg:a$1=rax", "--force", "reg:b$1=r8",
+                 "--force", "reg:t132=rcx"], capture_output=True, text=True, cwd=HERE)
+    out = r.stdout + r.stderr
+    check("c2force64 return review: void pick forced to pick_r's code (edits 0) is REVIEW (exit 7), the line names rax",
+          (bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M)), r.returncode,
+           bool(_re.search(r"^# REVIEW: retail returns a value in rax; our source returns void", out, _re.M))),
+          (True, 7, True))
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", "pick_r",
+                 "--asm-vs", orig, "--force", "reg:b$1=r8"], capture_output=True, text=True, cwd=HERE)
+    check("c2force64 return review: pick_r (its rax is its return value) against itself: no REVIEW, exit 0",
+          (r.returncode, "# REVIEW" in r.stdout, bool(_re.search(r"^# forced against the original: edits 0 ", r.stdout,
+                                                                  _re.M))), (0, False, True))
+
 if X64:
     c2force64_tests()
     c2force64_slot_tests()
     c2force64_colour_tests()
+    c2force64_retval_tests()

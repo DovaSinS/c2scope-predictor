@@ -664,7 +664,10 @@ def trace_il(src, func, cl, keep):
     spec = c2il.SPEC + ("+" if c2trace.c2build.get("arch") == "x64" and c2il.SPEC.endswith("%") else "")  # notes (x64)
     _i, hk, rc, out, log = c2trace.run_trace(src, ["%x%s" % (va, spec)], cl, keep=keep, quiet=True,
                                              func=func)
-    for _p, lines, _f in c2il.parse(log, hk, func):
+    got = c2il.parse(log, hk, func)
+    # --func matches by substring ("pick" also selects "pick_r"): a function named exactly that wins, else the first
+    base = lambda n: n.strip('"').lstrip("?_").split("@")[0]
+    for _p, lines, _f in [g for g in got if g[2].strip('"') == func or base(g[2]) == func] + got:
         return lines
     raise Unsupported("function not seen at Lower (rc %s)" % rc)
 

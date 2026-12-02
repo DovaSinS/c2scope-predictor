@@ -48,7 +48,14 @@ PARTLY fpreg or spill) is left out or trimmed to the part that applied, re-verif
 from the original" below).
 `--minimize` (x86, with `--asm-vs` and `--write-directives`, when the forced code is the original's) then leaves out
 every directive the match does not need, one forced compile per trial, and shortens each order chain node by node
-(Spore 00fe49e0: 5 derived lines -> 4, the two chains 4 and 16 nodes -> 2 and 8; replayed, bdiff 0).
+(Spore 00fe49e0: 5 derived lines -> 4, the two chains 4 and 16 nodes -> 2 and 8; replayed, bdiff 0), repeated to a
+fixed point (section "The derive as a tool" below). The derive's other options, for a program that runs it: `--json
+FILE`, `--rounds N`, `--revise`, `--target upstream4`, `--force-eligible`, `--budget SEC`, `--jobs N`, and the exit
+statuses (0 match, 4 not eligible, 5 stuck, 6 target, 7 REVIEW: "The derive as a tool" and "Return values" below).
+
+**A bdiff-0 row is not an equivalent when the verdict is REVIEW (exit 7).** Our source returns void (or a narrower
+type) where the forced code and retail leave a value in eax (edx:eax; x64 rax / xmm0) that a forced choice put
+there: the bytes match, but our source may lack a return value retail has ("Return values" below).
 
 ## Where the hook sits, per build, and why **[C]**
 
@@ -97,7 +104,30 @@ eax..edi or xmm0..xmm7. **`VAR` alone hits every web of that name; `VAR#k` picks
 for that name, in pop order: the k-th row of `regs` with a register in its `->` column). Two webs share a name more
 often than it seems: a variable declared in two scopes, a split variable's pieces, and every constant (`imm0`: the
 regs rows of all constant candidates carry key 0). M&B 0x4c25e0 has two webs named `a`: `reg a edx` moves both
-(aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10). The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
+(aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10).
+
+**One `#k` rule for every kind that takes it** (reg, x64 reg (NColor regions), scratch, fpreg, spill / unspill; since
+2026-12-01, audit B3): `VAR#k` is the k-th *sighting* of VAR in the function at that kind's decision point, counted
+by every line of VAR whatever the line order and whether it applied; for each sighting the line whose `#k` it is
+decides, else the first plain line (no `#k`) of that name. So `reg F i edi` with `reg F i#2 esi`, in either order,
+gives the second colouring esi and every other edi; `i#1 edi` then `i#2 edi` reaches both webs (before, the DLL
+counted a sighting only for the lines its loop reached and stopped at the first applied one: `i#2` after `i#1` was
+never reached, and a plain line before a `#k` line took every sighting). A sighting is, per kind: a ChoosePhysReg
+call (reg: the k-th `regs` row of the name with a register, pop order, what `colourings()` lists), an NColor region
+(x64), a RegAssign pick of tN (scratch: `c2trace.py scratch` numbers them), an FPAddToPriorityList insert (fpreg) and
+a SpillObvious look (spill). For fpreg and spill c2force writes the k of the `regs` row (pop order, as for reg) and
+translates it to the DLL's count (`dll_line`: fp_ordinals, spill_ordinals), so in a file `#k` means the regs row
+everywhere. A constant's lines count per name (`k0#2` the second sighting of the zero, `imm0#2` of any constant).
+`slot`, `corder` / `cwidth`, `csplit` / `cjoin` take no `#k` (`@IDX` names a frame element), `swap FUNC K` counts
+the function's operand sorts and a flow site's `L<a>#k` its k-th site of that pair: neither depends on the lines.
+
+**Name limits** (the same in the DLL, FNMAX / VNMAX, and in c2force.py, FUNC_MAX / VAR_MAX): a FUNC of up to 1023
+characters (EASTL instantiations run to 797), a VAR of up to 255 (each name of a corder chain too), and the trace's
+logged strings up to 1023 (they were cut at 79: c2force then needed the full name as `--func`; a log of an older DLL
+still cut at 79 is completed from the listing). A longer FUNC or VAR is one `bad` line (`# c2force N bad (FUNC longer
+than 1023 characters)` / `(a VAR longer than 255 characters)`), never a name cut short that silently matches
+nothing; c2force stops on such a line before compiling. Tests: tests/probes/c2force_dll_names.py
+(tests/data/c2force/longname.cpp, a 279-character name). The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
 file's text. Every kind has its own table in the DLL (512 lines a kind, 2048 slot lines, 256 names a corder
 chain); a line past a limit is `bad`, never cut, and a directive never makes c2 crash ("Mount & Blade F16
 papercuts" below: the reg table read past its end before).
@@ -710,6 +740,137 @@ Measured (local wine, a cold cache per run, this laptop under other sessions' lo
   scratch --why`), displacements (`c2trace.py slots --orig`, framefields), alignment pads (loopheads).
 - `reg tN` not reached: `temp names are per source and per compile (an edit to the function, other flags or a forced
   choice upstream renumbers them) ... re-derive after editing ... The nearest temps with a web here: t130 t132 ..`.
+
+### The derive as a tool: `--json`, exit statuses, eligibility, `--rounds`, `--minimize`, `--target` (audit, 2026-11-30)
+
+From davurphy's audit of c2force (items C1 to C5; their commits, ported 2026-12-01), for a wrapper that runs the
+derive and must tell its outcomes apart. All x86; with `--budget SEC` and `--jobs N` above they make one set of
+options:
+
+- **Kinds are checked.** `--derive` takes `swap,reg,slot,colour,unspill,scratch,flow,order,fpreg,spill`; an unknown
+  name (a typo: `--derive scrach`) is exit 1 before any compile, and `--derive` without `--asm-vs` too. The run prints
+  `# derive: KINDS` (with `not run: K (c2 B has no ... decision point)` for the kinds the build lacks) and `# kinds
+  that ran: ...`; "nothing derived" quotes only what ran.
+- **Eligibility, before deriving.** `# eligibility against ORIG (the original's / ours): N / M instructions, calls,
+  conditional branches, returns`: when the calls or conditional branches differ no register, slot, scratch or order
+  choice can close the gap, so nothing is derived and the exit status is 4 (NOT_ELIGIBLE); `--force-eligible` or
+  `--derive ...,flow` (block merges and copies can) derives anyway. An instruction count difference alone is a
+  warning (a forced register can add or drop a save or a copy).
+- **Exit statuses** (`EXIT`): 0 MATCH (forced bdiff 0; with nothing to force, the unforced code), 1 a usage or setup
+  error, 2 a compile failed, 3 PAD (test only), 4 NOT_ELIGIBLE, 5 STUCK / NOTHING_DERIVED (bdiff above 0, with the
+  residual class), 6 TARGET (the written file breaks `--target`), 7 REVIEW (bdiff 0, but the return-value review
+  below flagged it: not an equivalent). The last line is `# verdict: V (exit N)`.
+- **`--json FILE`**: the run's record however it ends (a usage error too): verdict, exit, bdiff / rdiff (forced and
+  unforced), eligibility counts, residual (`class`: the first of frame, frame-kind, icount, layout, order, register,
+  fields, pad, else other; `classes`; `detail`), kinds asked / ran / not run, lines, file, compiles / cached /
+  seconds, skipped (budget), target_problems, return_review (kind, how, review, note) and `rounds` (one entry per
+  round).
+- **`--rounds N`** (1 to 4): the derive again on the previous round's file (`--directives FILE --derive KINDS
+  --revise`, each round its own process), until bdiff 0, bdiff stops falling, the directive set repeats, or a round
+  ends in another status (its verdict is the run's). The best round's file is written; a REVIEW round counts as a
+  bdiff-0 round and its verdict (7) is the run's. **`--revise`** (with given lines and `--derive`): the given lines
+  are judged with the derived ones (left out when the code is closer without them), and a given order chain whose
+  region still differs is derived again without it and replaced.
+- **`--minimize`** repeats its line pass and chain pass to a fixed point (at most 4 passes; one greedy pass could
+  keep a line a later removal made unneeded), keeps a trial only when bdiff is 0 *and* every order / hold pair holds
+  (a shortened chain applied in part replays as PARTLY), and memoises trials.
+- **Dropped lines are not derived again.** A file's `# dropped: LINE` blocks (and `# REFUSED:` / `# NOT REACHED:` /
+  `# BAD:` / `# SAME:` / `# trimmed (...)`) are read when it is given back: a later round skips those lines
+  (`#   skip LINE: dropped in FILE`) and carries the blocks into the file it writes. drop_worse writes `# dropped:`
+  for each line it leaves out, with why.
+- **Guessed reg pairs line by line.** reg_targets names every web of a name in the register it moves off (`pNode#1
+  edi`, `pNode#2 edi`) when it cannot tell which one the original moved; drop_worse tries each such line alone and
+  drops one that makes the code worse (spore 0x00de74c0: once `#2` reached its web, it took bdiff 0 to 6).
+- **`--target upstream4`**: write only what spore-decomp's replay (its vendored c2trace.c) reads: kinds reg, scratch,
+  slot, order (never `hold`: a chain that would become one is a `# dropped:` block), at most 64 lines, 511 bytes a
+  line (long comments wrapped), a FUNC of 255 characters; a file that breaks one is exit 6. Those limits are that
+  replay's, not this DLL's (512 lines a kind, 1023-character FUNC, 32767-byte lines).
+
+Tests: tests/probes/c2force_derive.py (99 checks on 14.00, offline and compiled on tests/data/c2force/sched.c).
+
+## Return values: the void / eax review (audit R1, 2026-12-01)
+
+A forced choice also decides things our source leaves open. **In a function our source declares `void`, a
+`scratch ... eax` or `reg VAR eax` line can leave a value in eax up to the `ret`**, so the forced bytes equal a
+retail that *returns* that value, while our source drops it. The audit found 11 such Spore rows; on 0x00ebbd70
+adding `return o` makes stock cl produce the forced code (one instruction in another place). Byte equality says
+nothing about it, so c2force checks it on every forced compile (x86 and cl 17.00 x64) and never calls such a row an
+equivalent:
+
+```text
+# REVIEW: retail returns a value in eax; our source returns void (ret at +0x21 (last written at 11,4); `reg _sum s
+#   eax` gives eax). Byte equality can hide a missing return value: check retail's callers ...
+# not an equivalent: the bytes match, but our source drops a value retail returns ...; verdict REVIEW
+# verdict: REVIEW (exit 7)
+```
+
+How it decides:
+- **Which register holds a value the function computed, at each `ret`** (`ret_writers`): a data-flow pass over the
+  instructions from the entry, following jumps (a jump out of the function is a tail call and ends its path; a
+  switch jump reaches every block start no fall-through reaches), records which instruction last wrote eax (any of
+  eax / ax / al / ah, named or implicit: mul, div, cdq, lods, cmpxchg ...) on the paths to each ret; a call (it
+  clobbers the return registers) or no write (the caller's value) on any path means the ret holds no value of the
+  function's own. Run on the forced code, the original's (`--asm-vs`) and the unforced code.
+- **Our return type**, from c2's IL at Lower (one traced compile, only when some ret holds a value): no `OPRET` and
+  an `OPEXIT` = void; else the OPRET operand's type (1004 int, 1008 / 2008 a 64-bit value, 4xxx / 5xxx x87, e0xx
+  SSE, 6xxx a struct: an 8-byte one in edx:eax). The outputs each type uses: x86 void none, 32-bit int eax, 64-bit
+  edx:eax, x87 none of eax / edx; x64 void none, int rax, float xmm0.
+- **REVIEW** (verdict 7 at bdiff 0, never an equivalent) when an output our type does not use holds a value of the
+  function's own at a ret in the forced code and in the original's, and forcing put it there: the unforced compile
+  leaves no value of its own there, or another one (other instructions write it last: forcing `s` into eax and `i`
+  into ecx swaps the two in place, so the writers keep their addresses and change their text), or rets that do not
+  pair up. A kept `reg` / `scratch` line giving that register is named, but on its own decides only beside a slot or
+  colour line (which can change what a frame operand holds while the text stays): M&B 0x51ee80 has two `scratch ...
+  eax` picks early on and ends with `mov eax, [esp+0x10]`, the loop bound reloaded, as the unforced compile does: a
+  NOTE. edx is reviewed only beside a 32-bit return in eax (the high half of a 64-bit value our source drops); a void
+  function's edx adds nothing.
+- **NOTE** (no change of verdict) when stock cl leaves the same value there too: a temporary's last write, not a
+  forced choice (eax as a loop counter at the end of a void function). Byte-exact stock rows have the same open
+  question and are outside c2force.
+- Without `--asm-vs` the REVIEW line is printed (whether retail leaves it is not checked) and the exit stays 0.
+- **The x87 stack is not checked**: its depth at the ret comes from the IL (no forced choice pushes or pops), so a
+  float retail returns and our source does not is an instruction count difference, never hidden by forcing.
+
+What to do with a REVIEW row: read retail's callers (do they read eax after the call, or pass it on to their own
+caller? davurphy's wrapper c2force_auto.py follows every caller up to 3 levels), run the behavioural tester on stock
+vs retail, and add the return value to the source when they read it; a dead temporary can be shown dead the same way.
+
+**The general rule, and the other places (not checked yet).** A forced pick can paper over a semantic difference
+wherever the ABI makes a register an output that the callee or caller reads, while our source's value there is dead:
+the bytes then carry retail's live value and our source has no use for it. The return registers at a `ret` are the
+case checked above. The others:
+- **Register arguments at a call**: ecx for a `__thiscall` callee, ecx / edx for `__fastcall`, x64 rcx, rdx, r8, r9
+  (xmm0..3 for floats). If our source declares the callee with fewer register arguments than retail's (a free
+  function where retail calls a method, a missing parameter), a value whose last use is before the call can be forced
+  into ecx (or edx) and stay there at the call: the call's bytes match, the callee reads it in retail, our callee
+  takes nothing. The same check fits: at each call, which instruction last wrote each argument register our call
+  does not pass (the callee's convention and parameter count from the IL's OPCALL / OPARG or its decorated name), on
+  the forced and the original code. Eligibility does not catch it (a register argument adds no push), and a TU-local
+  callee's binding is the audit's R3 (davurphy's callcontract checks callee declarations against retail's callers).
+- **eax / edx after a call**, read by our code where our callee returns void: not possible, c2 never reads a register
+  its IL does not define.
+- **Callee-saved registers** (ebx, esi, edi, ebp; x64 rbx, rbp, rsi, rdi, r12..r15, xmm6..15) at a `ret`: c2 saves
+  every one it uses whatever the pick, so they are never an output; nothing to paper over.
+- **The x87 stack and the flags**: fixed by the IL (depth, compares), not by a pick.
+
+So the return value and register arguments are the two holes; only the return value has a recorded case (Spore
+0x00ebbd70).
+
+**Mount & Blade's rows** (2026-12-01; their 20 recorded c2force rows, match/c2force/*.c2force, replayed with
+`--directives` and `--asm-vs` of retail's bytes on 13.10.3052): no REVIEW. 12 are void; 7 of those leave a value of
+their own in eax at a ret in retail and in the forced code, each written there by the same instructions in the
+unforced compile, so a NOTE: 0x465e70, 0x51ee80 (eax the loop bound reloaded, its `scratch ... eax` lines are earlier
+picks), 0x4dc350, 0x4b71e0, 0x43f560 (eax = the `dir_out` parameter, from loading it to store through it: retail may
+well return it, but stock cl puts it there too, so no forced choice hides it), 0x4c25e0, 0x437290. The first version
+of the rule (any line giving eax, or other writer text) flagged 0x51ee80 and 0x43f560; the writers are compared by
+the listing's text with frame operands by name since (a moved push changes `[esp+28]` to `[esp+36]`). 3 rows are
+`STUCK` on c2force's own aligned score against a listing of the function's whole extent (0x49b930, 0x4d9450,
+0x52ba10); their checker decides those with run_all's byte rule, not bdiff.
+
+Tests: tests/probes/c2force_retval.py, tests/data/c2force/retval.c: `sum` (void) and `sum_r` (the same body returning
+s); stock cl gives sum s in ecx, i in eax and sum_r the reverse; `--derive reg` on sum against sum_r's bytes reaches
+bdiff 0 and is REVIEW (exit 7); sum_r forced to its own registers is MATCH with no review; offline checks of the data
+flow, the IL reading and the rule.
 
 ## Validation (M2, M4, scratch)
 

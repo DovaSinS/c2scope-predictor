@@ -34,10 +34,30 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     the differing code first, `--flow-cap N` compiles / `--flow-time SEC`; no `on` for the four
                     without a size rule: refused, `c2trace.py merges --pairs` says per site why c2 did nothing)
 
+--json FILE         the run's record as JSON (verdict, exit status, bdiff / rdiff, eligibility counts, residual class,
+                    kinds that ran, compiles, seconds, one entry per round), written however the run ends
+--force-eligible    derive even when the shape differs (see exit status 4)
+--target upstream4  derive and write only what spore-decomp's replay reads (UPSTREAM4_KINDS: reg, scratch, slot,
+                    order; never `hold`: a chain that would become one is a `# dropped:` block) within its limits
+                    (64 lines, 511 bytes a line, a FUNC of 255 characters); a file that breaks one: exit 6
+--rounds N          derive up to N rounds (at most 4), each on the previous round's file with --revise; stop at bdiff
+                    0, when bdiff does not fall or the directive set repeats; the best round's file is written
+--revise            (with --directives / --force and --derive) judge the given lines with the derived ones, and
+                    derive a given order chain whose region still differs again without it, in its place
+
+Exit status (x86; EXIT): 0 done, or with --asm-vs the forced code is the original's (bdiff 0; with nothing to force,
+the unforced code is); 1 a usage or setup error; 2 a compile failed (or argparse's usage error); 3 a test-only pad
+(never an equivalent); with --asm-vs: 4 not eligible (the calls or conditional branches differ, which no forced
+choice changes: nothing derived; --force-eligible or --derive ...,flow derives anyway), 5 stuck (bdiff above 0 after
+forcing, or nothing derived), 6 the written file breaks --target, 7 REVIEW: bdiff 0, but our source returns void (or
+a narrower type) where the forced code and the original leave a value in eax (edx:eax; x64 rax, xmm0) that a forced
+choice put there: byte equality may hide a missing return value (docs/c2/c2force.md "Return values"). An x64 run
+(cl 17.00) ends 0, or 7 for the same review (rax, xmm0).
+
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
 """
-import argparse, bisect, collections, difflib, os, re, subprocess, sys, tempfile, time
+import argparse, bisect, collections, difflib, json, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2regs, tsweep, msvc
 
@@ -94,11 +114,31 @@ def skip_for_budget(what):
     progress("budget: skipped %s" % what)
 
 
+# Name limits, the same as c2trace.dll's (FNMAX - 1, VNMAX - 1 in tools/c2trace.py's DLL_SRC): a FUNC of up to
+# FUNC_MAX characters and a VAR (a web's, a frame element's or a temp's name; each name of a corder chain) of up to
+# VAR_MAX. The DLL reports a longer one as a `bad` line; c2force stops on it first, with the line.
+FUNC_MAX = 1023
+VAR_MAX = 255
+
+
+def name_limits(where, line):
+    """sys.exit when a directive line's FUNC (its second word) or a later word is longer than the DLL reads."""
+    w = re.sub(r"\s#.*", "", line).split()
+    if len(w) > 1 and len(w[1]) > FUNC_MAX:
+        sys.exit("c2force: %s: FUNC of %d characters (c2trace.dll reads at most %d): %s..." % (
+            where, len(w[1]), FUNC_MAX, line[:120]))
+    long_ = [x for x in w[2:] if len(x) > VAR_MAX]
+    if long_:
+        sys.exit("c2force: %s: a VAR of %d characters (c2trace.dll reads at most %d): %s..." % (
+            where, len(long_[0]), VAR_MAX, long_[0][:120]))
+
+
 def parse_force(text):
     """reg:VAR=REG -> (VAR, REG)."""
     m = re.fullmatch(r"reg:([^=\s]+)=(\w+)", text)
     if not m or m.group(2) not in REGS:
         sys.exit("c2force: --force %r: want reg:VAR=REG (REG one of %s)" % (text, " ".join(REGS)))
+    name_limits("--force", "reg - %s %s" % m.groups())
     return m.group(1), m.group(2)
 
 
@@ -108,6 +148,7 @@ def read_directives(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         if not ln or ln.startswith("#"):
             continue
+        name_limits(path, ln)
         f = ln.split()
         if f[0] in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg",
                     "spill", "unspill", "pad") + FLOW_KINDS + ("flowlog",):   # read_more
@@ -459,11 +500,22 @@ FRAME_WHY = ("an EBP frame comes from _alloca, a stack aligned beyond 4 (`and es
              "(docs/c2/frame.md; the source construct is the lever)")
 
 
+# The classes of what is left after forcing (residual(); --json `residual.class`: the first that applies, in this
+# order): frame size and frame kind (decided before allocation), instructions on one side only (icount), block layout
+# (jumps to other targets), issue order, register reads, displacements or immediates, alignment pads.
+RESIDUAL_CLASSES = ("frame", "frame-kind", "icount", "layout", "order", "register", "fields", "pad")
+
+
 def rest_kinds(ours, orig, fname=None):
     """What kind of difference is left between a listing and the original's when no directive (or none that
     applied) explains it, each with the tool to use (release/AGENTS.md's cannot-force table): frame size, frame kind,
     instructions on one side only (instruction selection, a dead store, a hoisted value, a spill split), block layout
     (jumps to other targets), register reads, issue order, displacements, alignment pads. -> [line]."""
+    return [x for _, x in residual(ours, orig, fname)]
+
+
+def residual(ours, orig, fname=None):
+    """rest_kinds' lines with their class (RESIDUAL_CLASSES): [(class, line)]."""
     out = []
     a, b = tsweep.cs_text(ours), list(orig)
 
@@ -475,43 +527,393 @@ def rest_kinds(ours, orig, fname=None):
         return 0
     fa, fb = frame(a), frame(b)
     if fa != fb:
-        out.append("frame size: ours %d bytes, the original %d (an element more or fewer, or another size): "
-                   "`slotwant.py SRC --func F --asm-vs ORIG --diag` then `--want` (scope, share, size levers); elements "
-                   "c2 made but coloured apart or together are `csplit` / `cjoin` (`--derive colour`)" % (fa, fb))
+        out.append(("frame", "frame size: ours %d bytes, the original %d (an element more or fewer, or another size): "
+                    "`slotwant.py SRC --func F --asm-vs ORIG --diag` then `--want` (scope, share, size levers); "
+                    "elements c2 made but coloured apart or together are `csplit` / `cjoin` (`--derive colour`)"
+                    % (fa, fb)))
     ea, eb = ebp_frame(a), ebp_frame(b)
     if ea != eb:
-        out.append("frame kind: %s uses ebp as its frame pointer and %s does not: %s" % (
-            "ours" if ea else "the original", "the original" if ea else "ours", FRAME_WHY))
+        out.append(("frame-kind", "frame kind: %s uses ebp as its frame pointer and %s does not: %s" % (
+            "ours" if ea else "the original", "the original" if ea else "ours", FRAME_WHY)))
     try:
         bp, rp = tsweep._bparts(ours, orig), tsweep._rparts(ours, orig)
     except Exception:                               # (a listing the scorer cannot read: no breakdown)
         return out
     pads, _other = pad_diffs(ours, orig)
     if rp.get("unmatched"):
-        out.append("%d instruction(s) on one side only (instruction selection, an extra or missing load / store / "
-                   "compare, a hoisted or sunk value, a value kept in memory in one stretch: a spill split): "
-                   "`icount.py SRC --func F --asm-vs ORIG` names each one's pass and lever; a dead store kept or dropped: "
-                   "`realize.py edit SRC --func F keep:VAR`; a split: `c2trace.py regs` / `rasim want`"
-                   % rp["unmatched"])
+        out.append(("icount", "%d instruction(s) on one side only (instruction selection, an extra or missing load / "
+                    "store / compare, a hoisted or sunk value, a value kept in memory in one stretch: a spill split): "
+                    "`icount.py SRC --func F --asm-vs ORIG` names each one's pass and lever; a dead store kept or "
+                    "dropped: `realize.py edit SRC --func F keep:VAR`; a split: `c2trace.py regs` / `rasim want`"
+                    % rp["unmatched"]))
     if bp.get("jumps"):
-        out.append("block layout: %d aligned jump(s) to another target (the block order, a tail merged or copied, "
-                   "jump threading): `c2trace.py il --diff` for the pass, docs/c2/layout.md; post-allocation merges "
-                   "and copies: `--derive ...,flow`, `c2trace.py merges SRC --func F --pairs`" % bp["jumps"])
+        out.append(("layout", "block layout: %d aligned jump(s) to another target (the block order, a tail merged or "
+                    "copied, jump threading): `c2trace.py il --diff` for the pass, docs/c2/layout.md; post-allocation "
+                    "merges and copies: `--derive ...,flow`, `c2trace.py merges SRC --func F --pairs`" % bp["jumps"]))
     if rp.get("moved"):
-        out.append("issue order: %d instruction(s) moved within a region and no order line applies: `schedwant.py SRC "
-                   "--func F --asm-vs ORIG` (the original's order per region, and --dagdiff for the edge that blocks it)"
-                   % rp["moved"])
+        out.append(("order", "issue order: %d instruction(s) moved within a region and no order line applies: "
+                    "`schedwant.py SRC --func F --asm-vs ORIG` (the original's order per region, and --dagdiff for "
+                    "the edge that blocks it)" % rp["moved"]))
     if rp.get("reads"):
-        out.append("registers: %d read(s) of another register than the value's binding, no reg / scratch line derived "
-                   "for them (the `skip` lines above say why per value): `c2trace.py regmap`, `rasim want`; "
-                   "eax/ecx/edx picks: `c2trace.py scratch --why`" % rp["reads"])
+        out.append(("register", "registers: %d read(s) of another register than the value's binding, no reg / "
+                    "scratch line derived for them (the `skip` lines above say why per value): `c2trace.py regmap`, "
+                    "`rasim want`; eax/ecx/edx picks: `c2trace.py scratch --why`" % rp["reads"]))
     if rp.get("fields") and not (fa != fb):
-        out.append("%d aligned instruction(s) differ in a displacement or immediate (a frame offset: `c2trace.py slots "
-                   "SRC --func F --orig ORIG`; a constant or a member offset: the source's types, "
-                   "`framefields.py`)" % rp["fields"])
+        out.append(("fields", "%d aligned instruction(s) differ in a displacement or immediate (a frame offset: "
+                    "`c2trace.py slots SRC --func F --orig ORIG`; a constant or a member offset: the source's types, "
+                    "`framefields.py`)" % rp["fields"]))
     if pads:
-        out.append("alignment pads at %s: `c2trace.py loopheads SRC --func F --orig ORIG`" % " ".join(
-            "+0x%x" % o for o, _na, _nb in pads[:4]))
+        out.append(("pad", "alignment pads at %s: `c2trace.py loopheads SRC --func F --orig ORIG`" % " ".join(
+            "+0x%x" % o for o, _na, _nb in pads[:4])))
+    return out
+
+
+def residual_class(ours, orig):
+    """What is left after forcing, for --json: {class: the first of RESIDUAL_CLASSES that applies, classes: all of
+    them, detail: rest_kinds' lines}; class None at bdiff 0. bdiff above 0 at rdiff 0 is `register` (the same
+    instructions in the same order, other registers: a choice not forced, or refused), and a difference none of the
+    classes covers (bdiff counts relocations, call targets or a range past the function's end) is `other`."""
+    if not tsweep.bdiff(ours, orig):
+        return {"class": None, "classes": [], "detail": []}
+    ks = residual(ours, orig)
+    cls = [c for c, _ in ks]
+    try:
+        if not tsweep.rdiff(ours, orig) and "register" not in cls:
+            cls.append("register")
+            ks.append(("register", "registers only (rdiff 0): the same instructions, other registers: a reg or "
+                       "scratch choice not forced or refused (the lines above), or an XMM scratch (not forced)"))
+    except Exception:
+        pass
+    first = min(cls, key=RESIDUAL_CLASSES.index) if cls else "other"
+    return {"class": first, "classes": sorted(set(cls), key=RESIDUAL_CLASSES.index), "detail": [x for _, x in ks]}
+
+
+# ------------------------------------------------------------------------- return values (audit R1, the void / eax hole)
+# docs/c2/c2force.md "Return values". A forced pick decides things our source leaves open: in a function our source
+# declares `void`, a `scratch ... eax` (or `reg VAR eax`) line can put a value in eax that stays there to the `ret`,
+# so the bytes match retail's, which returns that value (Spore 0x00ebbd70: retail returns `o`; adding `return o` made
+# stock cl produce the forced code). Byte equality then hides a missing return value. The check reads, for each `ret`
+# of the forced code and of the original's, which instruction last wrote each ABI output register on every path to it
+# (ret_writers), and our function's return type from c2's IL (OPRET's operand: our_return). An output that our return
+# type does not use, that the forced code and the original both leave written by the function itself at a `ret`, is
+# REVIEW when forcing put it there (a kept line gives that register, or the unforced compile does not leave it
+# written at that ret); the run's verdict is then REVIEW (exit 7), never an equivalent. Left there by stock cl too, it
+# is a NOTE (a temporary's last use: no forced choice made it). The x87 stack is not checked: its depth at the ret is
+# the IL's (no forced choice pushes or pops), so a float return value retail has and our source lacks is an
+# instruction count difference, never hidden.
+RET_REGS = {"x86": {"eax": ("eax", "ax", "al", "ah"), "edx": ("edx", "dx", "dl", "dh")},
+            "x64": {"rax": ("rax", "eax", "ax", "al", "ah"), "xmm0": ("xmm0", "ymm0")}}
+# the outputs each return kind of our source uses (our_return): x86 int / pointer in eax, a 64-bit value (and an
+# 8-byte struct) in edx:eax; x64 int / pointer / struct (its address or a small one in rax) in rax, float in xmm0
+RET_USES = {"x86": {"void": (), "int": ("eax",), "int64": ("eax", "edx"), "x87": (), "other": ("eax", "edx")},
+            "x64": {"void": (), "int": ("rax",), "int64": ("rax",), "xmm": ("xmm0",), "other": ("rax", "xmm0")}}
+_READ_FIRST = {"cmp", "test", "bt", "push", "ucomiss", "ucomisd", "comiss", "comisd", "ptest", "out", "call", "jmp",
+               "nop", "npad", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "fst", "fstp", "fist", "fistp",
+               "fisttp", "fnstcw", "fstcw", "fldcw", "fbstp", "movntps", "movnti", "clflush", "ret", "retn", "int3"}
+_IMPLICIT = {   # (eax family, edx family) writes an instruction makes without naming them
+    "mul": (1, 1), "div": (1, 1), "idiv": (1, 1), "cdq": (0, 1), "cwd": (0, 1), "cqo": (0, 1), "cbw": (1, 0),
+    "cwde": (1, 0), "cdqe": (1, 0), "lahf": (1, 0), "xlatb": (1, 0), "rdtsc": (1, 1), "cpuid": (1, 1),
+    "lodsb": (1, 0), "lodsw": (1, 0), "lodsd": (1, 0), "lodsq": (1, 0), "cmpxchg": (1, 0), "cmpxchg8b": (1, 1),
+}
+_JCC = re.compile(r"j[a-z]+|loop\w*|jecxz|jrcxz")
+
+
+def _ops(ops):
+    out, d, cur = [], 0, ""
+    for ch in ops:
+        d += ch == "["
+        d -= ch == "]"
+        if ch == "," and d == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def _target(ops):
+    """A direct branch's target in any listing form we read (`0x1c`, `+0x1c`, `SHORT 0x1c`), else None."""
+    m = re.fullmatch(r"(?:short\s+)?\+?(0x[0-9a-f]+|[0-9a-f]+h?)", ops.strip().lower())
+    if not m:
+        return None
+    t = m.group(1)
+    return int(t[:-1], 16) if t.endswith("h") else int(t, 16)
+
+
+def insn_writes(mn, ops, fam, edx_fam=False):
+    """True when the instruction writes a register of `fam` (one name family: eax ax al ah), named or implicit.
+    edx_fam: fam is the edx / rdx family (for the implicit writes of mul, div, cdq ...)."""
+    mn = mn.lower()
+    ops_ = _ops(ops.lower())
+    imp = _IMPLICIT.get(mn)
+    if imp and imp[1 if edx_fam else 0]:
+        return True
+    if mn == "imul" and len(ops_) == 1:
+        return True
+    if mn in ("xchg", "xadd"):
+        return any(o in fam for o in ops_)
+    if mn in _READ_FIRST or _JCC.fullmatch(mn) or not ops_:
+        return False
+    return ops_[0] in fam
+
+
+def ret_writers(rows, fam, edx_fam=False):
+    """[(ret address, {writer})] for each `ret` of a function given as rows [(address, mnemonic, operands)] (one
+    function, in address order): on the paths from the entry to that ret, which instruction last wrote a register of
+    `fam` (`set@ADDR`), or `call` (a call clobbers eax, edx, rax, xmm0), or `entry` (no write: the caller's value). A
+    jump out of the function (a tail call) ends its path with no ret; an indirect jump (a switch) goes to every block
+    start that no fall-through reaches (an over-approximation: more writers merge, so fewer rets look set). Only a ret
+    whose every writer is `set@...` holds a value the function itself computed."""
+    at = {a: k for k, (a, _m, _o) in enumerate(rows)}
+    starts = [rows[k + 1][0] for k in range(len(rows) - 1)
+              if rows[k][1].lower().startswith(("ret", "jmp")) or rows[k][1].lower() in ("int3", "hlt", "ud2")]
+    starts += [t for _a, m, o in rows if (m.lower() == "jmp" or _JCC.fullmatch(m.lower())) for t in [_target(o)]
+               if t is not None and t in at]
+
+    def succ(k):
+        a, mn, ops = rows[k]
+        mn = mn.lower()
+        nxt = [rows[k + 1][0]] if k + 1 < len(rows) else []
+        if mn.startswith("ret") or mn in ("int3", "hlt", "ud2"):
+            return []
+        if mn == "jmp":
+            t = _target(ops)
+            if t is not None:
+                return [t] if t in at else []
+            if "<target>" in ops or re.fullmatch(r"\w+", ops.strip()) and not re.fullmatch(r"[re]?[a-d]x|[re]?[sd]i|r\d+", ops.strip()):
+                return []                                   # a tail call to a named function
+            return sorted(set(starts))                      # a switch through a table
+        if _JCC.fullmatch(mn):
+            t = _target(ops)
+            return nxt + ([t] if t is not None and t in at else [])
+        return nxt
+
+    if not rows:
+        return []
+    state = {0: frozenset(["entry"])}
+    work, rets = [0], []
+    while work:
+        k = work.pop()
+        a, mn, ops = rows[k]
+        if mn.lower().startswith("ret"):
+            rets.append(k)
+        if mn.lower() == "call":
+            out = frozenset(["call"])
+        elif insn_writes(mn, ops, fam, edx_fam):
+            out = frozenset(["set@%x" % a])
+        else:
+            out = state[k]
+        for t in succ(k):
+            j = at[t]
+            new = state.get(j, frozenset()) | out
+            if new != state.get(j):
+                state[j] = new
+                work.append(j)
+    return [(rows[k][0], state[k]) for k in sorted(set(rets))]
+
+
+def writer_text(rows, ws):
+    """The instructions (mnemonic and operands) at the `set@ADDR` writers of a ret_writers set."""
+    names = getattr(rows, "text", None) or {}
+    at = {"set@%x" % a: names.get(a) or "%s %s" % (m, " ".join(o.lower().split())) for a, m, o in rows or []}
+    return sorted(at.get(w, w) for w in ws)
+
+
+def is_set(ws):
+    return bool(ws) and all(w.startswith("set@") for w in ws)
+
+
+def rows_x86(ins):
+    """[(address, mnemonic, operands)] of a tsweep listing_instrs / orig_instrs result in capstone's text (our
+    listing's bytes decoded at their offsets: its branch targets are offsets too), or None without addresses."""
+    addrs = getattr(ins, "addrs", None)
+    txt = tsweep.cs_text(ins)
+    if not addrs or len(addrs) < len(txt):
+        return None
+    if getattr(ins, "listing", False):              # our EH funclets after the function's own code: not its paths
+        cut = next((k for k in range(1, len(addrs)) if addrs[k] < addrs[k - 1]), len(txt))
+        txt = list(txt[:cut])
+        for k, (mn, ops) in enumerate(txt):
+            # a jump to a symbol (a tail call) is relocated: its rel32 is 0 in the object, so its bytes decode as a
+            # jump to the next instruction; the listing's text names the symbol (a label jump names $LN..)
+            if mn == "jmp" and k < len(ins) and not re.search(r"\$L|\[|^\s*(?:SHORT\s+)?e?[a-d]x\s*$|^\s*e?[sd]i\s*$",
+                                                                  ins[k][1]):
+                txt[k] = (mn, "<target>")
+    out = Rows((addrs[k], mn, ops) for k, (mn, ops) in enumerate(txt) if mn not in ("npad", "db"))
+    if getattr(ins, "listing", False):
+        # writer_text compares our listings by the listing's own text, frame operands by name: `_dir_out$[esp+28]`
+        # and `_dir_out$[esp+36]` are one parameter when a push or pop moved (M&B 0x43f560, an order line)
+        out.text = {addrs[k]: "%s %s" % (x[0], " ".join(re.sub(r"(\$\w*|\btv\d+)\[e[sb]p[^\]]*\]", r"\1",
+                                                               x[1]).lower().split()))
+                    for k, x in enumerate(list(ins)[:len(txt)])}
+    return out
+
+
+class Rows(list):
+    """rows_x86's result; `text` (our listings only): {address: the listing's text with frame operands by name}."""
+    text = None
+
+
+def rows_x64(rows):
+    """The same from x64check.listing / orig_rows64 rows [("+0x0004", "mov eax, ecx")]."""
+    out = []
+    for o, t in rows or []:
+        p = t.split(None, 1)
+        out.append((int(o.lstrip("+"), 16), p[0], p[1] if len(p) > 1 else ""))
+    return out
+
+
+def il_return(il_lines):
+    """Our function's return kind from c2's IL at Lower: `void` when there is no OPRET (an OPEXIT only), else by the operand's
+    type code (1004 int, 1008 / 2008 a 64-bit int, 4008 / 5008 x87, e004 / e008 SSE; tools/il2c.py CTYPE), or None
+    when no OPRET was seen. -> (kind, text)."""
+    kinds, exit_ = [], False
+    for ln in il_lines or []:
+        f = ln.split(None, 5)
+        exit_ |= len(f) >= 3 and f[2] == "OPEXIT"
+        if len(f) < 3 or f[2] != "OPRET":
+            continue
+        rest = f[5].split("|", 1)[1] if len(f) > 5 and "|" in f[5] else ""
+        rest = rest.partition(" ; ")[0]
+        src = rest.partition("<-")[2].strip()
+        if not src:
+            kinds.append(("void", "OPRET without an operand"))
+            continue
+        m = re.search(r":([0-9a-f]{4})\b", src)
+        ty = m.group(1) if m else ""
+        k = ("x87" if ty[:1] in ("4", "5") else "xmm" if ty[:1] == "e" else
+             ("int64" if ty[1:] == "008" else "int") if ty[:1] in ("1", "2") else "other")
+        kinds.append((k, "OPRET %s" % src[:60]))
+    if not kinds:              # a void function has no OPRET at all, only its OPEXIT
+        return ("void", "no OPRET, an OPEXIT: a void function") if exit_ else (None, "no OPRET and no OPEXIT in the IL")
+    ks = sorted({k for k, _ in kinds})
+    if len(ks) == 1:
+        return ks[0], kinds[0][1]
+    return ("other" if "void" not in ks else "mixed"), "; ".join(sorted({t for _, t in kinds}))
+
+
+RETURN_KIND = {}    # {(src, fname, cl): (kind, how)}: one IL trace per function and run
+
+
+def our_return(src, fname, cl, keep):
+    """(kind, how) of our function's return (il_return) from one traced compile at Lower (tools/il2c.py trace_il),
+    or (None, why) when the IL cannot be read on this build."""
+    key = (src, fname, tuple(cl))
+    if key not in RETURN_KIND:
+        try:
+            import il2c
+            RETURN_KIND[key] = il_return(il2c.trace_il(src, fname, list(cl), keep))
+        except Exception as e:                      # il2c.Unsupported (no Lower hook), a parse failure
+            RETURN_KIND[key] = (None, "the IL could not be read (%s)" % (str(e) or type(e).__name__))
+    return RETURN_KIND[key]
+
+
+def return_check(arch, src, fname, cl, keep, forced, orig, unforced, lines):
+    """The return-value review of one forced compile (return_review), printed: `# REVIEW: ...` / `# NOTE: ...` lines.
+    Our return type is read (one IL trace) only when the forced code leaves some output register written at a ret.
+    -> {"kind", "how", "review": [line], "note": [line]} for --json; review non-empty = not an equivalent."""
+    res = {"kind": None, "how": None, "review": [], "note": []}
+    if forced is None:
+        return res
+    regs = RET_REGS[arch]
+    if not any(is_set(w) for r, fam in regs.items() for _a, w in ret_writers(forced, fam, r in ("edx", "rdx"))):
+        res["how"] = "no ret leaves eax / edx / rax / xmm0 written by the function: nothing to review"
+        return res
+    kind, how = our_return(src, fname, cl, keep)
+    res.update(kind=kind, how=how)
+    if kind is None:
+        print("# return value: our return type is unknown (%s); the void / eax review did not run" % how)
+        return res
+    for sev, _r, text in return_review(arch, kind, how, forced, orig, unforced, lines):
+        print("# %s: %s" % (sev, text))
+        res["review" if sev == "REVIEW" else "note"].append(text)
+    return res
+
+
+def line_targets(lines, regs):
+    """The directive lines (reg / scratch; x64 reg) that give one of `regs` (a family: eax ax al ah) to a value."""
+    out = []
+    for x in lines:
+        f = directive_text(x).split()
+        if len(f) >= 4 and f[0] in ("reg", "scratch") and f[3].lower() in regs:
+            out.append(directive_text(x))
+    return out
+
+
+def return_review(arch, kind, how, forced, orig, unforced, lines):
+    """The return-value review (see above): [(severity, register, line)] with severity REVIEW (not an equivalent) or
+    NOTE. forced / orig / unforced: rows (rows_x86 / rows_x64; orig None without --asm-vs); lines: the directive
+    lines of the forced compile."""
+    out = []
+    if kind is None or kind == "mixed" or forced is None:
+        return out
+    uses = RET_USES[arch].get(kind, ())
+    regs = RET_REGS[arch]
+    lo = "eax" if arch == "x86" else "rax"
+    for r, fam in regs.items():
+        if r in uses:
+            continue
+        edx = r in ("edx", "rdx")
+        wf = ret_writers(forced, fam, edx)
+        wo = ret_writers(orig, fam, edx) if orig is not None else None
+        wu = ret_writers(unforced, fam, edx) if unforced is not None else []
+        if r == "edx":
+            # edx alone is a scratch; beside a 32-bit return in eax it may be the high half of a 64-bit value our
+            # return drops. A void function's edx adds nothing to its eax review
+            if kind != "int":
+                continue
+            ea = ret_writers(forced, regs["eax"])
+            wf = [(a, w if any(b == a and is_set(v) for b, v in ea) else frozenset(["entry"])) for a, w in wf]
+        hits = []
+        for k, (a, w) in enumerate(wf):
+            if not is_set(w):
+                continue
+            if wo is not None:
+                o = wo[k] if len(wo) == len(wf) else next(((b, v) for b, v in wo if is_set(v)), None)
+                if o is None or not is_set(o[1]):
+                    continue
+            u = wu[k] if len(wu) == len(wf) else None
+            # forcing put the value there when the unforced compile leaves no value of its own there, or another one:
+            # other instructions write the register last (`i eax->ecx s ecx->eax` swaps roles in place, so the
+            # writers' addresses stay and their text changes)
+            made = ("the unforced compile has no ret to compare" if u is None else
+                    "the unforced compile leaves no value of its own in %s there" % r if not is_set(u[1]) else
+                    "the unforced compile leaves another value there (%s; forced: %s)" % (
+                        "; ".join(writer_text(unforced, u[1])), "; ".join(writer_text(forced, w)))
+                    if writer_text(forced, w) != writer_text(unforced, u[1]) else None)
+            hits.append((a, w, made))
+        if not hits:
+            continue
+        tg = line_targets(lines, fam)
+        # a kept line that gives this register decides only where the writers differ: the same instructions writing it
+        # last before the ret (M&B 0x51ee80: `mov eax, [esp+0x10]`, the loop bound reloaded, in both compiles; its
+        # `scratch ... eax` lines are two picks earlier) hold the same value, unless a slot / colour line moved what
+        # a frame operand names
+        moved = any(directive_text(x).split()[:1] in (["slot"], ["sswap"], ["corder"], ["cwidth"], ["csplit"],
+                                                       ["cjoin"]) for x in lines)
+        forced_made = any(h[2] for h in hits) or bool(tg and moved)
+        rets = ", ".join("ret at +0x%x (last written at %s)" % (a, ",".join(sorted(x[4:] for x in w))) for a, w, _ in hits[:4])
+        ours = {"void": "returns void", "int": "returns a 32-bit value (eax)", "int64": "returns a 64-bit value",
+                "x87": "returns a float on the x87 stack", "xmm": "returns a float in xmm0",
+                "other": "returns another kind"}.get(kind, kind)
+        what = ("retail returns a value in %s; our source %s" % (r if r != "edx" or kind == "void" else "edx:eax", ours))
+        if forced_made:
+            made = next((h[2] for h in hits if h[2]), None)
+            why = "; ".join(x for x in ("; ".join("`%s`" % t for t in tg[:3]) + " gives %s" % r if tg else None,
+                                        made + ": a forced choice put it there" if made else None) if x)
+            out.append(("REVIEW", r, "%s (%s; %s%s). Byte equality can hide a missing return value: check retail's "
+                        "callers (do they read %s after the call?) and add the return to the source, or show the "
+                        "value is a dead temporary." % (
+                            what, rets, why, "" if orig is not None else "; no --asm-vs: whether retail leaves it "
+                            "there too is not checked", r)))
+        elif r not in ("edx",):                     # edx beside a 32-bit return: a stock temporary is no news
+            out.append(("NOTE", r, "%s at %s, as the unforced compile does too, by the same instructions (a "
+                        "temporary's last write, not a forced choice%s; how: %s)" % (
+                            "the forced code and the original leave a value written in %s" % r if orig is not None
+                            else "the forced code leaves a value written in %s" % r, rets,
+                            "; %s give %s elsewhere" % (", ".join("`%s`" % t for t in tg[:3]), r) if tg else "", how)))
     return out
 
 
@@ -556,6 +958,7 @@ def compile_failed(out, rc, keep):
     print("# ERROR " + msg)
     sys.stdout.flush()
     sys.stderr.write(msg + "\n")
+    JSON.update(compile_failed=True, error=msg)
     sys.exit(2)
 
 
@@ -1357,13 +1760,14 @@ def dead_status(why):
 ORDERWHY = {}
 
 
-def rewrite_directives(path, lines, dead, fix=None):
+def rewrite_directives(path, lines, dead, fix=None, extra=()):
     """Rewrite a --write-directives FILE without the directives the forced compile refused or never reached (index
     order = the file's directive order). A refused or unreached directive keeps c2's own choice, so leaving it out
     gives the same forced object (main re-verifies the kept set with one compile); a kept one would make every later
     check report a refusal. Each stays as a comment, `# REFUSED: LINE` (or NOT REACHED, BAD, SAME), followed by why
     (`dead.why`: the report's lines; for an order chain the refused pairs and the dagdiff's `BLOCKS cut:X>Y` edges).
-    `fix` ({index: replacement lines}, trim_partly): a PARTLY directive trimmed to its applied pairs, or left out."""
+    `fix` ({index: replacement lines}, trim_partly): a PARTLY directive trimmed to its applied pairs, or left out.
+    `extra`: comment lines written last (note_lines: the `# dropped:` blocks)."""
     fix = fix or {}
     why = getattr(dead, "why", {})
     with open(path) as f:
@@ -1381,6 +1785,7 @@ def rewrite_directives(path, lines, dead, fix=None):
                 f.write("# trimmed (applied in part; the forced code holds %s): %s\n" % (
                     "with the part that applied" if fix[k] else "without it", x))
                 f.writelines("#   %s\n" % y for y in ORDERWHY.get(k, []))
+        f.writelines(extra)
     print("# %s rewritten: %d directive(s) that did nothing left out (refused or not reached; kept as `# REFUSED:` "
           "comments with the reason)%s" % (path, len(dead), ", %d applied in part trimmed or left out" % len(fix)
                                            if fix else ""))
@@ -1459,11 +1864,22 @@ def trim_partly(src, cl, keep, func, fname, lines, flines, dead, L1, say=print):
     return fix, ok[0] == fix
 
 
-def forced_bdiff(src, cl, keep, func, lines, orig, fname):
-    """bdiff of the compile forced with these directive lines against the original's instructions."""
+def forced_holds(src, cl, keep, func, lines, orig, fname):
+    """(bdiff of the compile forced with these directive lines against the original's instructions, the order / hold
+    lines whose pairs do not all hold in it: a chain applied in part, which a replay reports PARTLY). --minimize keeps
+    a trial only when both are nothing (audit C5: bdiff 0 alone let a shortened chain come out applied in part)."""
     dirs = [tuple(x.split()[1:4]) for x in lines if x.startswith("reg ")]
-    _, asm, _ = compile_one(src, cl, keep, func, dirs, [x for x in lines if not x.startswith("reg ")])
-    return tsweep.bdiff(tsweep.listing_instrs(asm, fname), orig)
+    log, asm, _ = compile_one(src, cl, keep, func, dirs, [x for x in lines if not x.startswith("reg ")])
+    _, picks = order_log(log)
+    bad = []
+    for x in lines:
+        m = re.match(r"(?:order|hold) (\S+) (\d+) (.*)", x)
+        if m:
+            got = next((v for (fn, rr), v in picks.items() if rr == int(m.group(2)) and
+                        fn in (m.group(1), "_" + m.group(1))), None)
+            if chain_bad([int(y) for y in m.group(3).split("<")], got):
+                bad.append(x)
+    return tsweep.bdiff(tsweep.listing_instrs(asm, fname), orig), bad
 
 
 def swap_lines(xdirs):
@@ -1581,11 +1997,13 @@ def hold_pairs(chains, refused, dags):
 
 
 def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs=(), say=print, per_line=4,
-               xdirs=(), fixes=None, dags=None):
+               xdirs=(), fixes=None, dags=None, hold=True, dropped=None):
     """The derived directives of a kind (`der`: what this run derived, per kind) are left out when the forced code is
     closer to the original without them (bdiff, then rdiff: aligned scores). Kinds are tried downstream first (order,
     scratch, slot, reg: leaving out a later kind never invalidates the names an earlier one derived); a kept order or
-    slot kind of 2..per_line lines is then tried line by line the same way. Every leaving-out is printed as a WARNING
+    slot kind of 2..per_line lines is then tried line by line the same way, and so is each kept reg line of a guess:
+    2..per_line `VAR#k` lines for one name (reg_targets names every web of that name in the register it moves off,
+    since it cannot tell which one the original moved). Every leaving-out is printed as a WARNING
     naming the lines. M&B 0x51ee80: an order chain derived through a mislocated lex (the original's load folded into a
     cmp after scheduling) took the forced code from 0 to 4 (bdiff) and nothing said so. `fixes` ({derived order
     directive: the same chain closed over the DAG predecessors it waits on}, derive_orders): those closed chains are
@@ -1593,7 +2011,10 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
     wait on the later node get `hold` lines (hold_pairs; `dags` from the order derive), kept when bdiff + rdiff drops,
     else the refused chains as hold. A kind or line whose every directive did nothing in the best compile so far
     (noops: refused, not reached, c2's own choice) is not compiled again: leaving it out gives the same code. Past the
-    --budget deadline no further trial is started. -> the lists, as kept."""
+    --budget deadline no further trial is started. hold=False (--target upstream4, whose replay has no `hold`): no
+    chain is turned into hold lines; each hold line that would have been tried is noted instead, and the chain goes
+    through the leave-out trials as an order line. `dropped`, a list, gets (line, [why]) for each line this left out
+    or did not try (the file's `# dropped:` comments). -> the lists, as kept."""
     orig = tsweep.orig_instrs(asm_vs)
     cur = {"reg": list(dirs), "slot": list(sdirs), "scratch": list(cdirs), "order": list(odirs), "colour": list(kdirs),
            "swap": list(xdirs)}
@@ -1648,11 +2069,14 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
             stopped.append(what)
             return True
         return False
+    dropped = dropped if dropped is not None else []
+    nohold = ("not tried: upstream's replay (--target upstream4) has no hold; the chain stays an order line, kept only "
+              "if it brings the code closer, and cut to the part that applies")
     rep = [d for d in der.get("order", []) if fk(d) in fixes and d in cur["order"]]
     if rep and not out_of_time():                   # the closed chains and the same as hold, compiled together
-        score_many([(dict(cur, order=[fx(d) for d in cur["order"]]), "the order chains closed over our DAG"),
-                    (dict(cur, order=[(d[0], d[1], Hold(d[2])) if fk(d) in {fk(x) for x in rep} else d
-                                      for d in cur["order"]]), "the order chains as hold")])
+        score_many([(dict(cur, order=[fx(d) for d in cur["order"]]), "the order chains closed over our DAG")] +
+                   ([(dict(cur, order=[(d[0], d[1], Hold(d[2])) if fk(d) in {fk(x) for x in rep} else d
+                                       for d in cur["order"]]), "the order chains as hold")] if hold else []))
     if rep and not budget("the closed order chains"):
         # a chain with a node before a predecessor it waits on in our DAG (mislocated by the alignment) is closed over
         # those predecessors first, and only then, if that is still worse than without it, dropped below. The closed
@@ -1666,6 +2090,11 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
                 say("#   %s -> %s" % (text["order"](d), text["order"](fx(d))))
             der = dict(der, order=[fx(d) for d in der["order"]])
             cur, best, blog = trial, sc, last[0]
+        elif not hold:
+            say("# order chain(s) closed over the DAG predecessors they wait on: worse (bdiff %d rdiff %d with the "
+                "derived chains, %d %d closed), not used; as hold: not tried (--target upstream4)" % (
+                    best[0], best[1], sc[0], sc[1]))
+            dropped.extend((text["order"]((d[0], d[1], Hold(d[2]))), [nohold]) for d in rep)
         elif not budget("the closed chains as hold"):
             say("# order chain(s) closed over the DAG predecessors they wait on: worse (bdiff %d rdiff %d with the "
                 "derived chains, %d %d closed), not used" % (best[0], best[1], sc[0], sc[1]))
@@ -1702,6 +2131,13 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
     hv = (("hold lines for the refused pairs", cur["order"] + hl, hl),
           ("the refused chains as hold", [(f, r, Hold(ch)) if k in whole else (f, r, ch)
                                           for k, (f, r, ch) in enumerate(cur["order"])], None))
+    if not hold:                                    # --target upstream4: noted, not tried
+        hn = hl + [(f, r, Hold(ch)) for k, (f, r, ch) in enumerate(cur["order"]) if k in whole]
+        if hn:
+            say("# hold lines for the refused pairs: not tried (--target upstream4 replays no hold): %s" % "; ".join(
+                text["order"](h) for h in hn))
+            dropped.extend((text["order"](h), [nohold]) for h in hn)
+        hv = ()
     if not out_of_time():
         score_many([(dict(cur, order=o_), lb) for lb, o_, ad in hv if (ad if ad is not None else whole)])
     for label, trial_order, add in hv:
@@ -1754,6 +2190,9 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
                 "without): dropped:" % (kind, best[0], best[1], sc[0], sc[1]))
             for d in mine:
                 say("#   dropped  %s" % text[kind](d))
+                dropped.append((text[kind](d), ["made the forced code worse with the other derived %s lines (bdiff %d "
+                                                "rdiff %d with them, %d %d without)" % (kind, best[0], best[1], sc[0],
+                                                                                         sc[1])]))
             cur, best, blog = trial, sc, last[0]
             continue
         if kind in ("order", "slot", "colour", "swap") and 2 <= len(mine) <= per_line:
@@ -1770,6 +2209,36 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
                 if sc < best:
                     say("# WARNING: the derived line made the forced code worse (bdiff %d rdiff %d with it, %d %d "
                         "without): dropped %s" % (best[0], best[1], sc[0], sc[1], text[kind](d)))
+                    dropped.append((text[kind](d), ["made the forced code worse (bdiff %d rdiff %d with it, %d %d "
+                                                    "without)" % (best[0], best[1], sc[0], sc[1])]))
+                    cur, best, blog = trial, sc, last[0]
+        if kind == "reg":
+            # a guess (reg_targets): every web of one name in the register it moves off, `VAR#1`, `VAR#2` ... Each is
+            # tried alone, since a wrong one can make the code worse while the kind as a whole still helps
+            # (spore-decomp 0x00de74c0: `pNode#1 edi` and `pNode#2 edi`; once the DLL counted #k right (audit B3),
+            # #2 reached the second web and took the forced code from bdiff 0 to 6). Lines that did nothing are not
+            # compiled again (the DLL before B3 never reached `#2`: nothing to try).
+            groups = {}
+            for d in mine:
+                if "#" in d[1]:
+                    groups.setdefault((d[0], d[1].split("#")[0]), []).append(d)
+            guess = [d for g in groups.values() if 2 <= len(g) <= per_line for d in g if d not in idle]
+            if guess and not out_of_time():
+                score_many([(dict(cur, reg=[x for x in cur["reg"] if x != d]), "without %s" % text["reg"](d))
+                            for d in guess])
+            for d in guess:
+                if d not in cur["reg"]:
+                    continue
+                if budget("leaving out each guessed reg line"):
+                    break
+                trial = dict(cur, reg=[x for x in cur["reg"] if x != d])
+                sc = score(trial, "without %s" % text["reg"](d))
+                if sc < best:
+                    say("# WARNING: the guessed line made the forced code worse (bdiff %d rdiff %d with it, %d %d "
+                        "without): dropped %s" % (best[0], best[1], sc[0], sc[1], text["reg"](d)))
+                    dropped.append((text["reg"](d), ["a guess among the webs named %s, made the forced code worse "
+                                                     "(bdiff %d rdiff %d with it, %d %d without)" % (
+                                                         d[1].split("#")[0], best[0], best[1], sc[0], sc[1])]))
                     cur, best, blog = trial, sc, last[0]
     if stopped:
         skip_for_budget("checking the derived lines (%s)" % "; ".join(stopped))
@@ -1780,14 +2249,17 @@ def minimize(lines, ok, log=print):
     """`lines` without every directive the match does not need (dropped one at a time, greedily: ok(trial) is one
     forced compile), then every order chain shortened node by node the same way. The result still gives ok(). Past
     the --budget deadline no trial is started (what is kept so far still gives ok())."""
-    n = [0]
+    n, memo = [0], {}
 
     def ok_(trial):
+        if tuple(trial) in memo:                    # a later pass may try a set an earlier one tried
+            return memo[tuple(trial)]
         if out_of_time():
             raise TimeoutError
         n[0] += 1
         progress("minimize: trial %d" % n[0])
-        return ok(trial)
+        memo[tuple(trial)] = ok(trial)
+        return memo[tuple(trial)]
     try:
         return _minimize(lines, ok_, log)
     except TimeoutError:
@@ -1796,11 +2268,27 @@ def minimize(lines, ok, log=print):
 
 
 MINIMIZED = [None]      # minimize's lines so far (each state gives ok()): what a budget stop returns
+MINIMIZE_PASSES = 4     # --minimize: the line pass and the chain pass repeated until a round of both changes nothing
 
 
-def _minimize(lines, ok, log=print):
-    i = 0
+def _minimize(lines, ok, log=print, passes=MINIMIZE_PASSES):
+    """The line pass and the chain pass, repeated until neither changes anything (a fixed point: no single line or
+    chain node can go), at most `passes` times (audit C5: one greedy pass can keep a line that a later removal made
+    unneeded)."""
     MINIMIZED[0] = list(lines)
+    for p in range(1, passes + 1):
+        before = list(lines)
+        lines = _minimize_chains(_minimize_lines(lines, ok, log), ok, log)
+        if lines == before:
+            log("#   minimize: %d pass(es), the last changed nothing (a fixed point)" % p)
+            break
+    else:
+        log("#   minimize: stopped at the cap of %d passes; the last one still changed the set" % passes)
+    return lines
+
+
+def _minimize_lines(lines, ok, log=print):
+    i = 0
     while i < len(lines):
         trial = lines[:i] + lines[i + 1:]
         if ok(trial):
@@ -1809,6 +2297,10 @@ def _minimize(lines, ok, log=print):
             lines = trial
         else:
             i += 1
+    return lines
+
+
+def _minimize_chains(lines, ok, log=print):
     for i, x in enumerate(lines):
         m = re.match(r"(order|hold) (\S+) (\d+) (.*)", x)
         if not m:
@@ -4206,6 +4698,8 @@ def main64(argv):
     ap.add_argument("--write-directives", help="write the directives used (given or derived) to FILE, the C2FORCE "
                     "format: the file to check in beside the source and give to --directives")
     ap.add_argument("--keep")
+    ap.add_argument("--json", metavar="FILE", help="the run's record (main writes it): verdict MATCH / STUCK / REVIEW "
+                    "(or DONE without an original), edits, return_review")
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force64_")
@@ -4466,6 +4960,17 @@ def main64(argv):
             print("# oracle: still %d edits (shape %d) from the original with these choices forced: a difference "
                   "besides NColor's / the packer's choice (or a choice refused / not reached). Remaining pairs: %s" % (
                       m1["edits"], m1["edits_noreg"], {k: v for k, v in m1["regpairs"].items() if k != v} or "-"))
+    # the return-value review (audit R1) on x64: rax / xmm0 left written at a ret our return type does not use
+    rr = return_check("x64", src, fname, cl, os.path.join(keep, "ret-il"), rows_x64(f1[2]) if f1 else None,
+                      rows_x64(orig) if orig is not None else None, rows_x64(f0[2]) if f0 else None,
+                      ["reg %s %s %s" % d for k, d in enumerate(dirs) if k not in dead])
+    review = bool(rr["review"]) and m1 is not None and m1["edits"] == 0 and not m1.get("errors")
+    JSON.update(func=fname, c2=c2trace.c2build.name(), return_review=rr, verdict="DONE" if m1 is None else
+                "REVIEW" if review else "MATCH" if m1["edits"] == 0 and not m1.get("errors") else "STUCK",
+                edits=m1["edits"] if m1 is not None else None)
+    if review:
+        print("# not an equivalent: the code matches, but our source drops a value retail returns (the REVIEW line "
+              "above); verdict REVIEW (exit 7)")
     if a.run:
         res = run_check64(a.run, [obj0, obj1], keep)
         same = res[0] == res[1]
@@ -4476,10 +4981,380 @@ def main64(argv):
                 print("    " + x)
     print("# kept %s (base/, forced*/: logs, listings, objects; c2force.txt: the directives)" % keep)
     print(NOTE)
-    return 0
+    return EXIT["REVIEW"] if review else 0
+
+
+def directive_text(line):
+    """A directive file's line without its comment, as the DLLs read it (c2trace.c; upstream's strip_comment): a line
+    whose first word starts with `#` is a comment, otherwise `#` starts one only after a blank (`x#1` stays); blanks
+    collapsed. '' for a comment or a blank line."""
+    s_ = line.rstrip("\r\n")
+    w = s_.split(None, 1)
+    if not w or w[0].startswith("#"):
+        return ""
+    m = re.search(r"[ \t]#", s_)
+    return " ".join((s_[:m.start()] if m else s_).split())
+
+
+def file_lines(path):
+    """The directive lines of a C2FORCE file (directive_text), in order."""
+    with open(path) as f:
+        return [x for x in map(directive_text, f) if x]
+
+
+# --target upstream4: what spore-decomp's replay reads (tools/c2force/c2force.py and its vendored c2trace.c). Under it
+# the derive writes only these kinds, never turns an order chain into `hold`, and refuses a final file that breaks a
+# limit below (exit 6). Whether upstream keeps `slot` is open (audit A3: no recorded row uses it, and its overlap test
+# misses a second element sharing one storage record); taking it out of this tuple is the whole change. Constants keep
+# c2scope's `k<value>` names (upstream accepts them beside its own `imm<key>`).
+UPSTREAM4_KINDS = ("reg", "scratch", "slot", "order")
+UPSTREAM4_MAX_LINES = 64            # c2trace.c's directive tables have 64 entries (MAXFD): later lines are not read
+UPSTREAM4_MAX_LINE_BYTES = 511      # fgets(line[512]): a longer line, a comment too, is read as two lines
+UPSTREAM4_MAX_FUNC = 255            # fn[256]: a longer FUNC never equals c2's name, so its line never applies
+TARGETS = {"upstream4": {"kinds": UPSTREAM4_KINDS, "lines": UPSTREAM4_MAX_LINES,
+                         "line_bytes": UPSTREAM4_MAX_LINE_BYTES, "func": UPSTREAM4_MAX_FUNC}}
+
+
+def target_problems(text, target):
+    """What a directive file's text breaks of a --target (TARGETS): a kind the target's replay does not read, more
+    directive lines than its DLL reads, a line (a comment too) longer than it reads at once, a FUNC longer than it
+    compares. [] = none."""
+    t, out, n = TARGETS[target], [], 0
+    for k, line in enumerate(text.splitlines(), 1):
+        if len(line.encode()) > t["line_bytes"]:
+            out.append("line %d: %d bytes (%s's DLL reads %d of a line and the rest as another line)" % (
+                k, len(line.encode()), target, t["line_bytes"]))
+        x = directive_text(line)
+        if not x:
+            continue
+        n += 1
+        p_ = x.split()
+        if p_[0] not in t["kinds"]:
+            out.append("line %d: kind %s (%s replays %s): %s" % (k, p_[0], target, ", ".join(t["kinds"]), x[:80]))
+        if len(p_) > 1 and len(p_[1]) > t["func"]:
+            out.append("line %d: FUNC of %d characters (%s's DLL compares %d, so the line never applies)" % (
+                k, len(p_[1]), target, t["func"]))
+    if n > t["lines"]:
+        out.append("%d directive lines (%s's DLL reads %d)" % (n, target, t["lines"]))
+    return out
+
+
+def wrap_comments(text, width):
+    """`text` with every comment line longer than `width` bytes split at blanks into `#   ` continuation lines (a
+    --target's DLL would read the rest of a long line as another line, and that one is not a comment)."""
+    out = []
+    for line in text.splitlines():
+        if len(line.encode()) <= width or directive_text(line):
+            out.append(line)
+            continue
+        cur = ""
+        for w in line.split(" "):
+            nxt = (cur + " " + w) if cur else w
+            if cur and len(nxt.encode()) > width:
+                out.append(cur)
+                cur = "#   " + w
+            else:
+                cur = nxt
+        while len(cur.encode()) > width:            # one word longer than the line: cut it
+            out.append(cur[:width - 8])
+            cur = "#   " + cur[width - 8:]
+        out.append(cur)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+DROPPED_RE = re.compile(r"# (?:dropped(?: \([^)]*\))?|REFUSED|NOT REACHED|BAD|SAME|trimmed \([^)]*\)): (.+)$")
+
+
+def dropped_lines(path):
+    """[(line, [why])]: the lines a C2FORCE file names as left out (`# dropped: LINE`, the old `# dropped (...):
+    LINE`, `# REFUSED:` / `# NOT REACHED:` / `# BAD:` / `# SAME:`, `# trimmed (...): LINE`), each with its `#   `
+    lines and how the file left it out first. A derive given the file does not derive them again (audit C5, C6: a
+    round re-derived the slot lines the previous round had refused)."""
+    out, cur = [], None
+    with open(path) as f:
+        for ln in f:
+            m = DROPPED_RE.match(ln.rstrip("\n"))
+            if m:
+                how = ln[2:ln.index(": " + m.group(1))]
+                cur = (directive_text(m.group(1)), ["%s in %s" % (how, os.path.basename(path))])
+                out.append(cur)
+            elif cur is not None and ln.startswith("#   "):
+                cur[1].append(ln[4:].rstrip("\n"))
+            else:
+                cur = None
+    return [(x, w) for x, w in out if x]
+
+
+AVOID = {}      # {directive line: how a given file left it out}: lines a derive does not derive again (dropped_lines)
+AVOIDED = []    # the derived lines this run skipped for it
+
+
+def avoided(line):
+    """True, and said, when a derived line is one the given file left out (AVOID)."""
+    if directive_text(line) in AVOID:
+        print("#   skip %s: %s" % (line, AVOID[directive_text(line)]))
+        AVOIDED.append(directive_text(line))
+        return True
+    return False
+
+
+def note_lines(notes):
+    """The `# dropped: LINE` comment blocks of a written file, each followed by why (`#   ...` lines), for lines this
+    run left out on purpose (`notes`: [(line, [why])]): a later run reads them and does not derive them again."""
+    return [y for x, why in notes for y in ["# dropped: %s\n" % x] + ["#   %s\n" % w for w in why]]
+
+
+# The kinds --derive takes (x86), and the default set; flow only when named.
+DERIVE_KINDS = ("swap", "reg", "slot", "colour", "unspill", "scratch", "flow", "order", "fpreg", "spill")
+DERIVE_DEFAULT = ("swap", "reg", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
+
+
+def derive_kinds(text):
+    """The kinds a --derive value names, checked. An unknown name (a typo) stops the run: a kind left out without a
+    word ends in a false verdict (`--derive scrach` on 0x007e5830, which two scratch lines match, printed "nothing
+    derived (regmap: every value agrees ...)": audit C3). None (no --derive) -> the default kinds."""
+    if text is None:
+        return list(DERIVE_DEFAULT)
+    ks = [k.strip() for k in text.split(",") if k.strip()]
+    bad = [k for k in ks if k not in DERIVE_KINDS]
+    if bad or not ks:
+        sys.exit("c2force: --derive %s: %s (the kinds: %s)" % (
+            text, "unknown kind%s %s" % ("s" * (len(bad) > 1), ", ".join(bad)) if bad else "no kind",
+            ",".join(DERIVE_KINDS)))
+    return list(dict.fromkeys(ks))
+
+
+def kinds_lacking(kinds):
+    """{kind: why} for the kinds this c2 build has no decision point for: they are not derived, and the run says so."""
+    pt = c2trace.force_point
+    need = {"swap": pt("swap"), "slot": pt("slot"), "colour": (pt("slot") or {}).get("colour"), "unspill": pt("spill"),
+            "spill": pt("spill"), "scratch": pt("scratch"), "flow": pt("flow"), "order": pt("sched"),
+            "fpreg": pt("fpreg")}
+    point = {"unspill": "spill", "order": "schedule", "fpreg": "FPColor (13.10 only)"}
+    return {k: "c2 %s has no %s decision point in its build table" % (c2trace.c2build.name(), point.get(k, k))
+            for k in kinds if k in need and not need[k]}
+
+
+# The exit status of an x86 run (and `verdict` in --json). c2force's earlier statuses keep their meaning: 1 a usage or
+# setup error (a message on stderr), 2 a compile that failed (compile_failed; argparse's usage errors are 2 too), 3 a
+# test-only pad. With --asm-vs, the verdicts take 0 and the next free numbers, so a wrapper can tell every outcome
+# apart (audit C2): 0 the forced code is the original's (bdiff 0; also the unforced code, with nothing to force),
+# 4 not eligible (the shape differs: no choice adds or removes a call or a branch; --force-eligible derives anyway),
+# 5 stuck (bdiff above 0 after forcing, or nothing derived), 6 the written file breaks --target, 7 review (bdiff 0,
+# but our source returns void, or a narrower type, where the forced code and retail leave a value in eax / edx:
+# return_review). Without --asm-vs a run ends 0 as before (a REVIEW line is still printed).
+EXIT = {"MATCH": 0, "ERROR": 1, "COMPILE_FAILED": 2, "PAD": 3, "NOT_ELIGIBLE": 4, "STUCK": 5, "NOTHING_DERIVED": 5,
+        "TARGET": 6, "REVIEW": 7}
+
+
+def shape_counts(ins):
+    """(instructions, calls, conditional branches, returns) of one side: a listing_instrs or orig_instrs result, or a
+    plain [(mnemonic, operands)] list. Alignment pads, int3 padding and data are not counted, nor our listing's EH
+    funclets after the function's own code (their offsets start again; the original's range has none)."""
+    txt = tsweep.cs_text(ins)
+    addrs = getattr(ins, "addrs", None) if getattr(ins, "listing", False) else None
+    if addrs and len(addrs) == len(txt):
+        txt = txt[:next((k for k in range(1, len(addrs)) if addrs[k] < addrs[k - 1]), len(txt))]
+    n = calls = jcc = rets = 0
+    for mn, ops in txt:
+        mn = mn.lower()
+        if mn in ("npad", "db", "int3") or tsweep._key((mn, ops)) == ("npad", ()):
+            continue
+        n += 1
+        calls += mn == "call"
+        jcc += mn.startswith("j") and mn != "jmp"
+        rets += mn.startswith("ret")
+    return n, calls, jcc, rets
+
+
+def eligibility(ours, orig):
+    """Whether forced choices can make our code the original's, read before deriving (audit C2): the same calls and
+    conditional branches (the shape: no register, slot, scratch or order choice adds or removes one; cross-block
+    placements, --derive flow, can) and the instruction counts. Only the shape decides: a count difference alone is a
+    warning, because a forced register can add or drop a save or a copy (0x00f092b0: 88 -> 89 instructions with its
+    reg lines; 0x00de74c0: 43 -> 42, retail's count, with one). -> dict for the report and --json."""
+    a, b = shape_counts(ours), shape_counts(orig)
+    return {"n_ours": a[0], "n_orig": b[0], "calls": [a[1], b[1]], "jcc": [a[2], b[2]], "rets": [a[3], b[3]],
+            "shape_same": a[1:3] == b[1:3], "count_same": a[0] == b[0]}
+
+
+def eligibility_line(e, orig_name):
+    return ("# eligibility against %s (the original's / ours): %d / %d instructions, calls %d / %d, conditional "
+            "branches %d / %d, returns %d / %d: %s" % (
+                orig_name, e["n_orig"], e["n_ours"], e["calls"][1], e["calls"][0], e["jcc"][1], e["jcc"][0],
+                e["rets"][1], e["rets"][0], "same shape" if e["shape_same"] else "the SHAPE DIFFERS") +
+            ("" if not e["shape_same"] or e["count_same"] else ", the instruction counts differ by %d" % (
+                abs(e["n_orig"] - e["n_ours"]))) + ("" if e["shape_same"] or not e["count_same"] else
+                                                    ", the same instruction count"))
+
+
+JSON = {}       # the run's --json record: _main fills it, main writes it however the run ends
+
+
+def json_path(argv):
+    """The --json FILE of a command line (before any `--`), or None."""
+    tool, _ = c2trace.split_cl(argv)
+    for k, x in enumerate(tool):
+        if x == "--json" and k + 1 < len(tool):
+            return tool[k + 1]
+        if x.startswith("--json="):
+            return x[len("--json="):]
+    return None
+
+
+def write_json(path, rec):
+    with open(path + ".tmp", "w") as f:
+        json.dump(rec, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+ROUNDS_MAX = 4          # --rounds: the audit's rows all stopped by round 3 (bdiff stops falling); none oscillated
+
+
+def strip_options(tool, drop, ap):
+    """`tool` (the tool's arguments) without the options named in `drop` and their values, written `--x V`, `--x=V`
+    or as an abbreviation argparse accepts."""
+    takes = {o: 0 if x.nargs == 0 else 1 for o, x in ap._option_string_actions.items()}
+    out, k = [], 0
+    while k < len(tool):
+        t = tool[k]
+        name, eq, _ = t.partition("=")
+        if t.startswith("--") and name not in takes:
+            m = [o for o in takes if o.startswith(name)]
+            name = m[0] if len(m) == 1 else name
+        n = 1 + (takes.get(name, 0) if t.startswith("-") and not eq else 0)
+        if name not in drop:
+            out += tool[k:k + n]
+        k += n
+    return out
+
+
+def directive_set(path):
+    """A written file's directive lines and `# dropped:` lines, sorted: two rounds with the same set give the same
+    code (the rounds stop)."""
+    with open(path) as f:
+        text = f.read().splitlines()
+    return tuple(sorted([x for x in map(directive_text, text) if x] +
+                        [x.strip() for x in text if x.startswith("# dropped:")]))
+
+
+def run_rounds(a, tool, cl, ap):
+    """--rounds N (audit C1): the derive run up to N times, each round its own c2force process on the previous
+    round's file (`--directives FILE --derive KINDS --revise`). Stops at bdiff 0, when bdiff does not fall below the
+    best round's, when the directive set (with its `# dropped:` lines) repeats a round's, or at a round that ends in
+    another status (not eligible, an error, a target problem: that round's verdict and status are the run's). The
+    best round (bdiff, then rdiff, the earlier on a tie) is the result: its file is copied to --write-directives, and
+    --json gets its record with one entry per round."""
+    work = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force_rounds_")
+    kinds = ",".join(derive_kinds(a.derive))
+    base = strip_options(tool, {"--write-directives", "--json", "--keep", "--rounds", "--budget"}, ap)
+    later = strip_options(base, {"--force", "--directives", "--derive", "--revise"}, ap)
+    t0, recs, seen, stop = time.time(), [], {}, None
+    for k in range(1, a.rounds + 1):
+        d = os.path.join(work, "round%d" % k)
+        os.makedirs(d, exist_ok=True)
+        wf, jf = os.path.join(d, "derived.c2force"), os.path.join(d, "round.json")
+        args = list(base) if k == 1 else later + ["--directives", recs[-1]["file"], "--derive", kinds, "--revise"]
+        if a.budget is not None:
+            left = a.budget - (time.time() - t0)
+            if k > 1 and left < 1:
+                stop = "the --budget deadline (%d s) before round %d" % (a.budget, k)
+                break
+            args += ["--budget", "%.1f" % max(0, left)]
+        args += ["--write-directives", wf, "--json", jf, "--keep", os.path.join(d, "keep")]
+        print("# round %d (of at most %d)%s" % (k, a.rounds, ": on round %d's file %s" % (k - 1, recs[-1]["file"])
+                                                if k > 1 else ""))
+        r = subprocess.run([sys.executable, os.path.abspath(__file__)] + args + ["--"] + cl)
+        try:
+            with open(jf) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            rec = {"verdict": None}
+        rec.update(round=k, exit=r.returncode, file=wf if os.path.exists(wf) else None)
+        rec["ok"] = r.returncode in (EXIT["MATCH"], EXIT["STUCK"], EXIT["REVIEW"]) and rec.get("bdiff") is not None \
+            and rec["file"] is not None
+        recs.append(rec)
+        if not rec["ok"]:
+            stop = "round %d ended %s (exit %d)%s" % (k, rec.get("verdict") or "without a record", r.returncode,
+                                                      ", no file written: nothing to force" if r.returncode in (
+                                                          EXIT["MATCH"], EXIT["STUCK"], EXIT["REVIEW"]) and
+                                                      not rec["file"] else "")
+            break
+        best = min((x for x in recs[:-1] if x["ok"]), key=lambda x: (x["bdiff"], x.get("rdiff") or 0), default=None)
+        ds = directive_set(wf)
+        if rec["bdiff"] == 0:
+            stop = "bdiff 0 in round %d" % k
+            break
+        if ds in seen:
+            stop = "round %d's directive set repeats round %d's" % (k, seen[ds])
+            break
+        seen[ds] = k
+        if best and rec["bdiff"] >= best["bdiff"]:
+            stop = "bdiff did not fall in round %d (%d; round %d: %d)" % (k, rec["bdiff"], best["round"], best["bdiff"])
+            break
+    else:
+        stop = "the round cap (%d)" % a.rounds
+    good = [x for x in recs if x["ok"]]
+    best = min(good, key=lambda x: (x["bdiff"], x.get("rdiff") or 0, x["round"])) if good else None
+    res = recs[-1] if recs and not recs[-1]["ok"] else best
+    print("# rounds: %s; stopped: %s" % ("; ".join(
+        "%d %s" % (x["round"], "bdiff %d rdiff %d (%d line(s), %s compile(s), %s cached, %s s)" % (
+            x["bdiff"], x.get("rdiff") or 0, x.get("lines") or 0, x.get("compiles"), x.get("cached"), x.get("seconds"))
+            if x["ok"] else "%s (exit %d)" % (x.get("verdict"), x["exit"])) for x in recs), stop))
+    out = best["file"] if best else None
+    if best and a.write_directives:
+        with open(best["file"]) as f, open(a.write_directives, "w") as g:
+            g.write(f.read())
+        out = a.write_directives
+    if best:
+        print("# best: round %d (bdiff %d rdiff %d), its file %s" % (
+            best["round"], best["bdiff"], best.get("rdiff") or 0, "written to %s" % out if a.write_directives else out))
+    JSON.update({k: v for k, v in (res or {}).items() if k not in ("ok", "round", "exit", "rounds")})
+    JSON.update(rounds=[{k: x.get(k) for k in ("round", "bdiff", "rdiff", "lines", "compiles", "cached", "seconds",
+                                               "verdict", "exit", "file")} for x in recs],
+                best_round=best["round"] if best else None, stop=stop, file=out, rounds_max=a.rounds,
+                compiles=sum(x.get("compiles") or 0 for x in recs), cached=sum(x.get("cached") or 0 for x in recs),
+                seconds=round(time.time() - t0, 1))
+    verdict = (res or {}).get("verdict") or "ERROR"
+    JSON["verdict"] = verdict
+    code = res["exit"] if res else EXIT["ERROR"]
+    print("# verdict: %s (exit %d)%s" % (verdict, code, ", round %d" % res["round"] if res else ""))
+    return code
 
 
 def main(argv):
+    """_main, with the --json record written however the run ends: a verdict, a usage error, a failed compile."""
+    path = json_path(argv) if argv[:1] != ["--hookchk"] else None
+    JSON.clear()
+    if not path:
+        return _main(argv)
+    code, t0 = 1, time.time()
+    try:
+        code = _main(argv)
+        return code
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+        if e.code and not isinstance(e.code, int):
+            JSON.setdefault("error", str(e.code))
+        raise
+    finally:
+        rec = dict(JSON)
+        if "verdict" not in rec:
+            rec["verdict"] = "COMPILE_FAILED" if code == 2 and rec.get("compile_failed") else \
+                "ERROR" if code else "DONE"
+            rec.setdefault("error", None if not code else "exit status %s (the output says why)" % code)
+        rec["exit"] = code
+        st = c2trace.STATS
+        rec.setdefault("compiles", st["compiles"])
+        rec.setdefault("cached", st["cached"])
+        rec.setdefault("seconds", round(time.time() - t0, 1))
+        rec.setdefault("rounds", [{k: rec.get(k) for k in ("bdiff", "rdiff", "lines", "compiles", "cached", "seconds",
+                                                            "verdict", "exit", "file")} | {"round": 1}])
+        write_json(path, rec)
+
+
+def _main(argv):
     try:                        # one line at a time even into a file or pipe: a derive runs 3..25 minutes (M&B 0x5213d0)
         sys.stdout.reconfigure(line_buffering=True)
     except (AttributeError, ValueError):
@@ -4510,7 +5385,8 @@ def main(argv):
                     help="with --asm-vs: the kinds to derive from the original (reg,slot,scratch,order; the default "
                          "when no directives are given; `flow`, the cross-block placements, only when named). Given "
                          "together with --directives / --force, it derives a second round on a compile forced with "
-                         "them, and adds what it finds")
+                         "them, and adds what it finds. An unknown kind is an error; the run prints the kinds that "
+                         "ran (and those this c2 build lacks)")
     ap.add_argument("--flow-cap", type=int, default=24, help="--derive flow: at most N trial compiles (default 24), "
                     "the candidates nearest the differing code first")
     ap.add_argument("--flow-time", type=int, default=None, help="--derive flow: stop starting trials after SEC "
@@ -4521,14 +5397,44 @@ def main(argv):
     ap.add_argument("--jobs", type=int, default=2, help="traced compiles at once (default 2): the derive's first "
                     "unforced traces, and the checks' and trims' independent trials (speculative: a trial made stale "
                     "by an earlier drop is compiled again). --jobs 1 on a host whose cores are all busy")
+    ap.add_argument("--json", metavar="FILE", help="write the run's record to FILE (JSON): the verdict and exit "
+                    "status, bdiff / rdiff, the eligibility counts, the residual class, the kinds that ran, compiles, "
+                    "seconds and one entry per round; written however the run ends")
+    ap.add_argument("--force-eligible", action="store_true", help="derive even when the shape differs (calls or "
+                    "conditional branches: exit 4, not eligible, without it)")
+    ap.add_argument("--target", choices=sorted(TARGETS), help="write only what this replay reads: upstream4 = "
+                    "spore-decomp's tools/c2force (reg, scratch, slot, order: UPSTREAM4_KINDS; derives only those "
+                    "kinds, never turns a chain into hold, keeps comment lines within its line length) and fail (exit "
+                    "6) if the final file breaks its limits (64 lines, 511 bytes a line, a FUNC of 255 characters)")
+    ap.add_argument("--rounds", type=int, default=None, help="with --asm-vs: derive up to N rounds (1 to %d; default "
+                    "1), each on the previous round's file with the same kinds and --revise; stop at bdiff 0, when "
+                    "bdiff does not fall or the directive set repeats; the best round's file is written" % ROUNDS_MAX)
+    ap.add_argument("--revise", action="store_true", help="with --directives / --force and --derive (a later round): "
+                    "the given lines are judged with the derived ones (left out when the code is closer without "
+                    "them), and a given order chain whose region still differs is derived again without it and "
+                    "replaced")
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
+    asked = derive_kinds(a.derive)                 # checked before any compile: a typo stops here
+    if a.derive and not a.asm_vs:
+        sys.exit("c2force: --derive needs --asm-vs (the original's listing to derive from)")
     JOBS[0] = max(1, a.jobs)
     T0[0] = time.time()
     DEADLINE[0] = T0[0] + a.budget if a.budget is not None else None
     del SKIPPED[:]
     if a.minimize and not (a.asm_vs and a.write_directives):
         sys.exit("c2force: --minimize needs --asm-vs (what to match) and --write-directives (where to write the rest)")
+    if a.rounds is not None and not 1 <= a.rounds <= ROUNDS_MAX:
+        sys.exit("c2force: --rounds %d: 1 to %d" % (a.rounds, ROUNDS_MAX))
+    if a.revise and not ((a.directives or a.force) and a.derive):
+        sys.exit("c2force: --revise needs --directives (or --force) and --derive: it judges the given lines with "
+                 "the derived ones")
+    if (a.rounds or 1) > 1:
+        if not a.asm_vs:
+            sys.exit("c2force: --rounds needs --asm-vs (each round derives from the original)")
+        if (a.directives or a.force) and not a.derive:
+            sys.exit("c2force: --rounds with --directives / --force needs --derive (the kinds each round derives)")
+        return run_rounds(a, tool, cl, ap)
     if not c2trace.force_point("reg"):
         sys.exit("c2force: c2 %s has no register decision point in its build table (\"force\")" % c2trace.c2build.name())
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force_")
@@ -4549,17 +5455,18 @@ def main(argv):
     if fn0 is None:
         sys.exit("c2force: no function matching %r was register-allocated" % a.func)
     fname = fn0["name"]
-    if len(fname) >= 79:
-        # the trace logs names cut to 79 characters, but the DLL compares a directive's FUNC with c2's whole name: a
-        # cut name in the directives is never reached (M&B, long C++ names). The full decorated --func restores it,
-        # and so does our listing's PROC line that starts with the cut name.
+    if len(fname) == 79 and (full_name(asm0, fname) or (len(a.func) > 79 and a.func.startswith(fname))):
+        # a c2trace.dll before FNMAX logged names cut to 79 characters (its `$` strings), but the DLL compares a
+        # directive's FUNC with c2's whole name: a cut name in the directives is never reached (M&B, long C++ names).
+        # The full decorated --func restores it, and so does our listing's PROC line that starts with the cut name.
+        # A log of today's DLL has the whole name (up to 1023 characters).
         if len(a.func) > len(fname) and a.func.startswith(fname):
             fname = a.func
-        elif full_name(asm0, fname):
+        else:
             fname = full_name(asm0, fname)
-        elif a.func not in (fname, "_" + fname):
-            sys.exit("c2force: %r is cut to 79 characters in the trace: give the full decorated name as --func "
-                     "(the directives need it)" % fname)
+    if len(fname) > FUNC_MAX:
+        sys.exit("c2force: %s...: a decorated name of %d characters; c2trace.dll compares at most %d (FNMAX)" % (
+            fname[:120], len(fname), FUNC_MAX))
     if fname != a.func and fname != "_" + a.func:
         a.func = fname                              # every later compile and directive names this one function
     FPK.clear()
@@ -4571,9 +5478,57 @@ def main(argv):
 
     explicit = bool(a.force or a.directives)
     # a second round (--derive with directives): each kind is derived on a compile that has the given ones forced
-    derive = set((a.derive or "swap,reg,slot,colour,unspill,scratch,order,fpreg,spill").split(",")) if a.asm_vs and (not explicit or a.derive) else set()
-    if "swap" in derive and not c2trace.force_point("swap"):
-        derive.discard("swap")
+    derive = set(asked) if a.asm_vs and (not explicit or a.derive) else set()
+    if a.target and derive - set(TARGETS[a.target]["kinds"]):
+        print("# --target %s: not derived: %s (its replay reads %s)" % (
+            a.target, ", ".join(k for k in asked if k in derive and k not in TARGETS[a.target]["kinds"]),
+            ", ".join(TARGETS[a.target]["kinds"])))
+        derive &= set(TARGETS[a.target]["kinds"])
+    notes = []                                     # (line, [why]): the file's `# dropped:` blocks (note_lines)
+    AVOID.clear()
+    del AVOIDED[:]
+    if a.directives:
+        # what the given file left out (a previous round): carried into the file this run writes, and not derived
+        # again; a line the file also gives as a directive is in use, not avoided
+        live = set(file_lines(a.directives))
+        for x, why in dropped_lines(a.directives):
+            if x not in live and x not in AVOID:
+                AVOID[x] = why[0]
+                notes.append((x, why))
+    lacks = kinds_lacking(sorted(derive))
+    derive -= set(lacks)
+    ran = []                                       # the kinds whose derive started (gate), in order
+    deriving = bool(derive or lacks)
+    if deriving:
+        print("# derive: %s%s" % (", ".join(k for k in asked if k in derive) or "no kind",
+                                  "".join("; not run: %s (%s)" % (k, w) for k, w in sorted(lacks.items()))))
+    JSON.update(func=fname, src=src, c2=c2trace.c2build.name(), asm_vs=a.asm_vs, kinds_asked=asked if deriving else [],
+                kinds_not_run=lacks, target=a.target)
+    if a.asm_vs:
+        # eligibility (audit C2): the original's counts beside ours, before any derive; a shape no choice changes
+        # stops a derive here (exit 4) unless --force-eligible, or flow is derived (block merges and copies)
+        elig = eligibility(tsweep.listing_instrs(asm0, fname), tsweep.orig_instrs(a.asm_vs))
+        print(eligibility_line(elig, os.path.basename(a.asm_vs)))
+        JSON["eligibility"] = elig
+        why = ("the calls or conditional branches differ (calls: the original %d, ours %d; conditional branches: the "
+               "original %d, ours %d): no register, slot, scratch or order choice adds or removes one" % (
+                   elig["calls"][1], elig["calls"][0], elig["jcc"][1], elig["jcc"][0])) \
+            if not elig["shape_same"] else None
+        elig["eligible"] = not why
+        if why and derive and "flow" not in derive and not a.force_eligible:
+            print("# NOT ELIGIBLE: %s. Change the source's structure first (`icount.py SRC --func F --asm-vs ORIG` "
+                  "names the instructions on one side, `c2trace.py il --diff` the pass); a block merged or copied "
+                  "after allocation: `--derive ...,flow`. --force-eligible derives anyway." % why)
+            JSON.update(verdict="NOT_ELIGIBLE", why=why)
+            progress("done")
+            return EXIT["NOT_ELIGIBLE"]
+        if why:
+            print("# WARNING: not eligible (%s); deriving anyway (%s)" % (
+                why, "--force-eligible" if a.force_eligible else "flow can merge or copy blocks"))
+        elif not elig["count_same"] and derive:
+            print("# WARNING: the instruction counts differ (the original %d, ours %d): deriving anyway, since a "
+                  "forced register can add or drop a save or a copy; still stuck on the count, it is a source or "
+                  "pre-allocation difference (`icount.py`, `realize.py`)" % (elig["n_orig"], elig["n_ours"]))
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
                                                                   "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:",
                                                                   "csplit:", "cjoin:", "flowlog:") + tuple(k + ":" for k in FLOW_KINDS))]
@@ -4638,6 +5593,7 @@ def main(argv):
                 derive.discard(k)
             skip_for_budget("the %s derive" % "/".join(on))
             return
+        ran.extend(k for k in on if k not in ran)
         progress("derive %s" % "/".join(on))
     # the derive's first traces are unforced and independent: the swap derive's whole-unit trace (the longest: every
     # function's sorts are logged), regmap's, and the slots' when no line forces them yet. With --jobs > 1 they run at
@@ -4686,15 +5642,11 @@ def main(argv):
         print("# swap directives derived from %s (opsites: the original's operand order per commutative sort; %s)" % (
             a.asm_vs, ", ".join("%d %s" % (n, k) for k, n in sorted(wc.items())) or "no sorts"))
         for f, k, note in dw:
-            if k in have:
+            if k in have or avoided(swap_lines([(f, k)])[0]):
                 continue
             xdirs.append((f, k))
             der["swap"].append(xdirs[-1])
             print("#   swap %s %d   (%s)" % (f, k, note))
-    if "fpreg" in derive and not c2trace.force_point("fpreg"):
-        derive.discard("fpreg")
-    if "colour" in derive and not (c2trace.force_point("slot") or {}).get("colour"):
-        derive.discard("colour")                   # the colour point is 13.10's only
     s0 = res0 = None
     gate("slot", "colour")
     if sdirs or kdirs or wdirs or derive & {"slot", "colour"}:   # the unforced packing: names, not-reached reasons, derivation
@@ -4723,6 +5675,8 @@ def main(argv):
                 print("#   skip %s" % d[2])
             dk = [d for d in dk if d[1] != "skip"]
             for f, k, rest, note in dk:
+                if avoided(colour_lines([(f, k, rest)])[0]):
+                    continue
                 kdirs.append((f, k, rest))
                 der["colour"].append(kdirs[-1])
                 print("#   %s %s %s   (%s)" % (k, f, rest, note))
@@ -4752,7 +5706,7 @@ def main(argv):
                 continue
             if "not derived" in note:
                 print("#   skip %s -> %d: %s" % (nm, o, note))
-            else:
+            elif not avoided("slot %s %s %d" % (fname, nm, o)):
                 sdirs.append((fname, nm, o))
                 der["slot"].append(sdirs[-1])
                 print("#   slot %s %s %d   (%s)" % (fname, nm, o, note))
@@ -4788,7 +5742,7 @@ def main(argv):
                 names, why = reg_targets(fn0, var, fr)
                 if not names:
                     print("#   skip %s -> %s: %s" % (var, reg, why))
-                for nm in names:
+                for nm in [x for x in names if not avoided("reg %s %s %s" % (fname, x, reg))]:
                     dirs.append((fname, nm, reg))
                     der["reg"].append(dirs[-1])
                     print("#   reg %s %s %s%s" % (fname, nm, reg, ("   (" + "; ".join(x for x in (note, why) if x) + ")")
@@ -4847,6 +5801,8 @@ def main(argv):
         print("# scratch directives derived from %s (c2scratch: the original's register per pick; %d picks, %d "
               "differ)" % (a.asm_vs, len(pk), len(dc)))
         for f, t, r, note in dc:
+            if avoided("scratch %s %s %s" % (f, t, r)):
+                continue
             cdirs.append((f, t, r))
             der["scratch"].append(cdirs[-1])
             print("#   scratch %s %s %s   (%s)" % (f, t, r, note))
@@ -4877,8 +5833,31 @@ def main(argv):
         print("# order directives derived from %s (schedwant: the original's issue order per region; %d regions, %d "
               "differ, %d not located)" % (a.asm_vs, len(regs_), len(dd), nl))
         have = {(f, r) for f, r, _ in odirs}         # a second round keeps the given chain of a region
+        stale = sorted({(x[0], x[1]) for x in dd if (x[0], x[1]) in have}) if a.revise else []
+        if stale:
+            # --revise (rounds 2..N, audit C1): a given chain whose region still differs from the original with it
+            # forced (derived on another round's code: other registers, other scratch picks) is derived again on a
+            # compile without it, and the new chain replaces it; the old one is a `# dropped:` block
+            rest = [d for d in odirs if (d[0], d[1]) not in stale]
+            regs2 = sched_regions(src, cl, os.path.join(keep, "sched-revise"), fname, a.asm_vs, asm_func,
+                                  ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
+                                  ["scratch %s %s %s" % d for d in cdirs] + order_lines(rest) + colour_lines(kdirs) +
+                                  swap_lines(xdirs))
+            dd2 = {(x[0], x[1]): x for x in derive_orders(regs2, fname)}
+            dags.update({x[0]: x[5] for x in regs2 if (fname, x[0]) in stale})
+            for fr in stale:
+                for d in [d for d in odirs if (d[0], d[1]) == fr]:
+                    why = ("replaced (--revise): region %d still differs from the original with it forced; %s" % (
+                        fr[1], "the chain derived without it is used" if fr in dd2 else
+                        "without it c2's own order is the original's"))
+                    print("#   %s: %s" % (order_lines([d])[0], why))
+                    notes.append((order_lines([d])[0], [why]))
+            odirs = rest
+            der["order"] = [d for d in der["order"] if (d[0], d[1]) not in stale]
+            have -= set(stale)
+            dd = [x for x in dd if (x[0], x[1]) not in stale] + [dd2[fr] for fr in stale if fr in dd2]
         for f, r, ch, how, fix in dd:
-            if (f, r) in have:
+            if (f, r) in have or avoided(order_lines([(f, r, ch)])[0]):
                 continue
             odirs.append((f, r, ch))
             der["order"].append(odirs[-1])
@@ -4894,7 +5873,7 @@ def main(argv):
         given = (["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
                  ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) + colour_lines(kdirs) + swap_lines(xdirs))
         for d in derive_fpreg(src, cl, os.path.join(keep, "fpreg"), a.func, fname, a.asm_vs, fn0, given):
-            if d[1] not in have:
+            if d[1] not in have and not avoided(swap_lines([d])[0]):
                 xdirs.append(d)
                 der["swap"].append(d)
     gate("spill")
@@ -4903,19 +5882,39 @@ def main(argv):
         given = (["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
                  ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) + colour_lines(kdirs) + swap_lines(xdirs))
         for d in derive_spill(src, cl, os.path.join(keep, "spill"), a.func, fname, a.asm_vs, asm_func, fn0, given):
-            if d[1] not in have:
+            if d[1] not in have and not avoided(swap_lines([d])[0]):
                 xdirs.append(d)
                 der["swap"].append(d)
                 dirs = [x for x in dirs if x[1] != d[1]]       # its reg line would never be reached
+    if deriving:
+        print("# kinds that ran: %s%s" % (", ".join(ran) or "none", "; not run: " + ", ".join(sorted(lacks))
+                                          if lacks else ""))
+    JSON.update(kinds_ran=list(ran), skipped=list(SKIPPED))
     fl_real = [x for x in ldirs if not x.startswith("flowlog ")]
     if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not fl_real and \
             a.asm_vs:
         L0 = tsweep.listing_instrs(asm0, fname)
         orig = tsweep.orig_instrs(a.asm_vs)
-        print("# against %s: bdiff %d rdiff %d" % (a.asm_vs, tsweep.bdiff(L0, orig), tsweep.rdiff(L0, orig)))
-        print("# oracle: nothing derived (%s; no slot, scratch pick or issue order differs as read): the difference "
-              "is outside these choices. What differs, and the tool for each:" % (
-                  "%d register value(s) skipped" % len(derived) if derived else "regmap: every value agrees"))
+        b0_, r0_ = tsweep.bdiff(L0, orig), tsweep.rdiff(L0, orig)
+        print("# against %s: bdiff %d rdiff %d" % (a.asm_vs, b0_, r0_))
+        # nothing to force: a match already (bdiff 0: the bytes can still differ where bdiff does not look), or stuck
+        JSON.update(verdict="MATCH" if b0_ == 0 else "NOTHING_DERIVED", bdiff=b0_, rdiff=r0_, lines=0, file=None,
+                    unforced={"bdiff": b0_, "rdiff": r0_}, n_stock=len(L0), n_forced=None,
+                    residual=residual_class(L0, orig), skipped=list(SKIPPED))
+        # only what ran is quoted: a kind that did not run says nothing about the function (audit C3)
+        said = (["%d register value(s) skipped" % len(derived) if derived else "regmap: every value agrees"]
+                if "reg" in ran else [])
+        sk = {"order" if x.split()[0] == "hold" else x.split()[0] for x in AVOIDED}
+        if [k for k in ran if k != "reg" and k not in sk]:
+            said.append("%s: nothing differs as read" % ", ".join(k for k in ran if k != "reg" and k not in sk))
+        if AVOIDED:
+            said.append("%d derived line(s) skipped, the given file left them out: %s" % (
+                len(AVOIDED), "; ".join(AVOIDED[:3]) + ("; ..." if len(AVOIDED) > 3 else "")))
+        print("# oracle: nothing derived by the kinds that ran (%s%s%s): the difference is outside these choices%s. "
+              "What differs, and the tool for each:" % (
+                  ", ".join(ran) or "none", "; " + "; ".join(said) if said else "",
+                  "; not run: " + ", ".join(sorted(lacks)) if lacks else "",
+                  ", or in the skipped lines (a derive without the file derives them)" if AVOIDED else ""))
         for x in rest_kinds(L0, orig) or ["nothing the aligned scores break down (bdiff counts relocations, call "
                                           "targets or a range past the function's end): check the listing's range"]:
             print("#   - " + x)
@@ -4928,9 +5927,10 @@ def main(argv):
                     "\n# budget: the derive stopped at the --budget deadline (%d s); not done: %s" % (
                         a.budget, "; ".join(SKIPPED))))
             print("# directives written to %s (none)" % a.write_directives)
+            JSON["file"] = a.write_directives
         progress("done")
         print(NOTE)
-        return 0
+        return EXIT[JSON["verdict"]]
     if cdirs and not c2trace.force_point("scratch"):
         sys.exit("c2force: c2 %s has no scratch decision point in its build table" % c2trace.c2build.name())
     if any(is_fpreg(d) for d in xdirs) and not c2trace.force_point("fpreg"):
@@ -4952,10 +5952,14 @@ def main(argv):
     if sdirs and not c2trace.force_point("slot"):
         sys.exit("c2force: c2 %s has no slot decision point in its build table (\"force\": \"slot\")" % c2trace.c2build.name())
 
+    if a.revise:                                    # every line, given or derived, is judged (audit C1)
+        der = {"reg": list(dirs), "slot": list(sdirs), "colour": list(kdirs), "scratch": list(cdirs),
+               "order": list(odirs), "swap": list(xdirs)}
     if a.asm_vs and any(der.values()):
         dirs, sdirs, cdirs, odirs, kdirs, xdirs = drop_worse(src, cl, keep, a.func, fname, a.asm_vs, dirs, sdirs, cdirs,
                                                              odirs, der, kdirs, xdirs=xdirs, fixes=fixes,
-                                                             dags=dags)
+                                                             dags=dags, dropped=notes,
+                                                             hold=not a.target or "hold" in TARGETS[a.target]["kinds"])
     if pdirs:                                       # test only: each OFF resolved on the layout the other lines give
         sp, _, _ = slots_snap(src, fname, cl, os.path.join(keep, "slots-pad"), colour_lines(kdirs) + swap_lines(xdirs))
         pdirs = [(f, o, n, resolve_pad(sp, o, n)) for f, o, n, _ in pdirs]
@@ -4971,6 +5975,7 @@ def main(argv):
             f.writelines(x + "\n" for x in slines + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) +
                          colour_lines(kdirs) + pad_lines(pdirs) + swap_lines(xdirs) +
                          [x for x in ldirs if not x.startswith("flowlog ")])
+            f.writelines(note_lines(notes))
         print("# directives written to %s" % a.write_directives)
     clines = ["scratch %s %s %s" % d for d in cdirs]
     # the pad lines after the colours (the DLL's form: the resolved element; a refused OFF has no line, so the DLL
@@ -5132,7 +6137,7 @@ def main(argv):
             if k in fdead:
                 alldead.add(len(flines) + q)
                 alldead.why[len(flines) + q] = fdead.why.get(k, [])
-        rewrite_directives(a.write_directives, flines + [x for _, x in fl], alldead, fix)
+        rewrite_directives(a.write_directives, flines + [x for _, x in fl], alldead, fix, extra=note_lines(notes))
     if sdirs or kdirs or pdirs:
         print("# slots that moved (listing, unforced -> forced): %s" % (" ".join(slot_moves(asm0, asm1, fname)) or "none"))
 
@@ -5152,10 +6157,13 @@ def main(argv):
         print("# registers that moved (regs, unforced -> forced): %s" % (" ".join(moved) or "none"))
 
     L0, L1 = tsweep.listing_instrs(asm0, fname), tsweep.listing_instrs(asm1, fname)
+    orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
     print("# forced listing against the unforced one: bdiff %d (%d -> %d instructions)" % (
         tsweep.bdiff(L1, L0), len(L0), len(L1)))
+    if a.asm_vs and "eligibility" in JSON:          # the original's count beside ours (audit C2), as eligibility counts
+        print("# instructions (pads and EH funclets not counted): the original %d, ours %d unforced, %d forced" % (
+            JSON["eligibility"]["n_orig"], JSON["eligibility"]["n_ours"], shape_counts(L1)[0]))
     if a.asm_vs:
-        orig = tsweep.orig_instrs(a.asm_vs)
         b0_, b1_ = tsweep.bdiff(L0, orig), tsweep.bdiff(L1, orig)
         r0_, r1_ = tsweep.rdiff(L0, orig), tsweep.rdiff(L1, orig)
         print("# against %s: unforced bdiff %d rdiff %d; forced bdiff %d rdiff %d" % (a.asm_vs, b0_, r0_, b1_, r1_))
@@ -5178,8 +6186,8 @@ def main(argv):
                       "(a register, a call target, the size rule), docs/c2/il_fg.md sections 7-8 the rules")
             if a.minimize:
                 lines = list(final)
-                short = minimize(lines, lambda ls: forced_bdiff(src, cl, os.path.join(keep, "min"), a.func, ls, orig,
-                                                                fname) == 0)
+                short = minimize(lines, lambda ls: forced_holds(src, cl, os.path.join(keep, "min"), a.func, ls, orig,
+                                                                fname) == (0, []))
                 with open(a.write_directives, "w") as f:
                     f.write("# c2force directives (docs/c2/c2force.md) for %s, c2 %s, minimized (each one needed for "
                             "bdiff 0 against %s): an oracle's input; a build forced with them is never a match\n" % (
@@ -5190,6 +6198,7 @@ def main(argv):
                     f.writelines(x + "\n" for x in short)
                     # the flow lines apply to every compile of the run (C2FORCE_MORE), so minimize kept them all
                     f.writelines(x + "\n" for k, x in enumerate(ldirs) if k not in fdead and not x.startswith("flowlog "))
+                    f.writelines(note_lines(notes))
                 print("# minimized: %d -> %d directive(s), written to %s" % (len(lines), len(short), a.write_directives))
         else:
             pads, other = pad_diffs(L1, orig)
@@ -5229,13 +6238,53 @@ def main(argv):
                 a.budget, "; ".join(SKIPPED))]
             with open(a.write_directives, "w") as f:
                 f.writelines(text)
+    verdict = "PAD" if padded else ("MATCH" if b1_ == 0 else "STUCK") if a.asm_vs else None
+    # the return-value review (audit R1): a void function whose forced code and retail both leave a value in eax
+    rr = return_check("x86", src, fname, cl, os.path.join(keep, "ret-il"), rows_x86(L1),
+                      rows_x86(orig) if a.asm_vs else None, rows_x86(L0), final)
+    JSON["return_review"] = rr
+    if rr["review"] and verdict == "MATCH":
+        print("# not an equivalent: the bytes match, but our source drops a value retail returns (the REVIEW line "
+              "above); verdict REVIEW")
+        verdict = "REVIEW"
+    wd = a.write_directives if a.write_directives and os.path.exists(a.write_directives) else None
+    if a.target:
+        # the file as the target's replay reads it: long comment lines wrapped, then its limits checked (audit C4)
+        if wd:
+            with open(wd) as f:
+                text = f.read()
+            if wrap_comments(text, TARGETS[a.target]["line_bytes"]) != text:
+                with open(wd, "w") as f:
+                    f.write(wrap_comments(text, TARGETS[a.target]["line_bytes"]))
+        tp = target_problems(open(wd).read() if wd else "\n".join(final + fl_real), a.target)
+        JSON["target_problems"] = tp
+        for x in tp:
+            print("# TARGET %s: %s" % (a.target, x))
+        print("# --target %s: %s" % (a.target, "the %s holds only what its replay reads, within its limits" % (
+            "file" if wd else "directive set") if not tp else "%d problem(s) above" % len(tp)))
+        if tp and verdict != "PAD":                # a file its replay misreads is no result, a match or not
+            verdict = "TARGET"
+    JSON.update(file=wd, lines=len(file_lines(wd)) if wd else len(final) + len(fl_real), n_stock=len(L0),
+                n_forced=len(L1), skipped=list(SKIPPED))
+    if a.asm_vs:
+        rc_ = residual_class(L1, orig)
+        JSON.update(bdiff=b1_, rdiff=r1_, unforced={"bdiff": b0_, "rdiff": r0_}, residual=rc_)
+    if verdict:
+        print("# verdict: %s (exit %d)%s" % (verdict, EXIT[verdict], ": bdiff %d, left: %s" % (
+            b1_, ", ".join(rc_["classes"]) or rc_["class"]) if verdict == "STUCK" else ""))
+    JSON["verdict"] = verdict or "DONE"
     progress("done")
     print("# kept %s (base/, forced/: logs, listings, objects; forced/c2force.txt: the directives)" % keep)
     print(NOTE)
     if padded:
         print("# " + PADNOTE)
         return 3                                    # a wrapper that checks the status never takes it for an equivalent
-    return 0
+    if verdict == "STUCK" and not a.derive:
+        # a replay (--directives, no --derive) leaves the byte verdict to its caller, as before the audit's statuses:
+        # its own rule (M&B c2force_chk: run_all's masked compare) can pass a row c2force's aligned score calls STUCK.
+        # REVIEW still exits 7: a replayed row whose forcing hides a dropped return value must not pass.
+        return 0
+    return EXIT[verdict] if verdict else 0
 
 
 if __name__ == "__main__":

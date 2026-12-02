@@ -83,6 +83,16 @@ differ. **A forced build is never a byte-exact match.** Projects that accept it 
 *c2force-equivalent*: the source, the directive file, and a check that re-runs the forced compile against the
 original. Results so far: Spore (15.00) 15 functions, the x64 game (17.00) 57, Mount & Blade (13.10.3052) 5.
 
+**Caveat: a forced match can hide a missing return value.** A forced pick also fills registers our source leaves
+dead. If our function is `void` and a `scratch ... eax` or `reg VAR eax` line leaves a value in eax at the `ret`, the
+bytes equal a retail that returns that value while our source drops it (Spore 0x00ebbd70: retail returns `o`; with
+`return o` stock cl produces the forced code). c2force checks this on every forced compile: such a row prints
+`# REVIEW: retail returns a value in eax; our source returns void` and ends `# verdict: REVIEW (exit 7)`, never
+MATCH (exit 0). Do not record a REVIEW row as equivalent: read retail's callers (do they use eax after the call?),
+then add the return value to the source, or show the value is a dead temporary. The same holds for edx:eax beside a
+32-bit return, and for rax / xmm0 on x64. A `# NOTE:` about eax (stock cl leaves the same value there) does not
+change the verdict.
+
 Directives (`C2FORCE` file; `--force KIND:...` on the command line):
 
     reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name). VAR alone
@@ -141,7 +151,9 @@ Workflow:
    `uv run tools/c2force.py --c2 BUILD SRC --func DECORATED --asm-vs orig.s --write-directives F.c2force --minimize
    --keep K -- FLAGS`. x64: `--c2 17.00 --image GAME.exe --va 0xVA --size N` instead of `--asm-vs` (no `--minimize`
    on x64; its files are 1 to 6 lines). Pass the full decorated name for long C++ names.
-3. Read the report: every directive `applied` or `same`; `bytes: MATCH` (x64) or `forced bdiff 0` (x86); on x64
+3. Read the report: every directive `applied` or `same`; `bytes: MATCH` (x64) or `forced bdiff 0` (x86) and the last
+   line `# verdict: MATCH (exit 0)` (exit 7, REVIEW: the caveat above; 4 not eligible: the calls or branches differ,
+   nothing derived; 5 stuck; `--json FILE` writes the verdict, residual class and counts for a script); on x64
    no `NOT SAVED`, no `UNDONE later ... NColPostspill`, no `HIGH-BYTE CONFLICT`. x64 slot lines are
    `slot FUNC VAR pI` (parameter home I) or `slot FUNC VAR N` (a packed local offset: the listing's `name$` minus the
    argument area); the derive tries them after the registers, on the register-forced compile, and `# frame check:
