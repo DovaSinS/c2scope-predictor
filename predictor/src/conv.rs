@@ -4787,6 +4787,7 @@ pub fn run_conv_cmd(argv: &[String]) -> i32 {
     let mut do_trim = false;
     let mut flags = "/O2,/GS-,/MD,/GR".to_string();
     let mut trace_func: Option<String> = None;
+    let mut extra_inc: Vec<String> = Vec::new();
     let mut c2_build: Option<String> = None;
 
     let mut i = 0usize;
@@ -4880,6 +4881,17 @@ pub fn run_conv_cmd(argv: &[String]) -> i32 {
                 }
                 c2_build = Some(argv[i].clone());
             }
+            "--include" | "-I" => {
+                i += 1;
+                if i >= argv.len() {
+                    eprintln!("f4pred conv: --include needs a directory");
+                    return 2;
+                }
+                extra_inc.push(format!("/I{}", argv[i]));
+            }
+            a if a.starts_with("-I") && a.len() > 2 => {
+                extra_inc.push(format!("/I{}", &a[2..]));
+            }
             "--check" => do_check = true,
             "--trim" => do_trim = true,
             a if a.starts_with('-') => {
@@ -4892,7 +4904,7 @@ pub fn run_conv_cmd(argv: &[String]) -> i32 {
     }
 
     let (Some(keys), Some(out_pk)) = (keys_arg, out_path) else {
-        eprintln!("usage: f4pred conv KEYS.json|SRC.cpp --func F --out BASE.pk [--il ...] [--full ...] [--want-ref ...] [--ilk ...] [--want-ilk ...] [--game-full ...] [--check] [--flags ...] [--trace-func ...]");
+        eprintln!("usage: f4pred conv KEYS.json|SRC.cpp --func F --out BASE.pk [--include DIR] [--il ...] [--full ...] [--want-ref ...] [--ilk ...] [--want-ilk ...] [--game-full ...] [--check] [--flags ...] [--trace-func ...]");
         return 2;
     };
 
@@ -4909,7 +4921,7 @@ pub fn run_conv_cmd(argv: &[String]) -> i32 {
         do_trim,
         flags,
         trace_func,
-        extra_inc: Vec::new(),
+        extra_inc,
         c2_build,
         quiet: false,
     };

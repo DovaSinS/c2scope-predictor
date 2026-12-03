@@ -9,7 +9,7 @@ fn usage() -> i32 {
     eprintln!("usage: f4pred <subcommand> [args...]");
     eprintln!("  predict check|eval|search|serve BASE.pk ...");
     eprintln!("  export SRC.cpp --func F --out KEYS.json [--trim] [--c2 17.00] [-- CL_ARGS...]");
-    eprintln!("  conv KEYS.json|SRC.cpp --func F --out BASE.pk [--c2 17.00] [--il ...] [--ilk ...] [--full ...] [--game-full ...] [--want-ref ...] [--want-ilk ...] [--trim]");
+    eprintln!("  conv KEYS.json|SRC.cpp --func F --out BASE.pk [--c2 17.00] [--include DIR] [--il ...] [--ilk ...] [--full ...] [--game-full ...] [--want-ref ...] [--want-ilk ...] [--trim]");
     eprintln!("  route --full DIFF.full [--verbose] [--json]");
     eprintln!("  regwhy SRC.cpp --func F (--full DIFF.full [--offset +0x02ff] | --swap MINE:ORIG) [--flags ...] [--c2 17.00] [--include DIR] [--trim] [--json]");
     eprintln!("  c2scope <subcmd> [args...]   (in-process c2rs router: symkeys, rasim, ncolsim, ...)");

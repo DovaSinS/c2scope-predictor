@@ -10,7 +10,7 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 - **Included (upstream `c2scope`):** `tools/`, `tools/c2rs/`, `tests/`, `docs/c2/`, `setup.py` — the compiler hooks, tracers, and Rust model crates (`symkeys`, `rasim`, `ncolsim`, `slots`, `sched`).
 - **Included (this fork's addition):** `predictor/` (`f4pred` Rust binary) and `docs/msvc17-findings.md` — the standalone predictor/diagnostic CLI (`export`, `conv`, `predict`, `route`, `regwhy`).
 - **Separate — NOT in this repo (supplied on your machine):**
-  - **MSVC 2012 / Windows SDK:** supplied via `F4_MSVC_ROOT` (or staged into `tools/vs2012`, gitignored).
+  - **MSVC 2012 / Windows SDK:** supplied via `F4_MSVC_ROOT` (and staged into `work/` by `c2stage_vs2012.py`, gitignored).
   - **Game / project / SDK headers:** supplied via `--include DIR` or `-I DIR`.
   - **Checker / judge:** e.g. `f4check` or your project's own compiler-diff checker (`f4pred` has no built-in game checker or rule linter; the external checker compiles and produces `.full` diffs, and `f4pred` diagnoses/predicts from them).
 
@@ -18,12 +18,13 @@ If you are working on an **MSVC 17.00 x64** (`cl 17.00.61030`) function using th
 
 ### 1. One-time setup (3 steps)
 
-1. Stage your own VS 2012 x64 toolchain (never committed/bundled here):
+1. Stage your own VS 2012 x64 toolchain and hooks (never committed/bundled here):
    ```sh
    uv sync
    uv run tools/c2stage_vs2012.py /path/to/vs2012
+   uv run tools/c2build.py setup --c2 17.00
    ```
-   If VS 2012 lives outside `tools/vs2012`, set `F4_MSVC_ROOT=/path/to/vs2012`.
+   Set `F4_MSVC_ROOT=/path/to/vs2012` to point at your VS 2012 install.
 2. Build and test `f4pred`:
    ```sh
    cd predictor && cargo test && cargo build --release

@@ -105,9 +105,10 @@ Set up `c2scope` and stage your VS 2012 installation (see [Upstream c2scope](#up
 ```sh
 uv sync
 uv run tools/c2stage_vs2012.py /path/to/vs2012
+uv run tools/c2build.py setup --c2 17.00
 ```
 
-If using an unpacked VS 2012 install outside `tools/vs2012`, point `F4_MSVC_ROOT` to it:
+Point `F4_MSVC_ROOT` to your VS 2012 install:
 
 ```powershell
 $env:F4_MSVC_ROOT = "C:\path\to\vs2012"
@@ -154,7 +155,7 @@ Always verify any edit by recompiling and checking the real diff.
 usage: f4pred <subcommand> [args...]
   predict check|eval|search|serve BASE.pk [EDIT..] [--verbose] [--local-only|--all-anchors] [--n N --depth D --pool P --top T --threads T]
   export SRC.cpp --func F --out KEYS.json [--trim] [--c2 17.00] [-- CL_ARGS...]
-  conv KEYS.json|SRC.cpp --func F --out BASE.pk [--c2 17.00] [--il ...] [--ilk ...] [--full ...] [--game-full ...] [--want-ref ...] [--want-ilk ...] [--trim]
+  conv KEYS.json|SRC.cpp --func F --out BASE.pk [--c2 17.00] [--include DIR] [--il ...] [--ilk ...] [--full ...] [--game-full ...] [--want-ref ...] [--want-ilk ...] [--trim]
   route --full DIFF.full [--verbose] [--json]
   regwhy SRC.cpp --func F (--full DIFF.full [--offset +0x02ff] | --swap MINE:ORIG) [--flags ...] [--c2 17.00] [--include DIR] [--trim] [--light|--deep] [--no-cache] [--json]
   c2scope <subcmd> [args...]   (in-process c2rs router: symkeys, rasim, ncolsim, ...)
