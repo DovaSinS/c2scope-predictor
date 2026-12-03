@@ -5,6 +5,15 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 
 ## Agent Quick Start: `f4pred` (MSVC 17.00 x64 Predictor & Diagnostics)
 
+### What is separate vs. included here
+
+- **Included (upstream `c2scope`):** `tools/`, `tools/c2rs/`, `tests/`, `docs/c2/`, `setup.py` — the compiler hooks, tracers, and Rust model crates (`symkeys`, `rasim`, `ncolsim`, `slots`, `sched`).
+- **Included (this fork's addition):** `predictor/` (`f4pred` Rust binary) and `docs/msvc17-findings.md` — the standalone predictor/diagnostic CLI (`export`, `conv`, `predict`, `route`, `regwhy`).
+- **Separate — NOT in this repo (supplied on your machine):**
+  - **MSVC 2012 / Windows SDK:** supplied via `F4_MSVC_ROOT` (or staged into `tools/vs2012`, gitignored).
+  - **Game / project / SDK headers:** supplied via `--include DIR` or `-I DIR`.
+  - **Checker / judge:** e.g. `f4check` or your project's own compiler-diff checker (`f4pred` has no built-in game checker or rule linter; the external checker compiles and produces `.full` diffs, and `f4pred` diagnoses/predicts from them).
+
 If you are working on an **MSVC 17.00 x64** (`cl 17.00.61030`) function using the standalone Rust binary `f4pred` in `predictor/`:
 
 ### 1. One-time setup (3 steps)

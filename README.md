@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-MIT-0078D6?style=flat-square" alt="License: MIT" />
 </p>
 
-[What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [Using with AI / Coding Agents](#using-with-ai--coding-agents) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
+[What Is Separate vs. Included](#what-is-separate-vs-included) · [What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [Using with AI / Coding Agents](#using-with-ai--coding-agents) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
 
 </div>
 
@@ -24,6 +24,21 @@
 
 > [!NOTE]
 > **No proprietary code, headers, or binaries bundled:** Neither Microsoft binaries/SDK headers nor third-party game/SDK headers (such as Havok) are included in this repository. Point `F4_MSVC_ROOT` at your own Visual Studio 2012 toolchain and pass `-I` / `--include` for any external headers on your machine.
+
+---
+
+## What Is Separate vs. Included
+
+This repo is organized into **three clear layers** — two live inside this repository, and one lives **separately on your own machine**:
+
+| Layer | Where it lives | What it contains | Status in this repo |
+|---|---|---|---|
+| **1. Upstream `c2scope`** | `tools/`, `tools/c2rs/`, `tests/`, `docs/c2/`, `setup.py` | Base compiler hooks, tracers, `symkeys` / `rasim` / `ncolsim` / `slots` / `sched` Rust engine ([NoahBPeterson/c2scope](https://github.com/NoahBPeterson/c2scope)) | **Included** (fork base) |
+| **2. This fork (`c2scope-predictor`)** | `predictor/` (`f4pred`), `docs/msvc17-findings.md` | Standalone Rust `f4pred` predictor/diagnostic CLI (`conv`, `predict`, `route`, `regwhy`, `export`) | **Included** (fork addition) |
+| **3. External toolchain, headers & checker** | On your local machine (outside this repo) | • **MSVC 2012 / Windows SDK** (`F4_MSVC_ROOT`)<br>• **Game / shared / SDK headers** (`--include DIR` / `-I DIR`)<br>• **External checker / judge** (e.g. `f4check` or your own binary diff tool) | **Separate — NOT included** |
+
+- **`f4pred` has no built-in game checker or rule linter:** Your external checker compiles and produces the `.full` diff; `f4pred` inspects that diff and traces your `.cpp` to predict key edits and diagnose register/operand mismatches.
+- **Standalone tool:** Nothing in `predictor/` hardcodes game addresses, project rules, or private paths.
 
 ---
 
