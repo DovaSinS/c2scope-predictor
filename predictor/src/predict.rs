@@ -1,4 +1,5 @@
 use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::sync::Mutex;
@@ -1158,6 +1159,78 @@ fn objective(s: &Score) -> i64 {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+pub struct DoctorPredictSummary {
+    pub func: String,
+    pub total_sels: usize,
+    pub self_wrong: i32,
+    pub sel_wrong: i32,
+    pub sel_known: i32,
+    pub sel_and: i32,
+    pub sel_or: i32,
+    pub copies: i32,
+    pub copies_game: i32,
+    pub sort_known: i32,
+    pub sort_wrong: i32,
+    pub isite_self: i32,
+    pub sse_known: i32,
+    pub sse_wrong: i32,
+    pub hits: Vec<PredictHit>,
+}
+
+pub fn doctor_predict_pk_text(
+    pk_text: &str,
+    depth: i32,
+    top: usize,
+    threads: usize,
+) -> Result<DoctorPredictSummary, String> {
+    let k = load_pk_reader(io::Cursor::new(pk_text.as_bytes()), "<memory>")?;
+    let m = Model::new(&k);
+    let bad = m.check_replay();
+    if bad != 0 {
+        return Err(format!("predict: {} keys not reproduced", bad));
+    }
+    let mut sc = Scratch::new();
+    let base = score_keys(&k, &k.sym_tkey, &mut sc);
+    let gc = game_copies(&k);
+    eprintln!(
+        "check: model vs our listing {} of {} selects differ (must be 0); vs game {} of {} wrong (AND {}, OR {}); copies {} (game {}); sorts with a wanted order {}, wrong {}; SSE sites {}: model vs our codegen {} differ, wanted {}, wrong {}",
+        base.self_wrong,
+        k.sels.len(),
+        base.sel_wrong,
+        base.sel_known,
+        base.sel_and,
+        base.sel_or,
+        base.copies,
+        gc,
+        base.sort_known,
+        base.sort_wrong,
+        k.isites.len(),
+        base.isite_self,
+        base.isite_known,
+        base.isite_wrong
+    );
+    report_wrong_sites(&k, &sc, false);
+    let report = search_pk_text(pk_text, 3, depth, 60, top, threads.max(1))?;
+    Ok(DoctorPredictSummary {
+        func: k.func,
+        total_sels: k.sels.len(),
+        self_wrong: base.self_wrong,
+        sel_wrong: base.sel_wrong,
+        sel_known: base.sel_known,
+        sel_and: base.sel_and,
+        sel_or: base.sel_or,
+        copies: base.copies,
+        copies_game: gc,
+        sort_known: base.sort_known,
+        sort_wrong: base.sort_wrong,
+        isite_self: base.isite_self,
+        sse_known: base.isite_known,
+        sse_wrong: base.isite_wrong,
+        hits: report.hits,
+    })
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct PredictHit {
     pub edits: Vec<String>,
     pub wheres: Vec<String>,
@@ -1475,7 +1548,26 @@ fn fmt_line(k: &Pk, rel_line: i32) -> String {
     }
 }
 
-fn print_wrong_sites(k: &Pk, sc: &Scratch) {
+fn strip_at_id(label: &str) -> String {
+    label
+        .split('+')
+        .map(|part| match part.rsplit_once('@') {
+            Some((stem, digits)) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => stem,
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+#[derive(Default)]
+struct BlameGroup {
+    copies: i32,
+    sites: usize,
+    ours: BTreeSet<String>,
+    game: BTreeSet<String>,
+}
+
+fn report_wrong_sites(k: &Pk, sc: &Scratch, show_per_site: bool) {
     let lu_len = k.leaves.len().max(k.sym_op.len());
     let mut lastuse = vec![-1i32; lu_len];
     for (i, x) in k.sels.iter().enumerate() {
@@ -1485,6 +1577,13 @@ fn print_wrong_sites(k: &Pk, sc: &Scratch) {
             }
         }
     }
+    let mut blame: BTreeMap<(String, i32, String, String), BlameGroup> = BTreeMap::new();
+    let mut wrong_sels = 0usize;
+    let mut and_flips = 0usize;
+    let mut or_flips = 0usize;
+    let mut live_copies = 0i32;
+    let mut tree_copies = 0i32;
+
     for (i, x) in k.sels.iter().enumerate() {
         let wa = x.wand != b'?' && sc.pa[i] != x.wand;
         let wo = x.wor != b'?' && sc.po[i] != x.wor;
@@ -1502,21 +1601,77 @@ fn print_wrong_sites(k: &Pk, sc: &Scratch) {
         };
         let copy_delta = tbl[pidx(sc.pa[i], sc.po[i])] - tbl[pidx(ga, go)];
         if wa || wo || copy_delta > 0 {
+            let lstr = fmt_line(k, x.line);
+            let mlabel = leaf_label(k, x.mask);
+            let flabel = leaf_label(k, x.fal);
+            let mstem = strip_at_id(&mlabel);
+            let fstem = strip_at_id(&flabel);
+            let ours_pat = format!("{}{}", sc.pa[i] as char, sc.po[i] as char);
+            let game_pat = format!("{}{}", x.wand as char, x.wor as char);
+            if show_per_site {
+                eprintln!(
+                    "  sel#{} {} tree={}: mask={} val={} fal={} | ours={} game={} copy_delta={:+}",
+                    i,
+                    lstr,
+                    x.tree,
+                    mlabel,
+                    if x.tree != 0 { "<tree>".to_string() } else { leaf_label(k, x.val) },
+                    flabel,
+                    ours_pat,
+                    game_pat,
+                    copy_delta
+                );
+            }
+            if wa || wo {
+                wrong_sels += 1;
+            }
+            if wa {
+                and_flips += 1;
+            }
+            if wo {
+                or_flips += 1;
+            }
+            if copy_delta > 0 {
+                if x.tree == 0 {
+                    live_copies += copy_delta;
+                } else {
+                    tree_copies += copy_delta;
+                }
+            }
+            let entry = blame.entry((lstr, x.tree, mstem, fstem)).or_default();
+            entry.copies += copy_delta;
+            entry.sites += 1;
+            entry.ours.insert(ours_pat);
+            entry.game.insert(game_pat);
+        }
+    }
+    if !blame.is_empty() {
+        let mut rows: Vec<_> = blame.into_iter().collect();
+        rows.sort_by(|a, b| {
+            b.1.copies
+                .cmp(&a.1.copies)
+                .then_with(|| b.1.sites.cmp(&a.1.sites))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        eprintln!("copy_blame (grouped by line):");
+        for ((lstr, tree, mlabel, flabel), grp) in rows {
+            if grp.copies <= 0 && grp.sites == 0 {
+                continue;
+            }
+            let ours_s = grp.ours.into_iter().collect::<Vec<_>>().join("/");
+            let game_s = grp.game.into_iter().collect::<Vec<_>>().join("/");
             eprintln!(
-                "  sel#{} {} tree={}: mask={} val={} fal={} | ours={}{} game={}{} copy_delta={:+}",
-                i,
-                fmt_line(k, x.line),
-                x.tree,
-                leaf_label(k, x.mask),
-                if x.tree != 0 { "<tree>".to_string() } else { leaf_label(k, x.val) },
-                leaf_label(k, x.fal),
-                sc.pa[i] as char,
-                sc.po[i] as char,
-                x.wand as char,
-                x.wor as char,
-                copy_delta
+                "  +{:<2} copies at {} [{} site(s), tree={}, ours={} vs game={}, mask={}, fal={}]",
+                grp.copies, lstr, grp.sites, tree, ours_s, game_s, mlabel, flabel
             );
         }
+    }
+    let total_extra = live_copies + tree_copies;
+    if wrong_sels > 0 || total_extra > 0 {
+        eprintln!(
+            "sel_diagnosis: {} wrong select(s) (AND {}: mask/val swap; OR {}: andn/and order), +{} extra select copies (+{} from tree=0 live values, +{} from tree=1 operands)",
+            wrong_sels, and_flips, or_flips, total_extra, live_copies, tree_copies
+        );
     }
     for (i, t) in k.sorts.iter().enumerate() {
         if t.want.is_empty() {
@@ -1553,6 +1708,10 @@ fn print_wrong_sites(k: &Pk, sc: &Scratch) {
             );
         }
     }
+}
+
+fn print_wrong_sites(k: &Pk, sc: &Scratch) {
+    report_wrong_sites(k, sc, true);
 }
 
 pub fn run_cmd(argv: &[String]) -> i32 {
@@ -1719,8 +1878,19 @@ pub fn run_cmd(argv: &[String]) -> i32 {
     }));
 
     let hits = run_search_core(&k, &m, &base, gc, big_n, depth, pool, top, threads, &ns, Some(&lg), false, local_only);
+    let best_sel = hits.iter().map(|(_, s)| s.sel_wrong).min().unwrap_or(base.sel_wrong);
+    let best_sse = hits.iter().map(|(_, s)| s.isite_wrong).min().unwrap_or(base.isite_wrong);
+    let best_copies = hits.iter().map(|(_, s)| s.copies).min().unwrap_or(base.copies);
     for (es, s) in hits {
         println!("{}", format_json(&k, &m, &es, &s, &base, gc));
+    }
+    if (base.sel_wrong > 0 && best_sel >= base.sel_wrong)
+        && (base.isite_wrong == 0 || best_sse >= base.isite_wrong)
+    {
+        eprintln!(
+            "verdict: no local symbol-key shift reduced wrong selects/SSE (base sel_wrong={}, sse_wrong={}, best_copies={} vs game {}) — remaining diffs are likely C++ expression/helper shape or register pressure; inspect `predict check --verbose` and `regwhy`.",
+            base.sel_wrong, base.isite_wrong, best_copies, gc
+        );
     }
     0
 }

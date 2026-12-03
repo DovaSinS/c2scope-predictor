@@ -74,13 +74,14 @@ In v2, the standalone C++17 `conv.cpp` / `predict.cpp` prototype has been replac
    - **Function-relative `file:line (+Lrel)` resolution:** Maps MSVC `c2` function-relative IL line numbers (`+L45`) back to the exact source file and line number (`file.cpp:585 (+L45)`), skipping forward declarations.
 
 2. **Predict & Search Operand Orders (`predict`)**
-   - **`check`**: Verifies the `.pk` model against the compiled listing and compares selects, integer sorts, copy counts, and SSE intrinsic operand orders against the target binary (`--verbose` prints every mismatch with its resolved `file:line (+Lrel)`).
+   - **`check`**: Verifies the `.pk` model against the compiled listing and compares selects, integer sorts, copy counts, and SSE intrinsic operand orders against the target binary (`--verbose` prints mismatches with exact `file:line (+Lrel)`, a grouped **`copy_blame`** breakdown by line, and a `sel_diagnosis` summary).
    - **`eval` / `serve`**: Tests hypothetical symbol-key shifts (single edits or scripted batches) in milliseconds without recompiling.
-   - **`search`**: Searches local symbol-key shifts (`--local-only`, enabled by default, filters out prelude/header global anchors; use `--all-anchors` to include them).
-   - *Scope note:* `predict` is an operand-order / key-shift finisher (`a + b` vs `b + a`, `pand`, `por`, SSE select operands) when C++ control flow and helper shape already match — if no key shift improves a site, `--verbose` points to the exact C++ lines whose expression/helper shape differs.
+   - **`search`**: Searches local symbol-key shifts (`--local-only`, enabled by default, filters out prelude/header global anchors; use `--all-anchors` to include them) and prints a clear verdict if key shifts cannot fix the remaining wrong selects/SSE sites.
+   - *Scope note:* `predict` is an operand-order / key-shift finisher (`a + b` vs `b + a`, `pand`, `por`, SSE select operands) when C++ control flow and helper shape already match — if no key shift improves a site, `copy_blame` points to the exact C++ lines whose expression/helper shape differs.
 
-3. **Diff Routing & NColor Register Diagnostics (`route`, `regwhy`)**
-   - **`route --full DIFF.full [--verbose] [--json]`**: Classifies listing diffs (`route`, `shape`, `comm_diffs`, `other_diffs`, `bag_diff`), counts opcode deltas (`missing_ops` / `extra_ops`), buckets diffs by `0x800`-byte regions, and recommends the next fix strategy.
+3. **One-Command Triage (`doctor`), Diff Routing (`route`), & NColor Register Diagnostics (`regwhy`)**
+   - **`doctor`**: Runs all four diagnostic stages in one command (`route` → `conv` + `predict check` with `copy_blame` → quick `--local-only` key-shift screen → `regwhy` at the earliest real diff) and ends with a single **Next Step** summary.
+   - **`route --full DIFF.full [--verbose] [--json]`**: Classifies listing diffs (`route`, `shape`, `comm_diffs`, `other_diffs`, `bag_diff`), filters out `[rip]`/target label noise, warns on truncated diffs (`truncated_diff`), counts opcode deltas (`missing_ops` / `extra_ops`), buckets diffs by `0x800`-byte regions, and recommends the next fix strategy.
    - **`regwhy`**: Traces NColor (`c2.dll` x64 register allocator) split/spill/giveback decisions around a diff offset (`--full DIFF.full --offset +0x02ff`) or specific candidate pair (`--swap MINE:ORIG`). Includes a fast `--light` default mode (avoiding multi-minute heavy dumps on 2,800+ candidate functions), `--deep` for full state dumps, and `.ncol.txt` caching (`--no-cache` to bypass).
 
 4. **In-Process `c2scope` Subcommands (`c2scope`)**
@@ -132,18 +133,16 @@ This produces `predictor/target/release/f4pred` (`.exe` on Windows).
 
 ### Easy setup checklist for an agent
 
-1. Make sure your VS 2012 x64 path is set in `F4_MSVC_ROOT` (or staged in `tools/vs2012`), and note where your project's shared headers live.
+1. Make sure your VS 2012 x64 path is set in `F4_MSVC_ROOT` (or staged via `c2stage_vs2012.py`), and note where your project's shared headers live.
 2. Tell the agent to use `AGENTS.md` and pass `--include` / `-I` for your external header folder — never ask it to copy SDK or game headers into this repo.
 
 ### Copy-paste prompt for an AI agent
 
 ```text
 Read AGENTS.md first. Build f4pred (`cd predictor && cargo test && cargo build --release`), using F4_MSVC_ROOT=<path-to-vs2012> and --include <path-to-headers> when needed.
-Then diagnose <src.cpp> (function <MyFunc>) against <src.cpp.full> in order:
-1. Run `f4pred route --full <src.cpp.full> --verbose` to classify whether the gap is missing logic/inlining or operand/register shape.
-2. Run `f4pred conv <src.cpp> --func <MyFunc> --full <src.cpp.full> --out tmp/func.pk` and `f4pred predict check tmp/func.pk --verbose` to get exact `file:line (+Lrel)` mismatch sites.
-3. Run `f4pred predict search tmp/func.pk --depth 2 --top 15` (`--local-only` is default). Only try key shifts if `search` reduces wrong selects/SSE/copies; otherwise fix the C++ expression/helper shape at the `file:line` sites printed in step 2.
-4. Run `f4pred regwhy <src.cpp> --func <MyFunc> --full <src.cpp.full> --offset <earliest-diff-offset> --include <path-to-headers>` to inspect NColor register splits/spills (`--light` is default).
+Then diagnose <src.cpp> (function <MyFunc>) against <src.cpp.full>:
+- Start with the one-command triage: `f4pred doctor <src.cpp> --func <MyFunc> --full <src.cpp.full> --include <path-to-headers>`
+- Follow its Next Step verdict: if it says key shifts can help, test `f4pred predict search`; otherwise fix the C++ expression/helper shape at the `copy_blame` `file:line` sites and check the `regwhy` register splits/spills.
 Always verify any edit by recompiling and checking the real diff.
 ```
 
@@ -153,6 +152,7 @@ Always verify any edit by recompiling and checking the real diff.
 
 ```text
 usage: f4pred <subcommand> [args...]
+  doctor SRC.cpp --func F --full DIFF.full [--flags ...] [--include DIR] [--offset +0x02ff] [--depth 1]
   predict check|eval|search|serve BASE.pk [EDIT..] [--verbose] [--local-only|--all-anchors] [--n N --depth D --pool P --top T --threads T]
   export SRC.cpp --func F --out KEYS.json [--trim] [--c2 17.00] [-- CL_ARGS...]
   conv KEYS.json|SRC.cpp --func F --out BASE.pk [--c2 17.00] [--include DIR] [--il ...] [--ilk ...] [--full ...] [--game-full ...] [--want-ref ...] [--want-ilk ...] [--trim]
@@ -164,19 +164,14 @@ usage: f4pred <subcommand> [args...]
 Typical workflow on a compiled diff (`src.cpp` + `src.cpp.full`):
 
 ```sh
-# 1. Classify why the listing differs (shape, commutative ops, missing ops, offsets)
+# Fast 1-command triage (runs route -> conv + copy_blame -> predict screen -> regwhy)
+f4pred doctor src.cpp --func MyFunc --full src.cpp.full --include path/to/headers
+
+# Or run each step individually:
 f4pred route --full src.cpp.full --verbose
-
-# 2. Trace & pack symbol-key / select / sort / SSE data into a .pk model
-f4pred conv src.cpp --func MyFunc --full src.cpp.full --out tmp/func.pk
-
-# 3. Check model agreement and print exact file:line diagnostics for mismatches
+f4pred conv src.cpp --func MyFunc --full src.cpp.full --include path/to/headers --out tmp/func.pk
 f4pred predict check tmp/func.pk --verbose
-
-# 4. Search local symbol-key shifts (skips header/prelude globals by default)
 f4pred predict search tmp/func.pk --depth 2 --top 15
-
-# 5. Inspect NColor register splits/spills at a specific diff offset
 f4pred regwhy src.cpp --func MyFunc --full src.cpp.full --offset +0x02ff --include path/to/headers
 ```
 

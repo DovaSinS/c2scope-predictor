@@ -37,25 +37,31 @@ If you are working on an **MSVC 17.00 x64** (`cl 17.00.61030`) function using th
 
 ### 2. Diagnostic & prediction loop (`src.cpp` + `src.cpp.full`)
 
-Run these steps in order — do not guess blindly when a step tells you the root cause:
+**Fast path (1 command):**
+```sh
+f4pred doctor src.cpp --func MyFunc --full src.cpp.full --include path/to/headers
+```
+`doctor` runs all four stages below in order (`route` → `conv` + `predict check` with grouped `copy_blame` → depth-1 `--local-only` key-shift screen → `regwhy` at the earliest real diff) and prints a **Next Step** verdict.
+
+Or run steps individually (in order — do not guess blindly when a step tells you the root cause):
 
 1. **Classify the diff first:**
    ```sh
    f4pred route --full src.cpp.full --verbose
    ```
-   Check `route`, `shape`, `missing_ops`, `extra_ops`, `comm_diffs`, and `0x800` buckets. If `missing_ops` or `extra_ops` shows missing/extra calls or blocks, fix C++ control flow first — do **not** waste time on symbol-key shifts.
+   Check `route`, `shape`, `warning: compiled side appears truncated` (if the `.full` diff clips a longer compiled function), `missing_ops`, `extra_ops`, `comm_diffs`, and `0x800` buckets (`[rip]`/branch target label noise is normalized out). If `missing_ops` shows real missing calls or blocks, fix C++ control flow first — do **not** waste time on symbol-key shifts.
 
 2. **Trace & pack a `.pk` model:**
    ```sh
-   f4pred conv src.cpp --func MyFunc --full src.cpp.full --out tmp/func.pk
+   f4pred conv src.cpp --func MyFunc --full src.cpp.full --include path/to/headers --out tmp/func.pk
    ```
    `conv` auto-caches `src.keys.json` and `src.ilk.txt` by mtime and aligns selects (`is_float` / `is_tree`), integer sorts, and SSE intrinsics.
 
-3. **Check model agreement and inspect exact mismatch lines:**
+3. **Check model agreement and inspect exact mismatch lines & `copy_blame`:**
    ```sh
    f4pred predict check tmp/func.pk --verbose
    ```
-   First verify `model vs our listing 0 of N selects differ` (must be `0`). Then inspect the `sel_wrong`, `copies` vs `game`, `sort_wrong`, and `sse_wrong` lines printed with resolved `file:line (+Lrel)` locations.
+   First verify `model vs our listing 0 of N selects differ` (must be `0`). Then inspect the `sel_wrong`, `copy_blame` (extra copies grouped by `file:line (+Lrel)`), `sel_diagnosis`, `sort_wrong`, and `sse_wrong` output.
 
 4. **Search local symbol-key shifts:**
    ```sh

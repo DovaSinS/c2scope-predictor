@@ -18,6 +18,7 @@ pub struct RouteReport {
     pub route: String,
     pub info: RouteInfo,
     pub bag_diff: usize,
+    pub truncated_diff: bool,
     pub missing_ops: Vec<String>,
     pub extra_ops: Vec<String>,
     pub fingerprint_rules: Vec<String>,
@@ -32,7 +33,6 @@ struct RouteRegexes {
     imm: Regex,
     rip_norm: Regex,
     call_tgt: Regex,
-    left_off: Regex,
 }
 
 fn rx() -> &'static RouteRegexes {
@@ -46,9 +46,8 @@ fn rx() -> &'static RouteRegexes {
         .unwrap(),
         sib_pair: Regex::new(r"\[([a-z0-9]+)\s*\+\s*([a-z0-9]+)(?:\s*[+-]\s*[^\]]+)?\]").unwrap(),
         imm: Regex::new(r"^-?(?:0x[0-9a-f]+|\d+)$").unwrap(),
-        rip_norm: Regex::new(r"\[rip [+-] 0x[0-9a-f]+\]|\[rip -> [^\]]+\]").unwrap(),
+        rip_norm: Regex::new(r"\[rip(?:\s*[+-]\s*0x[0-9a-f]+|\s*->\s*[^\]]+)?\]").unwrap(),
         call_tgt: Regex::new(r"^(?:0x[0-9a-f]+|[^\s\[\]]+)$").unwrap(),
-        left_off: Regex::new(r"^\+0x[0-9a-f]+\s+(.*)$").unwrap(),
     })
 }
 
@@ -381,10 +380,23 @@ pub fn fingerprint_rules(orig_norm: &[String], mine_norm: &[String], route: &str
     boost
 }
 
+fn has_tail_ret(insns: &[String]) -> bool {
+    insns
+        .iter()
+        .rev()
+        .take(5)
+        .any(|s| s.split_whitespace().next() == Some("ret"))
+}
+
+pub fn detect_truncated_diff(orig: &[String], mine: &[String]) -> bool {
+    !orig.is_empty() && !mine.is_empty() && has_tail_ret(orig) && !has_tail_ret(mine)
+}
+
 pub fn recommend_next_tool(
     route: &str,
     bag_diff: usize,
     shape: usize,
+    truncated_diff: bool,
     missing_ops: &[String],
     extra_ops: &[String],
 ) -> String {
@@ -396,6 +408,10 @@ pub fn recommend_next_tool(
     }
     if bag_diff == 0 {
         return "f4pred c2scope ncolsim + source expression/order check (same opcode multiset)"
+            .to_string();
+    }
+    if truncated_diff {
+        return "compiled function longer than target (diff truncated at target size; inspect extra_ops / extra copies first)"
             .to_string();
     }
     if missing_ops
@@ -413,14 +429,16 @@ pub fn build_route_report(orig_norm: &[String], mine_norm: &[String]) -> RouteRe
     let orig_nr = mask_regs_list(orig_norm);
     let mine_nr = mask_regs_list(mine_norm);
     let (bag_diff, missing_ops, extra_ops) = compute_bag_diff_ops(&orig_nr, &mine_nr);
+    let truncated_diff = detect_truncated_diff(orig_norm, mine_norm);
     let fp: Vec<String> = fingerprint_rules(orig_norm, mine_norm, &route)
         .into_iter()
         .collect();
-    let rec = recommend_next_tool(&route, bag_diff, info.shape, &missing_ops, &extra_ops);
+    let rec = recommend_next_tool(&route, bag_diff, info.shape, truncated_diff, &missing_ops, &extra_ops);
     RouteReport {
         route,
         info,
         bag_diff,
+        truncated_diff,
         missing_ops,
         extra_ops,
         fingerprint_rules: fp,
@@ -430,7 +448,7 @@ pub fn build_route_report(orig_norm: &[String], mine_norm: &[String]) -> RouteRe
 
 fn strip_for_norm(ins: &str) -> String {
     let r = rx();
-    let s = r.rip_norm.replace_all(ins, "[rip ->]");
+    let s = r.rip_norm.replace_all(ins, "[rip]");
     let mut it = s.splitn(2, char::is_whitespace);
     let Some(m) = it.next() else {
         return s.into_owned();
@@ -451,39 +469,99 @@ fn strip_for_norm(ins: &str) -> String {
     }
 }
 
+struct FullDiffRow<'a> {
+    tag: char,
+    off: Option<&'a str>,
+    lhs: &'a str,
+    rhs: &'a str,
+}
+
+fn parse_full_row(line: &str) -> Option<FullDiffRow<'_>> {
+    if line.len() < 2 {
+        return None;
+    }
+    let tag = line.chars().next()?;
+    let (left_raw, right_raw) = if let Some(p) = line.find(" | ") {
+        (line[2..p].trim(), line[p + 3..].trim())
+    } else if line.trim_end().ends_with('|') {
+        let trimmed = line.trim_end();
+        if trimmed.len() < 3 {
+            return None;
+        }
+        (trimmed[2..trimmed.len() - 1].trim(), "")
+    } else {
+        return None;
+    };
+    let (off, lhs) = if left_raw.starts_with("+0x") {
+        let mut sp = left_raw.splitn(2, char::is_whitespace);
+        let tok = sp.next().unwrap_or("");
+        let rest = sp.next().unwrap_or("").trim();
+        if tok.strip_prefix("+0x").map_or(false, |h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())) {
+            (Some(tok), rest)
+        } else {
+            (None, left_raw)
+        }
+    } else {
+        (None, left_raw)
+    };
+    Some(FullDiffRow {
+        tag,
+        off,
+        lhs,
+        rhs: right_raw,
+    })
+}
+
+fn is_rip_or_target_noise(row: &FullDiffRow<'_>) -> bool {
+    row.tag == '!'
+        && !row.lhs.is_empty()
+        && !row.rhs.is_empty()
+        && strip_for_norm(row.lhs) == strip_for_norm(row.rhs)
+}
+
 pub fn load_full_columns(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    let r = rx();
     let mut orig = Vec::new();
     let mut mine = Vec::new();
     for line in text.lines() {
-        let (left_raw, right_raw) = if let Some(p) = line.find(" | ") {
-            if line.len() < 2 {
-                continue;
-            }
-            (line[2..p].trim(), line[p + 3..].trim())
-        } else if line.trim_end().ends_with('|') {
-            let trimmed = line.trim_end();
-            if trimmed.len() < 3 {
-                continue;
-            }
-            (trimmed[2..trimmed.len() - 1].trim(), "")
-        } else {
+        let Some(row) = parse_full_row(line) else {
             continue;
         };
-        let left = if let Some(c) = r.left_off.captures(left_raw) {
-            c.get(1).unwrap().as_str().trim()
-        } else {
-            left_raw
-        };
-        if !left.is_empty() {
-            orig.push(strip_for_norm(left));
+        if !row.lhs.is_empty() {
+            orig.push(strip_for_norm(row.lhs));
         }
-        if !right_raw.is_empty() {
-            mine.push(strip_for_norm(right_raw));
+        if !row.rhs.is_empty() {
+            mine.push(strip_for_norm(row.rhs));
         }
     }
     Ok((orig, mine))
+}
+
+pub fn first_real_diff_offset(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let Some(row) = parse_full_row(line) else {
+            continue;
+        };
+        if row.tag != '!' && row.tag != '+' && row.tag != '-' {
+            continue;
+        }
+        if is_rip_or_target_noise(&row) {
+            continue;
+        }
+        let Some(off) = row.off else {
+            continue;
+        };
+        if fallback.is_none() {
+            fallback = Some(off.to_string());
+        }
+        let mn = row.lhs.split_whitespace().next().unwrap_or("");
+        if !mn.starts_with('j') {
+            return Some(off.to_string());
+        }
+    }
+    fallback
 }
 
 /// In-process `c2scope` subcommand router using the linked `c2rs` crates.
@@ -568,11 +646,18 @@ fn print_route_verbose(path: &Path, orig: &[String], mine: &[String]) {
     };
     let mut buckets: BTreeMap<isize, usize> = BTreeMap::new();
     let mut first_diffs: Vec<(usize, String)> = Vec::new();
+    let mut filtered_noise = 0usize;
     for (idx, ln) in raw.lines().enumerate() {
         let mut chars = ln.chars();
         let Some(tag) = chars.next() else { continue };
         if tag != '!' && tag != '+' && tag != '-' {
             continue;
+        }
+        if let Some(row) = parse_full_row(ln) {
+            if is_rip_or_target_noise(&row) {
+                filtered_noise += 1;
+                continue;
+            }
         }
         if first_diffs.len() < 20 {
             first_diffs.push((idx + 1, ln.to_string()));
@@ -588,6 +673,9 @@ fn print_route_verbose(path: &Path, orig: &[String], mine: &[String]) {
             -1
         };
         *buckets.entry(bucket).or_insert(0) += 1;
+    }
+    if filtered_noise > 0 {
+        println!("filtered_reloc_noise: {} lines ([rip]/branch target labels normalized)", filtered_noise);
     }
     println!("diffs_by_0x800_bucket:");
     for (b, cnt) in &buckets {
@@ -661,6 +749,9 @@ pub fn run_route_cmd(argv: &[String]) -> i32 {
             report.info.other_diffs,
             report.bag_diff
         );
+        if report.truncated_diff {
+            println!("warning: compiled side appears truncated (orig ends with ret, ours does not; tail missing_ops may be clipped)");
+        }
         if !report.missing_ops.is_empty() {
             println!("missing_ops: {}", report.missing_ops.join(" "));
         }
@@ -715,5 +806,28 @@ mod tests {
             "ret".to_string(),
         ];
         assert_eq!(classify_diff_route(&orig, &shape_diff).0, "rewriter_shape");
+    }
+
+    #[test]
+    fn rip_norm_and_truncation_cases() {
+        assert_eq!(
+            strip_for_norm("lea rbx, [rip -> DAT_140000000]"),
+            "lea rbx, [rip]"
+        );
+        assert_eq!(strip_for_norm("lea rbx, [rip]"), "lea rbx, [rip]");
+        assert_eq!(
+            strip_for_norm("movaps xmm0, xmmword ptr [rip + 0x1234]"),
+            "movaps xmm0, xmmword ptr [rip]"
+        );
+
+        let row = parse_full_row("! +0x0126  lea rbx, [rip -> DAT_140000000] | lea rbx, [rip]").unwrap();
+        assert!(is_rip_or_target_noise(&row));
+        assert_eq!(row.off, Some("+0x0126"));
+
+        let orig = vec!["mov eax, 1".to_string(), "ret".to_string()];
+        let clipped = vec!["mov eax, 1".to_string(), "nop".to_string()];
+        let rep = build_route_report(&orig, &clipped);
+        assert!(rep.truncated_diff);
+        assert!(rep.recommendation.contains("truncated"));
     }
 }
