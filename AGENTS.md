@@ -3,6 +3,69 @@
 For coding agents working on a byte-matching decompilation compiled with MSVC 13.00, 13.10, 14.00, 15.00 or 17.00 (x64). Read this
 first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its full usage with `--help`.
 
+## Agent Quick Start: `f4pred` (MSVC 17.00 x64 Predictor & Diagnostics)
+
+If you are working on an **MSVC 17.00 x64** (`cl 17.00.61030`) function using the standalone Rust binary `f4pred` in `predictor/`:
+
+### 1. One-time setup (3 steps)
+
+1. Stage your own VS 2012 x64 toolchain (never committed/bundled here):
+   ```sh
+   uv sync
+   uv run tools/c2stage_vs2012.py /path/to/vs2012
+   ```
+   If VS 2012 lives outside `tools/vs2012`, set `F4_MSVC_ROOT=/path/to/vs2012`.
+2. Build and test `f4pred`:
+   ```sh
+   cd predictor && cargo test && cargo build --release
+   ```
+   The binary is `predictor/target/release/f4pred` (`.exe` on Windows).
+3. Sanity check:
+   ```sh
+   ./predictor/target/release/f4pred --help
+   ```
+
+### 2. Diagnostic & prediction loop (`src.cpp` + `src.cpp.full`)
+
+Run these steps in order — do not guess blindly when a step tells you the root cause:
+
+1. **Classify the diff first:**
+   ```sh
+   f4pred route --full src.cpp.full --verbose
+   ```
+   Check `route`, `shape`, `missing_ops`, `extra_ops`, `comm_diffs`, and `0x800` buckets. If `missing_ops` or `extra_ops` shows missing/extra calls or blocks, fix C++ control flow first — do **not** waste time on symbol-key shifts.
+
+2. **Trace & pack a `.pk` model:**
+   ```sh
+   f4pred conv src.cpp --func MyFunc --full src.cpp.full --out tmp/func.pk
+   ```
+   `conv` auto-caches `src.keys.json` and `src.ilk.txt` by mtime and aligns selects (`is_float` / `is_tree`), integer sorts, and SSE intrinsics.
+
+3. **Check model agreement and inspect exact mismatch lines:**
+   ```sh
+   f4pred predict check tmp/func.pk --verbose
+   ```
+   First verify `model vs our listing 0 of N selects differ` (must be `0`). Then inspect the `sel_wrong`, `copies` vs `game`, `sort_wrong`, and `sse_wrong` lines printed with resolved `file:line (+Lrel)` locations.
+
+4. **Search local symbol-key shifts:**
+   ```sh
+   f4pred predict search tmp/func.pk --depth 2 --top 15
+   ```
+   `--local-only` is enabled by default so prelude/header global anchors are skipped (pass `--all-anchors` only if specifically needed).
+   - **Decision rule:** If `search` drops `sel_wrong`, `sse_wrong`, or `copies`, test the top local edit. If **no** key shift reduces `sel_wrong`, **stop trying key shifts** — the remaining mismatch is C++ expression/helper shape at the exact `file:line` locations from step 3.
+
+5. **Inspect NColor register splits/spills at the earliest diff offset:**
+   ```sh
+   f4pred regwhy src.cpp --func MyFunc --full src.cpp.full --offset +0x02ff --include path/to/headers
+   ```
+   Runs in fast `--light` mode and caches `.ncol.txt` by mtime/flags/options (bypass with `--no-cache`; pass `--deep` only on small/medium functions).
+
+### 3. Agent guardrails
+
+- **No bundled SDK/game headers or compiler binaries:** Never copy Microsoft SDKs, Havok/game headers, `work/`, or `target/` into the repo. Point `F4_MSVC_ROOT` to the user's VS 2012 install and pass external header folders with `--include DIR` (or `-I DIR`).
+- **Verify against the real compiler/checker:** `f4pred` diagnoses and predicts; always treat an actual recompile + diff against the target binary as the final judge.
+- **Reading `file:line (+Lrel)`:** MSVC `c2` IL records line numbers relative to the function's opening `{` minus 1. When `.pk` is built with `conv`, `f4pred` resolves them automatically to `file:line (+Lrel)` so you do not misread `+L45` as file line 45.
+
 ## Ground rules
 
 - Run everything with `uv run` from this directory. Setup once: `uv sync && uv run python setup.py --vs2005 DIR`;

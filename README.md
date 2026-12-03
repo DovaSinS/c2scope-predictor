@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-MIT-0078D6?style=flat-square" alt="License: MIT" />
 </p>
 
-[What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
+[What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [Using with AI / Coding Agents](#using-with-ai--coding-agents) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
 
 </div>
 
@@ -88,6 +88,29 @@ cargo build --release
 ```
 
 This produces `predictor/target/release/f4pred` (`.exe` on Windows).
+
+---
+
+## Using with AI / Coding Agents
+
+[AGENTS.md](AGENTS.md) is written directly for coding agents (Claude Code, Codex, Gemini, etc.) and includes the full setup steps, decision rules, and tool-selection table.
+
+### Easy setup checklist for an agent
+
+1. Make sure your VS 2012 x64 path is set in `F4_MSVC_ROOT` (or staged in `tools/vs2012`), and note where your project's shared headers live.
+2. Tell the agent to use `AGENTS.md` and pass `--include` / `-I` for your external header folder — never ask it to copy SDK or game headers into this repo.
+
+### Copy-paste prompt for an AI agent
+
+```text
+Read AGENTS.md first. Build f4pred (`cd predictor && cargo test && cargo build --release`), using F4_MSVC_ROOT=<path-to-vs2012> and --include <path-to-headers> when needed.
+Then diagnose <src.cpp> (function <MyFunc>) against <src.cpp.full> in order:
+1. Run `f4pred route --full <src.cpp.full> --verbose` to classify whether the gap is missing logic/inlining or operand/register shape.
+2. Run `f4pred conv <src.cpp> --func <MyFunc> --full <src.cpp.full> --out tmp/func.pk` and `f4pred predict check tmp/func.pk --verbose` to get exact `file:line (+Lrel)` mismatch sites.
+3. Run `f4pred predict search tmp/func.pk --depth 2 --top 15` (`--local-only` is default). Only try key shifts if `search` reduces wrong selects/SSE/copies; otherwise fix the C++ expression/helper shape at the `file:line` sites printed in step 2.
+4. Run `f4pred regwhy <src.cpp> --func <MyFunc> --full <src.cpp.full> --offset <earliest-diff-offset> --include <path-to-headers>` to inspect NColor register splits/spills (`--light` is default).
+Always verify any edit by recompiling and checking the real diff.
+```
 
 ---
 
