@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-MIT-0078D6?style=flat-square" alt="License: MIT" />
 </p>
 
-[What Is Separate vs. Included](#what-is-separate-vs-included) · [What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [Using with AI / Coding Agents](#using-with-ai--coding-agents) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
+[What It Can and Can't Do](#what-it-can-and-cant-do) · [What Is Separate vs. Included](#what-is-separate-vs-included) · [What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [Using with AI / Coding Agents](#using-with-ai--coding-agents) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
 
 </div>
 
@@ -24,6 +24,25 @@
 
 > [!NOTE]
 > **No proprietary code, headers, or binaries bundled:** Neither Microsoft binaries/SDK headers nor third-party game/SDK headers (such as Havok) are included in this repository. Point `F4_MSVC_ROOT` at your own Visual Studio 2012 toolchain and pass `-I` / `--include` for any external headers on your machine.
+
+---
+
+## What It Can and Can't Do
+
+In plain English: think of this tool (`f4pred`) as a **magnifying glass for compiler mismatches**, not an auto-fixer.
+
+### What it CAN do
+- **Tell you what kind of problem you have:** Reads your assembly diff and tells you whether you are missing C++ logic/calls or only have swapped registers or operation order.
+- **Point to the exact line in your C++ file:** Shows the real `file:line` where the compiler chose a different order than the original binary.
+- **Test small ordering tweaks in seconds:** Checks whether small local variable or declaration order changes will flip swapped operations (`a + b` vs `b + a`, or SIMD instructions) without recompiling hundreds of times.
+- **Explain why registers got swapped or spilled:** Shows which variables competed for registers at a specific diff spot.
+- **Work smoothly with AI coding agents:** Includes [AGENTS.md](AGENTS.md) and a copy-paste prompt so an AI agent can run the tool step by step.
+
+### What it CAN'T do
+- **Fix wrong C++ logic or missing code:** If your math, branches, or helper functions do not match the original, this tool cannot write the right logic for you.
+- **Check game rules or pass/fail a match:** It is not a game checker or rule linter — you still use your own external checker (like `f4check`) as the final judge.
+- **Edit your C++ automatically:** It only diagnoses and predicts; you (or your AI agent) still make the C++ edits and recompile to verify.
+- **Include Microsoft's compiler or game/SDK headers:** You point it at your own Visual Studio 2012 install and your own header folder.
 
 ---
 
