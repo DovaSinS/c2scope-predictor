@@ -1102,30 +1102,70 @@ def main17(a, cl):
     else:
         kd = a.keep or tempfile.mkdtemp(prefix="schedwant_")
         img, _hk, rc, out, log = c2trace.run_trace(a.src, hooks, cl, keep=kd, quiet=True, func=a.func)
+    if rc:
+        sys.stdout.write(out)
+    log_path = os.path.join(kd, "c2trace.log")
+    if a.from_keep or rust_engine():
+        pass
+    want_dir = None
+    want_asm = None
+    if a.want_src:
+        want_dir = tempfile.mkdtemp(prefix="schedwant_")
+        c2trace.run_trace(a.want_src, S.hooks(False), cl, keep=want_dir, quiet=True, func=a.func)
+        want_asm = os.path.join(want_dir, os.path.splitext(os.path.basename(a.want_src))[0] + ".asm")
+    our_asm = os.path.join(kd, os.path.splitext(os.path.basename(a.src))[0] + ".asm")
+    if rust_engine() and not getattr(a, "dagdiff", False):
+        import subprocess
+        try:
+            if not os.path.isfile(log_path):
+                with open(log_path, "w", errors="replace") as fp:
+                    fp.write(log)
+            cmd = [RUST_BIN, "sched", "want17", "--log", log_path, "--func", a.func,
+                   "--encode-hk", str(hk), "--depth", str(a.depth), "--top", str(a.top)]
+            if os.path.isfile(our_asm):
+                cmd += ["--asm", our_asm]
+            if a.asm_func:
+                cmd += ["--asm-func", a.asm_func]
+            if a.asm_vs:
+                cmd += ["--orig", a.asm_vs]
+            if want_asm:
+                cmd += ["--want-asm", want_asm]
+            if a.region is not None:
+                cmd += ["--region", str(a.region)]
+            if a.want_lex:
+                cmd += ["--want-lex", a.want_lex]
+            if a.edges:
+                cmd += ["--edges"]
+            sys.stdout.flush()
+            r_rc = subprocess.call(cmd)
+            if r_rc != 0:
+                sys.exit(r_rc)
+            return rc
+        finally:
+            if want_dir:
+                shutil.rmtree(want_dir, ignore_errors=True)
+            if not a.keep and not a.from_keep:
+                shutil.rmtree(kd, ignore_errors=True)
     ours = None
     try:
-        ours = tsweep.listing_instrs(os.path.join(kd, os.path.splitext(os.path.basename(a.src))[0] + ".asm"),
-                                     a.asm_func or a.func)
+        ours = tsweep.listing_instrs(our_asm, a.asm_func or a.func)
     except (KeyError, OSError):
         pass
     if not a.keep and not a.from_keep:
         shutil.rmtree(kd, ignore_errors=True)
-    if rc:
-        sys.stdout.write(out)
     fns = [f for f in S.parse(log) if c2trace.func_match(a.func, f["func"]) and any(r["sel"] for r in f["regions"])]
     if not fns:
+        if want_dir:
+            shutil.rmtree(want_dir, ignore_errors=True)
         sys.exit("function %r never reached Schedule" % a.func)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
-    if a.want_src:
-        d = tempfile.mkdtemp(prefix="schedwant_")
-        c2trace.run_trace(a.want_src, S.hooks(False), cl, keep=d, quiet=True, func=a.func)
-        asm = os.path.join(d, os.path.splitext(os.path.basename(a.want_src))[0] + ".asm")
+    if want_asm:
         try:
             orig = [tuple((x.split(None, 1) + [""])[:2]) for o, x in
-                    sorted(tsweep.listing_cs_offsets(asm, a.asm_func or a.func).items())]
+                    sorted(tsweep.listing_cs_offsets(want_asm, a.asm_func or a.func).items())]
         except KeyError:
             orig = None
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(want_dir, ignore_errors=True)
         if not orig:
             sys.exit("--want-src: %s not in the variant's listing" % a.func)
     if ours:

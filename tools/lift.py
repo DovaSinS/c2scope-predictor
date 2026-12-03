@@ -690,6 +690,18 @@ def report(il, ours, ours_lines=None, orig=None, show=False, src_lines=None):
     return res
 
 
+RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + (
+    ".exe" if os.name == "nt" else "")
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    if not X64:
+        return None
+    return RUST_BIN
+
+
 def main(argv):
     import c2trace
     if argv and argv[0] == "selfcheck":
@@ -702,6 +714,32 @@ def main(argv):
     ap.add_argument("--json")
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
+    rbin = rust_engine()
+    if rbin is not None:
+        import shutil, subprocess, tempfile
+        va = lower_va()
+        kd = tempfile.mkdtemp(prefix="lift-")
+        try:
+            _i, hk, rc, out, log = c2trace.run_trace(a.src, ["%x%s" % (va, il_spec())], cl, keep=kd, quiet=True,
+                                                     func=a.func)
+            log_path = os.path.join(kd, "c2trace.log")
+            if not os.path.exists(log_path):
+                with open(log_path, "w") as fp:
+                    fp.write(log)
+            asm = next((os.path.join(kd, f) for f in os.listdir(kd) if f.endswith(".asm")), None)
+            if not asm:
+                raise RuntimeError("no listing")
+            cmd = [rbin, "lift", "--log", log_path, "--asm", asm, "--func", a.func,
+                   "--src", a.src, "--c2", c2trace.c2build.name()]
+            if a.asm_vs:
+                cmd.extend(["--orig", a.asm_vs])
+            if a.show:
+                cmd.append("--show")
+            if a.json:
+                cmd.extend(["--json", a.json])
+            return subprocess.run(cmd).returncode
+        finally:
+            shutil.rmtree(kd, ignore_errors=True)
     il, ours, ours_lines = trace(a.src, a.func, cl)
     orig = read_orig(a.asm_vs) if a.asm_vs else None
     try:

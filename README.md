@@ -1,207 +1,175 @@
-# c2scope: see inside the MSVC back end while it compiles
+<div align="center">
 
-Tools that look inside Microsoft's C++ back end (`c2.dll`) while it compiles your source, so that matching a
-decompiled function becomes prediction instead of guessing. Six compilers are supported, each as one exact build
-of `c2.dll` (setup checks its SHA-256):
+# c2scope-predictor
 
-| product | also called | `cl.exe` | `c2.dll` | option | used by |
-|---|---|---|---|---|---|
-| Visual C++ 6.0 SP5/SP6 **with Processor Pack 5** | VC6 + PP | 12.00.8804 | 13.00.9044 | `--c2 9044` | VC6-era targets (Vampire: Bloodlines) |
-| Visual Studio .NET 2003 | VC7.1, MSVC 2003 | 13.10.3077 / 13.10.3052 | the same | `--c2 13.10` / `--c2 13.10.3052` | Mount & Blade |
-| Visual Studio 2005 SP1 | VC8, MSVC 2005 | 14.00.50727.762 | the same | default | Fallout 3 |
-| Visual Studio 2008 SP1 | VC9, MSVC 2008 | 15.00.30729.1 | the same | `--c2 15.00` | Spore |
-| Visual Studio 2012 Update 4, x86_amd64 (64-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same | `--c2 17.00` | x64 targets |
-| Xbox 360 XDK 2.0.9328 (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
+**Standalone Rust `f4pred` predictor & MSVC 17.00 x64 diagnostic CLI, forked from and built on [NoahBPeterson/c2scope](https://github.com/NoahBPeterson/c2scope).**
 
-**Looking for "VC7"?** VC7.1 (Visual Studio .NET 2003) is supported: use `--c2 13.10`. Not supported, because their
-`c2.dll` is a different build (setup refuses it):
-- **VC7.0, Visual Studio .NET 2002** (`cl` 13.00.9466). Its version also starts with 13.00, like the VC6 Processor
-  Pack back end above, but it is a different compiler.
-- **Plain VC6 without the Processor Pack** (`c2.dll` 12.00.8168 and the later 12.00 builds of the service packs).
-  The Processor Pack replaces VC6's `c2.dll` with 13.00.9044.
-- Other service packs or updates of the products in the table, e.g. VS2005 RTM, VS2008 RTM or VS .NET 2003 SP1
-  (13.10.6030).
+<p>
+  <img src="https://img.shields.io/badge/Version-v2%20(Rust)-orange?style=flat-square" alt="Version: v2 (Rust)" />
+  <img src="https://img.shields.io/badge/Language-Rust%20%C2%B7%20Python%203-00599C?style=flat-square" alt="Language: Rust · Python 3" />
+  <img src="https://img.shields.io/badge/Target-MSVC%2017.00%20x64-5C2D91?style=flat-square" alt="Target: MSVC 17.00 x64" />
+  <img src="https://img.shields.io/badge/Upstream-NoahBPeterson%2Fc2scope-2EA44F?style=flat-square" alt="Upstream: NoahBPeterson/c2scope" />
+  <img src="https://img.shields.io/badge/License-MIT-0078D6?style=flat-square" alt="License: MIT" />
+</p>
 
-Which compiler built a binary: its Rich header (when the linker wrote one) lists the build of every object, e.g.
-build 9044 for VC6 + Processor Pack 5; otherwise compare its code with test compiles.
+[What Is New in v2](#what-is-new-in-v2-f4pred) · [Build & Setup](#build--setup) · [f4pred CLI Reference](#f4pred-cli-reference) · [Upstream c2scope](#upstream-c2scope) · [Made Here vs. c2scope](#made-here-vs-c2scope) · [Credits and License](#credits-and-license)
 
-They trace c2's own decisions (which values get registers and in what order, which register each temporary gets,
-the IL at every pass, the scheduler's choices), model the register allocator well enough to answer "what source
-edit gives these variables these registers?" in milliseconds, and search for source rewrites that fix an
-allocation without changing any code.
+</div>
 
-The specs in `docs/c2/` describe what the compiler does (front end, optimiser, instruction selection, register
-allocation, scheduler, inliner, block layout, x87, stack frame, IL) with each rule marked confirmed or inferred
-and backed by probe compiles. VS2005 is the reference; `docs/c2/port-1300.md` (VC6 + Processor Pack), `port-1310.md` (VS .NET 2003),
-`port-1500.md` (VS2008) and `port-1700.md` (VS2012 x64) cover the others.
+> [!IMPORTANT]
+> **Use upstream `c2scope` first:** **[NoahBPeterson/c2scope](https://github.com/NoahBPeterson/c2scope)** is the main project and gets updated much more often than this fork. Go there first if you are looking for the active upstream toolset.
 
-No Microsoft code or binaries are included. You need your own copy of each toolchain. Setup patches a private
-copy of `c2.dll` in this directory (an entry-point hook that loads the tracer DLL); your toolchain is never
-modified.
+> [!WARNING]
+> **Experimental research sandbox — treat as experimental / unmaintained.** This fork extends `c2scope` with the standalone Rust predictor/diagnostic CLI ([`predictor/`](predictor/)) focused on `MSVC 17.00 x64` (`cl 17.00.61030`). I plan to run **Claude Fable (max effort)**, **Claude Opus 5.5 (high effort)**, and **Gemini 4 Neon (high effort)** on it periodically against updated versions of `c2scope` to gather missing data, edge cases, and measurements that may help with upstream pull requests — or that upstream `c2scope` or anyone else can freely reuse under MIT, with credit to [DovaSinS](https://github.com/DovaSinS) and [c2scope](https://github.com/NoahBPeterson/c2scope). Treat this repo as **experimental** — **use at your own risk**, as-is, with no warranty (see [LICENSE](LICENSE)).
 
-## Setup (once)
+> [!NOTE]
+> **No proprietary code, headers, or binaries bundled:** Neither Microsoft binaries/SDK headers nor third-party game/SDK headers (such as Havok) are included in this repository. Point `F4_MSVC_ROOT` at your own Visual Studio 2012 toolchain and pass `-I` / `--include` for any external headers on your machine.
 
-Requirements: Windows, or macOS / Linux with [wine](https://www.winehq.org/) (32-bit support);
-[uv](https://docs.astral.sh/uv/), [Rust](https://rustup.rs) (cargo) and `llvm-pdbutil` (part of LLVM: `brew install
-llvm`, your distribution's llvm package, or an LLVM release for Windows). On Windows the compilers run directly, with
-no wine; rustup's default Windows toolchain needs the Visual Studio C++ build tools (or use
-`rustup default stable-x86_64-pc-windows-gnu`). Then, in this directory:
+---
+
+## What Is New in v2 (`f4pred`)
+
+In v2, the standalone C++17 `conv.cpp` / `predict.cpp` prototype has been replaced by the **`f4pred`** Rust binary in [`predictor/`](predictor/), linked directly against `c2scope`'s Rust crates (`tools/c2rs/crates/*`).
+
+### What `f4pred` can do
+
+1. **Trace & Export Symbol Keys (`export`, `conv`)**
+   - Hooks MSVC `c2.dll` (`17.00` by default) to capture symbol/key allocation events, pass-2 commutative sorts, IL selects, and SSE intrinsic operand-order events into a compact `.pk` model.
+   - **0-mismatch select & SSE alignment:** Separates float (`orps`) vs. integer (`por`/`pand`) streams and `tree=1` (`pshufd`/`shufps` operands) vs. `tree=0` same-line selects so reordered selects align accurately.
+   - **Unified diff inputs (`--full` / `--game-full`):** Accepts `--full DIFF.full` directly when building `.pk` models and resolving game operand orders.
+   - **Function-relative `file:line (+Lrel)` resolution:** Maps MSVC `c2` function-relative IL line numbers (`+L45`) back to the exact source file and line number (`file.cpp:585 (+L45)`), skipping forward declarations.
+
+2. **Predict & Search Operand Orders (`predict`)**
+   - **`check`**: Verifies the `.pk` model against the compiled listing and compares selects, integer sorts, copy counts, and SSE intrinsic operand orders against the target binary (`--verbose` prints every mismatch with its resolved `file:line (+Lrel)`).
+   - **`eval` / `serve`**: Tests hypothetical symbol-key shifts (single edits or scripted batches) in milliseconds without recompiling.
+   - **`search`**: Searches local symbol-key shifts (`--local-only`, enabled by default, filters out prelude/header global anchors; use `--all-anchors` to include them).
+   - *Scope note:* `predict` is an operand-order / key-shift finisher (`a + b` vs `b + a`, `pand`, `por`, SSE select operands) when C++ control flow and helper shape already match — if no key shift improves a site, `--verbose` points to the exact C++ lines whose expression/helper shape differs.
+
+3. **Diff Routing & NColor Register Diagnostics (`route`, `regwhy`)**
+   - **`route --full DIFF.full [--verbose] [--json]`**: Classifies listing diffs (`route`, `shape`, `comm_diffs`, `other_diffs`, `bag_diff`), counts opcode deltas (`missing_ops` / `extra_ops`), buckets diffs by `0x800`-byte regions, and recommends the next fix strategy.
+   - **`regwhy`**: Traces NColor (`c2.dll` x64 register allocator) split/spill/giveback decisions around a diff offset (`--full DIFF.full --offset +0x02ff`) or specific candidate pair (`--swap MINE:ORIG`). Includes a fast `--light` default mode (avoiding multi-minute heavy dumps on 2,800+ candidate functions), `--deep` for full state dumps, and `.ncol.txt` caching (`--no-cache` to bypass).
+
+4. **In-Process `c2scope` Subcommands (`c2scope`)**
+   - Dispatches directly to the underlying `c2rs` engine (`symkeys`, `rasim`, `ncolsim`, etc.) from the same binary.
+
+See also **[docs/msvc17-findings.md](docs/msvc17-findings.md)** for probe-verified research notes on `MSVC 17.00 x64` operand ordering, SSE intrinsics/selects, and final-IL linking.
+
+---
+
+## Build & Setup
+
+### Requirements
+
+- [Rust](https://rustup.rs) (`cargo`, 2021 edition)
+- [uv](https://docs.astral.sh/uv/) and `llvm-pdbutil` (if using `c2scope` setup / Python tracing helpers)
+- Your own MSVC toolchain (for `17.00` x64: Visual Studio 2012 Update 4 `17.00.61030`)
+
+### 1. Stage the compiler hooks (once)
+
+Set up `c2scope` and stage your VS 2012 installation (see [Upstream c2scope](#upstream-c2scope) and `docs/c2/port-1700.md`):
+
+```sh
+uv sync
+uv run tools/c2stage_vs2012.py /path/to/vs2012
+```
+
+If using an unpacked VS 2012 install outside `tools/vs2012`, point `F4_MSVC_ROOT` to it:
+
+```powershell
+$env:F4_MSVC_ROOT = "C:\path\to\vs2012"
+```
+
+### 2. Build & test `f4pred`
+
+```sh
+cd predictor
+cargo test
+cargo build --release
+```
+
+This produces `predictor/target/release/f4pred` (`.exe` on Windows).
+
+---
+
+## `f4pred` CLI Reference
+
+```text
+usage: f4pred <subcommand> [args...]
+  predict check|eval|search|serve BASE.pk [EDIT..] [--verbose] [--local-only|--all-anchors] [--n N --depth D --pool P --top T --threads T]
+  export SRC.cpp --func F --out KEYS.json [--trim] [--c2 17.00] [-- CL_ARGS...]
+  conv KEYS.json|SRC.cpp --func F --out BASE.pk [--c2 17.00] [--il ...] [--ilk ...] [--full ...] [--game-full ...] [--want-ref ...] [--want-ilk ...] [--trim]
+  route --full DIFF.full [--verbose] [--json]
+  regwhy SRC.cpp --func F (--full DIFF.full [--offset +0x02ff] | --swap MINE:ORIG) [--flags ...] [--c2 17.00] [--include DIR] [--trim] [--light|--deep] [--no-cache] [--json]
+  c2scope <subcmd> [args...]   (in-process c2rs router: symkeys, rasim, ncolsim, ...)
+```
+
+Typical workflow on a compiled diff (`src.cpp` + `src.cpp.full`):
+
+```sh
+# 1. Classify why the listing differs (shape, commutative ops, missing ops, offsets)
+f4pred route --full src.cpp.full --verbose
+
+# 2. Trace & pack symbol-key / select / sort / SSE data into a .pk model
+f4pred conv src.cpp --func MyFunc --full src.cpp.full --out tmp/func.pk
+
+# 3. Check model agreement and print exact file:line diagnostics for mismatches
+f4pred predict check tmp/func.pk --verbose
+
+# 4. Search local symbol-key shifts (skips header/prelude globals by default)
+f4pred predict search tmp/func.pk --depth 2 --top 15
+
+# 5. Inspect NColor register splits/spills at a specific diff offset
+f4pred regwhy src.cpp --func MyFunc --full src.cpp.full --offset +0x02ff --include path/to/headers
+```
+
+---
+
+## Upstream `c2scope`
+
+This repository is forked from `NoahBPeterson/c2scope` and keeps the full multi-compiler tracer, Python tools, `tools/c2rs` Rust engine, regression tests, and compiler internals documentation (`docs/c2/`):
+
+| product | `cl.exe` | `c2.dll` | option |
+|---|---|---|---|
+| Visual C++ 6.0 SP5/SP6 **with Processor Pack 5** | 12.00.8804 | 13.00.9044 | `--c2 9044` |
+| Visual Studio .NET 2003 (VC7.1) | 13.10.3077 / 13.10.3052 | the same | `--c2 13.10` / `--c2 13.10.3052` |
+| Visual Studio 2005 SP1 (VC8) | 14.00.50727.762 | the same | default |
+| Visual Studio 2008 SP1 (VC9) | 15.00.30729.1 | the same | `--c2 15.00` |
+| Visual Studio 2012 Update 4, x86_amd64 (VC11) | 17.00.61030 | the same | `--c2 17.00` |
+| Xbox 360 XDK 2.0.9328 (PowerPC) | 15.00.8153 | the same | `--c2 xbox360` |
+
+Setup and upstream tools (`tools/c2trace.py`, `tools/c2ncol.py`, `tools/ncolsim.py`, `tools/c2force.py`, `tools/lift2il64.py`, `tools/c2rs`):
 
 ```sh
 uv sync
 uv run python setup.py --vs2005 /path/to/vs2005
-```
-
-`/path/to/vs2005` is the directory that contains `VC/` and `SDK/` (for f3decomp: the toolchain its setup unpacks).
-Setup checks every requirement, verifies that `c2.dll` is the exact build, fetches c2's public symbols from the
-Microsoft symbol server (or pass `--pdb c2.pdb`), builds the function index, creates a wine prefix (not on Windows), builds the
-traced toolchain and rasim, and finishes with a regression test (9 checks). If a step fails it says why and how
-to fix it; run the same command again and it continues where it stopped.
-
-For the other compilers, after the setup above: `uv run tools/c2build.py setup --c2 13.10` (or `--c2 15.00`),
-then add the same `--c2` option to any tool command. For 17.00, stage an unpacked VS2012 first with
-`uv run tools/c2stage_vs2012.py ROOT`; the x64 back end is a different allocator (NColor), scheduler and frame
-packer, and docs/c2/port-1700.md lists which tools run there. For 9044, docs/c2/port-1300.md says where its headers come from
-(VC6 SP6's Include/Lib) and which tools run. `tools/c2build.py` explains where it looks for each toolchain.
-
-Coding agents: read `AGENTS.md` first (which tool for which symptom, and the rules that avoid wrong answers).
-
-## Quick start
-
-```sh
-# which values became register candidates, their priorities, the order and the registers they got
-uv run tools/c2trace.py regs t.cpp --func MyFunc -- /TP /MT /GS /EHsc /Gy
-# why A outranks B, block by block; the IL of blocks 10-12
-uv run tools/c2trace.py regs t.cpp --func MyFunc --why a,b --blocks 10-12 -- /TP /MT /GS /EHsc /Gy
-# the scratch-register picks (eax/ecx/edx rotation) mapped to listing offsets
-uv run tools/c2trace.py scratch t.cpp --func MyFunc -- /TP /MT /GS /EHsc /Gy
-# the IL at chosen passes
-uv run tools/c2trace.py il t.cpp --func MyFunc --at @GrgIdentifyCandidates@4,@Color@4 -- /TP /MT /GS /EHsc /Gy
-# which register each of your variables should have, read off the original's code
-uv run tools/c2trace.py regmap t.cpp --func MyFunc --asm-vs orig.s --asm-func '?MyFunc@@YAXXZ' -- /TP /MT /GS /EHsc /Gy
-# what-if: which single edits make A get a register before B
-uv run tools/c2trace.py regs t.cpp --func MyFunc --export snap.json -- /TP /MT /GS /EHsc /Gy
-tools/c2rs/target/release/rasim need snap.json --pass 2 'a>b'
-# rank source variants ({{x<|>y}} alternatives) by trace numbers and by aligned diff against the original
-uv run tools/tsweep.py tmpl.cpp --func MyFunc --metric "regdiff" --show "prio('a',2)" \
-    --asm-vs orig.s --asm-func '?MyFunc@@YAXXZ' -- /TP /MT /GS /EHsc /Gy
-# in a function with a C++ EH frame: inline-helper rewrites that fix "a before b" without changing code
-uv run tools/helpersweep.py tu.cpp --func '?MyFunc@@YAXXZ' --want 'a>b' --asm-vs orig.s -- /TP /MT /GS /EHsc /Gy
-```
-
-`orig.s` is the original function's disassembly, one instruction per line: `VA mnemonic operands` (capstone style).
-Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding several flags arrives as one argument.
-
-## The tools
-
-| tool | what it does | doc |
-|---|---|---|
-| `tools/msvc.py` | runs cl/link/lib/dumpbin (on Windows directly; elsewhere under this directory's own wine prefix) | |
-| `tools/c2trace.py` | patched-c2 tracer: hook any c2 function by PDB name or address, log registers/stack/IL | docs/c2/tracer.md |
-| `c2trace.py regs` | register allocation report: candidates, priorities with per-block terms, colouring order, registers | docs/c2/regalloc.md |
-| `c2trace.py scratch` | scratch-register picks with the rotation cursor, mapped to listing offsets | docs/c2/regalloc.md §6 |
-| `c2trace.py il` | IL dump at any pass | docs/c2/il*.md |
-| `c2trace.py regmap` | which register each variable should have, from the original's code (inverse constraints) | tracer.md |
-| `tools/c2rs` (`c2scope`) | the Rust engine: `c2scope rasim` (c2's priority formula and colouring order: `check`, `order`, `blocks`, `need`; also as `rasim`), and the fast paths of symkeys, slots, the schedulers, NColor and the trace reader | tools/c2rs/README.md |
-| `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
-| `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs | docs/c2/ncolor.md |
-| `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |
-| `tools/callform.py` | call census by dispatch form, two listings: missing block vs allocator in one command | docs/c2/callform.md |
-| `tools/tsweep.py` | variant sweep scored by trace numbers and aligned register diff | tracer.md |
-| `tools/helpersweep.py` | finds inline-helper rewrites that fix a colouring order without code change | tracer.md, frontend.md |
-| `tools/c2inline.py` | why cl 13.10 inlined a call or not, per call site: the callee's size, the cost terms, its loop share, the block weight and the deciding test | docs/c2/inline.md rule 3 |
-| `tools/rwsweep.py` | general search over mechanical source rewrites (identity helpers, aliases, dead uses, swaps): which ones move registers without changing code | tracer.md |
-| `tools/c2sched.py` | the instruction scheduler's decisions and a model check | docs/c2/sched.md |
-| `tools/ccache.py` | content cache behind every traced compile (`stats`, `clear`; `CCACHE=0` bypasses it) | tracer.md |
-| `tools/c2force.py` | forces c2's choices (registers, eax/ecx/edx picks, stack slots, issue order; x64 registers and stack slots) from a directive file, each one checked by c2's own legality test, and derives them from the original: is the source right and only the choices different? A forced build is an *equivalent*, never a match | docs/c2/c2force.md, AGENTS.md |
-| `tools/slotwant.py` | frame-colouring inverse: a wanted slot layout (`with:A,B`, `frame=N`, ...) -> source edits (scope, share, array size), each verified by a traced compile | docs/c2/slotwant.md |
-| `tools/il2c_lift.py lift` | lift one function of a retail x86 binary to C++ that cl should compile back to its bytes (`--partial` drafts, `--outline` per block) | docs/c2/lift2il.md |
-| `tools/l2c_search.py` | a lifted function that compiles close but not exact: compiles every semantics-keeping rewrite (statement swaps, operand order, declarations, signedness, symbol-key aliases) and keeps the closest | docs/c2/lift2il.md |
-| `tools/lift2il64.py` | the same for x64 (MSVC 2012 / cl 17.00): `il`, `unit`, `check` (compile with `C2_CL64` and compare), `bench`; `tidy64.py` / `tidycheck64.py` make the result readable | docs/c2/lift2il64.md |
-| `tools/x64check.py` | compile one C++ function with an x64 cl and compare it with the executable, byte by byte and relocation by relocation | docs/c2/lift2il64.md |
-| `tools/x360img.py` | Xbox 360 game files to PE images (STFS packages, disc images, XEX2) and which XDK / compiler build made a game | docs/c2/port-x360.md |
-| `tools/x360check.py` | compile one function with the Xbox 360 cl and compare it with a game image, word by word and relocation by relocation | docs/c2/port-x360.md |
-
-Worked example: `docs/c2/frontend.md`, "Applied to 0x008e7d40", is the full story of a Fallout 3 function that
-went from 98 differing instructions to byte-exact, and `helpersweep` finds that match automatically in 11 compiles.
-
-## The Rust engine (`c2scope`)
-
-The models that searches run thousands of times are also written in Rust, in one Cargo workspace (`tools/c2rs`) that
-builds one program, `c2scope`, with a subcommand per model: `rasim` (register allocation), `symkeys` (symbol keys and
-the commutative operand sorts: `keys`, `whatif`, `levers`, `compare`), `slots` (the stack-frame packer), `sched` and
-`sched17` (the schedulers), `ncolsim` (the x64 allocator NColor), `trace` (reading the tracer's logs) and `metrics`
-(the edit distances x64 comparisons use). Setup builds it; to rebuild after an update:
-
-```sh
 cargo build --release --manifest-path tools/c2rs/Cargo.toml
 ```
 
-You rarely call it directly: `symkeys.py`, `c2slots.py`, `slotwant.py`, `c2sched.py`, `c2sched17.py`, `schedwant.py`,
-`ncolsim.py`, `c2trace.py` and `x64metrics.py` use it when it is built and fall back to their own Python code when it
-is not (or with `C2SCOPE_PY=1`); the output is the same either way, which the tests check case by case
-(`tests/*_rs_diff.py`). What it changes is speed, mostly in searches: `symkeys whatif --batch` 25-34x faster,
-`levers` 15-65x (a 58-minute search takes 53 s), `schedwant --depth 2` up to 37x, reading a large trace about 4x.
-tools/c2rs/README.md lists what each crate covers.
+See `AGENTS.md` and `docs/c2/` for full upstream tool documentation.
 
-## Lift a function from a binary
+---
 
-`lift2il` reads a function's machine code from a 32-bit PE built by MSVC 7.1 / 8 / 9 (c2 13.10, 14.00, 15.00)
-and writes C++ for it; compile that at the binary's flags and it should give the same bytes back.
+## Made Here vs. c2scope
 
-```
-uv run python tools/il2c_lift.py lift game.exe 4d5940 --size 54 --c2 13.10.3052 > FUN_004d5940.cpp
-uv run python tools/il2c_lift.py lift game.exe 448eb0 --size 11648 --c2 13.10.3052 --partial   # a draft of a big one
-uv run python tools/il2c_lift.py lift game.exe 531800 --size 3277 --c2 13.10.3052 --outline    # its shape per block
-```
+| Part | Where it comes from |
+|---|---|
+| Compiler hooking, `c2builds/*.json`, trace formats, `symkeys` / `rasim` / `ncolsim` / `slots` / `sched` Rust crates (`tools/c2rs/`), Python tools, and `docs/c2/` | Upstream **[NoahBPeterson/c2scope](https://github.com/NoahBPeterson/c2scope)** (MIT) |
+| Standalone Rust `f4pred` binary (`predictor/`: `conv.rs`, `predict.rs`, `c2route.rs`, `diagnose.rs`, `sym_export.rs`, `trim.rs`) | This fork (**DovaSinS/c2scope-predictor**) |
+| `.pk` model conversion, select (`is_float`/`is_tree`) & SSE/integer alignment, local-anchor search filtering, `route`, `regwhy` caching/`--light` mode, and `file:line (+Lrel)` diagnostics | This fork (**DovaSinS/c2scope-predictor**) |
+| MSVC 17.00 x64 notes ([docs/msvc17-findings.md](docs/msvc17-findings.md)) | This fork, building on `c2scope`'s docs |
 
-The output is a matching draft, not readable source: names are addresses (`FUN_<va>`, `g_<va>`), types are what the
-instructions show (int, float, double, pointers as char*), and the control flow is what cl's code implies. Hit rate
-on three games' functions (lbench, a fixed sample of 300-400 functions per game): 30% of
-Fallout 3's, 22% of Mount & Blade's and 23% of Spore's recompile byte-identical (the largest so far: 5,237 bytes,
-1,778 instructions with 312 branches), most of them under 256 bytes; many
-more lift and compile but differ in register allocation, scheduling or frame layout, which the tools above explain.
-What it does and does not lift: docs/c2/lift2il.md. For a lift that compiles close but not byte-identical,
-`l2c_search.py` tries the rewrites that steer cl without changing what the code does (statement order, operand
-order, declarations, reference aliases) and keeps the closest; it needs a corpus file describing the binary
-(`corpus.py`, format in its docstring).
+---
 
-For x64, `lift2il64.py` does the same for code built by Visual Studio 2012 (cl 17.00). It writes the C++, then
-compiles it and checks it against the executable in one step:
+## Credits and License
 
-```
-export C2_CL64="wine /path/to/VC/bin/x86_amd64/cl.exe"      # Windows: C2_CL64=C:/path/to/VC/bin/x86_amd64/cl.exe
-uv run python tools/lift2il64.py check 1401234560 --binary game.exe --flags /O2,/GS-
-```
+> [!NOTE]
+> **Accessibility & AI workflow:** I have major reading and writing disabilities, so AI tools help write the code, notes, and documentation here, and most text is read back to me via text-to-speech.
 
-On 1,000 functions of a retail x64 game, 51% recompile byte-identical: 82% of the ones up to 32 bytes and 14% of
-those between 129 and 256 bytes. docs/c2/lift2il64.md has the details.
-
-## Xbox 360 (PowerPC): setting up the XDK 9328 compiler
-
-The tracer also runs inside the Xbox 360 cross compiler of XDK 2.0.9328 (cl 15.00.8153, the VS2008 compiler with a
-PowerPC back end; build `xbox360`). Extract the XDK installer (`7z x XDKSetupXenon9328.exe`, nothing is run), then:
-
-```
-uv run python tools/x360img.py stage /path/to/XDK work/xdk-stage            # bin, include, lib of the XDK
-uv run python tools/c2build.py setup --c2 xbox360 --from work/xdk-stage
-C2_BUILD=xbox360 uv run python tools/c2trace.py regs f.cpp --func F -- /O2   # also: il, c2sched.py, rasim check
-```
-
-`il` (every pass, PowerPC opcode and register names), `regs` and `rasim check` (the allocator's priorities and
-colouring order, 0 mismatches on 14 zlib functions), `c2sched.py` (Xenon's dual-issue list scheduler) and
-`symkeys.py` (every symbol key replayed; the commutative operand sorts) work;
-docs/c2/port-x360.md has what was measured and what is not ported. For a game:
-
-```
-uv run python tools/x360img.py info default.xex          # which XDK and compiler build made it (Rich header)
-uv run python tools/x360img.py pe default.xex game.pe    # the PE image inside a decrypted XEX (also: stfs, iso)
-uv run python tools/x360check.py game.pe 82123450 16 f.cpp   # one function, word by word with relocations
-```
-
-A game matches this compiler only if `info` reports build 8153 (Left 4 Dead 2 does; Xbox Live Indie Games are .NET).
-
-## License
-
-MIT (see LICENSE). The documentation describes the behaviour of Microsoft's compiler as observed through the
-tools; names and addresses of c2 functions come from Microsoft's public symbols.
+- **Upstream:** built on **[NoahBPeterson/c2scope](https://github.com/NoahBPeterson/c2scope)** (MIT License) by the `vs2005-cpp` contributors. None of this would exist without it.
+- **Maintainer:** [DovaSinS](https://github.com/DovaSinS) ([c2scope-predictor](https://github.com/DovaSinS/c2scope-predictor)).
+- **AI assistance:** built with AI assistance across v1 (`conv.cpp` / `predict.cpp`) and the v2 Rust rewrite (`f4pred`):
+  - **Claude Fable 5.2 (max effort)** did most of the v1 findings, analysis, and code, and reviewed the repo for licensing before publication.
+  - **Claude Opus 5.5 (high effort)** handled v1 testing, the 2026-11-30 SSE reader, protected-flag, SSE write-back, memory-load address, and final-IL linking updates (`docs/msvc17-findings.md` §4).
+  - **Gemini 4 Neon (high effort)** contributed C++ rewrites, README updates, and the v2 Rust `f4pred` updates (select stream/tree alignment, `--local-only` global anchor filtering, `regwhy` `.ncol.txt` caching and `--light`/`--deep` modes, unified `--full`, `route`, and `file:line` source mapping).
+- **Found something wrong?** Please open an issue in the [Issues tab](https://github.com/DovaSinS/c2scope-predictor/issues) with the exact file, line, or function name and what you observed.
+- **License:** MIT (`Copyright (c) 2026 DovaSin` alongside `Copyright (c) 2026 the vs2005-cpp contributors (NoahBPeterson/c2scope)` in [LICENSE](LICENSE)). The documentation describes the behaviour of Microsoft's compiler as observed through the tools; names and addresses of `c2` functions come from Microsoft's public symbols.

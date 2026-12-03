@@ -259,10 +259,11 @@ def main(argv):
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
     if a.src.endswith(".json"):       # an export: no compile
-        if not a.predict and rust_engine():
+        if rust_engine():
             sys.stdout.flush()
             import subprocess
-            rc = subprocess.call([RUST_BIN, "sched17", "check", a.src])
+            cmd = [RUST_BIN, "sched17", "predict" if a.predict else "check", a.src]
+            rc = subprocess.call(cmd)
             if rc != 3:               # 3: the export lacks the decoder / Atom classes (computed here from c2.dll)
                 return rc
         fns = load_export(a.src)
@@ -282,6 +283,14 @@ def main(argv):
     if a.raw:
         sys.stdout.write(text)
         return 0
+    if not a.export and rust_engine():
+        sys.stdout.flush()
+        import subprocess
+        sub = "predict" if a.predict else ("check" if a.check else "report")
+        cmd = [RUST_BIN, "sched17", sub, "-"] + (["--ready"] if a.ready and sub == "report" else [])
+        r = subprocess.run(cmd, input=text, text=True)
+        if r.returncode != 3:
+            return r.returncode
     if a.export:
         import json
         fns = parse(text)

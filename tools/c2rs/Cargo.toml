@@ -2,8 +2,8 @@
 # `cargo build --release` here builds target/release/c2scope, the `rasim` alias and the Python extension.
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
-default-members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
+members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/merges", "crates/loadcse", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/icount"]
+default-members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/merges", "crates/loadcse", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/icount"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,9 @@ trace = { path = "crates/trace" }
 ncolsim = { path = "crates/ncolsim" }
 slots = { path = "crates/slots" }
 sched = { path = "crates/sched" }
+merges = { path = "crates/merges" }
+loadcse = { path = "crates/loadcse" }
+icount = { path = "crates/icount" }
 
 [profile.release]
 opt-level = 3

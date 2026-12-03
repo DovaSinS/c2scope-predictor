@@ -221,6 +221,16 @@ def lookup(effect, db=None, top=5):
     return [(c, h, seen[c]) for c, h in hits.most_common(top)]
 
 
+RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + (
+    ".exe" if os.name == "nt" else "")
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="feshape.py", usage=__doc__)
     ap.add_argument("src")
@@ -228,6 +238,43 @@ def main(argv):
     ap.add_argument("--stage", default="reader", choices=list(dict.fromkeys(s for s, _ in STAGES)))
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
+    rbin = rust_engine()
+    if rbin is not None:
+        import json, shutil, subprocess, tempfile
+        from image import Image
+        img = Image("c2")
+        import icount
+        got = dict((n, va) for n, va, _ in icount.resolve(img, [p for _, ps in STAGES for p in ps]))
+        texts, names = [], []
+        for st, ps in STAGES:
+            p = next((p for p in ps if p in got), None)
+            va = got.get(p) if p is not None else None
+            if va is None:
+                row = c2trace.c2build.get("functions", {}).get(next((p for p in ps if p in _FE.values()), ""))
+                if row:
+                    va = img.base + int(row[0], 16)
+            if va is not None and va not in [v for _s, v in names]:
+                import c2il
+                texts.append("%x%s" % (va, front_spec() + x64plus(c2il.SPEC)))
+                names.append((st, va))
+        if not texts:
+            raise RuntimeError("no front-end passes on this build")
+        kd = tempfile.mkdtemp(prefix="feshape_rs_")
+        try:
+            _img, hk, _rc, _out, log = c2trace.run_trace(a.src, texts, cl, keep=kd, quiet=True, func=a.func)
+            log_path = os.path.join(kd, "c2trace.log")
+            if not os.path.exists(log_path):
+                with open(log_path, "w") as fp:
+                    fp.write(log)
+            hooks_path = os.path.join(kd, "fe_hooks.json")
+            by_va = {va: st for st, va in names}
+            with open(hooks_path, "w") as fp:
+                json.dump([{"name": h["name"], "stage": by_va.get(h["va"], "")} for h in hk], fp)
+            cmd = [rbin, "feshape", "--log", log_path, "--hooks", hooks_path, "--func", a.func,
+                   "--stage", a.stage, "--c2", c2trace.c2build.name()]
+            return subprocess.run(cmd).returncode
+        finally:
+            shutil.rmtree(kd, ignore_errors=True)
     d = collect(a.src, a.func, cl)
     for s, n in sorted(d.get(a.stage, {}).items(), key=lambda kv: (-kv[1], kv[0])):
         print("%4d  %s" % (n, s))

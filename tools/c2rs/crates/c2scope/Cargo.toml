@@ -21,3 +21,6 @@ trace.workspace = true
 ncolsim.workspace = true
 slots.workspace = true
 sched.workspace = true
+merges.workspace = true
+loadcse.workspace = true
+icount.workspace = true

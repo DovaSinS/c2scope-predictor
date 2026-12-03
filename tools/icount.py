@@ -1590,6 +1590,21 @@ def fp_hints(an, cl):
             % (ours[0] + ("fewer" if len(ours) > 1 else "no", "s" if len(ours) > 1 else ""))]
 
 
+RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + (
+    ".exe" if os.name == "nt" else "")
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    um = sys.modules.get("unitcompose")
+    if um is not None and getattr(um, "ACTIVE", None):
+        return None
+    if c2build.get("arch") != "x64":
+        return None
+    return RUST_BIN
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="icount.py", usage=__doc__)
     ap.add_argument("src")
@@ -1612,6 +1627,87 @@ def main(argv=None):
         a.orig = "listing:" + a.vs_func
     if a.allow_local:
         ALLOW_LOCAL.append(1)
+    rbin = rust_engine()
+    if rbin is not None:
+        import shutil, subprocess, tempfile
+        from image import Image
+        img = Image("c2")
+        names = PIPE + (FINE if a.fine else [])
+        passes = resolve(img, names)
+        if c2build.get("arch") == "x64":
+            passes = resolve_x64(img, passes)
+        spec = il_spec()
+        mtexts = []
+        if c2build.name() in c2merges.BUILDS:
+            mh = dict(c2merges.BUILDS[c2build.name()])
+            mh["once"] = mh["once"] + spec
+            enc = next((va for n, va, _ in passes if n == "Encode"), None)
+            mh["final"] = ("%x" % enc + spec) if enc else c2merges.hooks_for(c2build.name())[c2merges.KEYS.index("final")]
+            mtexts = [mh[k] for k in c2merges.KEYS]
+            taken = set()
+            for t in mtexts:
+                h = c2trace.parse_hook(img, t)
+                taken.add(h["va"])
+            passes = [p_ for p_ in passes if p_[1] not in taken]
+        texts = mtexts + ["%x%s" % (va, spec) for _, va, _ in passes]
+        os.environ["C2TRACE_ILPAS"] = "1"
+        real = c2trace.run_remote
+
+        def guarded(args, cfg, log):
+            r = real(args, cfg, log)
+            if r is None and not ALLOW_LOCAL and c2trace.remote_configured():
+                sys.exit("icount: the compile server did not take this compile (C2TRACE_REMOTE_DEBUG=1 says why); "
+                         "not compiling under wine (--allow-local does)")
+            return r
+        c2trace.run_remote = guarded
+        if a.keep:
+            kd = a.keep
+            cleanup_kd = False
+        else:
+            base = os.path.join(c2trace.ROOT, "work", "icount", "k")
+            os.makedirs(base, exist_ok=True)
+            kd = tempfile.mkdtemp(prefix=tsweep.out_name(a.src) + "-", dir=base)
+            cleanup_kd = True
+        try:
+            _img, hk, rc, out, log = c2trace.run_trace(a.src, texts, cl, keep=kd, quiet=True, func=a.func)
+        finally:
+            c2trace.run_remote = real
+        if rc:
+            sys.stdout.write(out)
+        try:
+            log_path = os.path.join(kd, "c2trace.log")
+            if not os.path.exists(log_path):
+                with open(log_path, "w") as fp:
+                    fp.write(log)
+            nm = len(mtexts)
+            snap_ids = set(range(nm, len(hk)))
+            if nm:
+                snap_ids |= {c2merges.KEYS.index("once"), c2merges.KEYS.index("final")}
+            hooks_path = os.path.join(kd, "icount_hooks.json")
+            with open(hooks_path, "w") as fp:
+                json.dump({
+                    "hooks": [{"name": h["name"], "va": h["va"], "snap": k in snap_ids} for k, h in enumerate(hk)],
+                    "passes": [{"short": n, "va": va} for n, va, _ in passes],
+                    "nm": nm,
+                }, fp)
+            stem = os.path.splitext(os.path.basename(a.src))[0]
+            asm_path = os.path.join(kd, stem + ".asm")
+            cmd = [rbin, "icount", "--log", log_path, "--hooks", hooks_path, "--asm", asm_path,
+                   "--orig", a.orig, "--func", a.func, "--src", a.src, "--c2", c2build.name()]
+            if a.asm_func:
+                cmd.extend(["--asm-func", a.asm_func])
+            if a.show_il:
+                cmd.append("--show-il")
+            if a.show_passes:
+                cmd.append("--show-passes")
+            if a.json:
+                cmd.extend(["--json", a.json])
+            for fl in cl:
+                cmd.extend(["--cl-flag", fl])
+            return subprocess.run(cmd).returncode
+        finally:
+            if cleanup_kd:
+                shutil.rmtree(kd, ignore_errors=True)
     passes, snaps, asm, rc, out, merges = run(a.src, a.func, cl, a.fine, a.keep)
     if rc:
         sys.stdout.write(out)

@@ -9,6 +9,7 @@
 //! c2slots.py and slotwant.py run these when tools/c2rs/target/release/c2scope exists (C2SCOPE_PY=1 keeps their
 //! Python code); tests/slots_rs_diff.py diffs the two.
 
+pub mod framefields;
 pub mod model;
 pub mod want;
 
@@ -31,7 +32,7 @@ pub fn what(s: &Snap, edits: &[String], out: &mut dyn Write) -> Result<(), Err> 
     let (res, ed) = run_edits(s, edits)?;
     let mut s2 = s.clone();
     for (i, nm) in &ed.added {
-        s2.listing.insert(*i, ListEntry { lname: Some(nm.clone()), line: serde_json::Value::Null, nonempty: true });
+        s2.listing.insert(*i, ListEntry { lname: Some(nm.clone()), loff: None, line: serde_json::Value::Null, nonempty: true });
     }
     let keys: BTreeSet<i64> = base.offs.keys().chain(res.offs.keys()).cloned().collect();
     let moved: Vec<(i64, Option<i64>, Option<i64>)> = keys.into_iter().map(|i| (i, base.off(i), res.off(i)))
@@ -200,6 +201,18 @@ pub fn run(args: Vec<String>) -> i32 {
                 Err(e) => fail(e),
             }
         }
+        "orig" if args.len() >= 2 => match framefields::run_orig_cmd(&args[1..], &mut out) {
+            Ok(()) => 0,
+            Err(e) => fail(e),
+        },
+        "origmap" if args.len() >= 2 => match framefields::run_origmap_cmd(&args[1..], &mut out) {
+            Ok(()) => 0,
+            Err(e) => fail(e),
+        },
+        "framefields" if args.len() >= 2 => match framefields::run_framefields_cmd(&args[1..], &mut out) {
+            Ok(()) => 0,
+            Err(e) => fail(e),
+        },
         _ => usage(),
     };
     let _ = out.flush();

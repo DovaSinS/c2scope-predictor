@@ -11,6 +11,7 @@
 pub mod cmd;
 pub mod pyjson;
 pub mod regs;
+pub mod runner;
 
 pub use cmd::run;
 

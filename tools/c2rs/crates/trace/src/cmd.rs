@@ -51,6 +51,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
     match argv[0].as_str() {
         "regs" => regs_cmd(&argv[1..]),
+        "run" => crate::runner::run_cmd(&argv[1..]),
         c => usage(&format!("unknown command {:?}", c)),
     }
 }

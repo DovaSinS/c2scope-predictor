@@ -1,13 +1,14 @@
 //! ncolsim: tools/ncolsim.py's model of NColor, the x64 register allocator of cl 17.00 (docs/c2/ncolor.md), in Rust.
 //!
-//! `c2scope ncolsim prio|replay|sim|ilin EXPORT.json.. [--show N] [--walk K1,K2]`: the same arguments and output as
-//! ncolsim.py (tests/ncolsim_rs_diff.py diffs them); ncolsim.py runs this binary for those four commands when it is
-//! built (C2SCOPE_PY=1 keeps the Python code). The other commands (whatif and the il* family) are Python only.
+//! `c2scope ncolsim prio|replay|sim|ilin|whatif|why EXPORT.json.. [--show N] [--walk K1,K2]`: the same arguments and output as
+//! ncolsim.py (tests/ncolsim_rs_diff.py diffs them); ncolsim.py runs this binary for those commands when it is
+//! built (C2SCOPE_PY=1 keeps the Python code).
 
 pub mod data;
 pub mod il;
 pub mod model;
 pub mod py;
+pub mod why;
 
 use std::io::Write;
 
@@ -17,8 +18,8 @@ pub fn die(msg: &str) -> ! {
     std::process::exit(1)
 }
 
-const USAGE: &str = "usage: c2scope ncolsim prio|replay|sim|ilin EXPORT.json [EXPORT.json ..] [--show N] [--walk K1,K2]
-(tools/ncolsim.py's commands of those names; the others are Python only)";
+const USAGE: &str = "usage: c2scope ncolsim prio|replay|sim|ilin|whatif|why EXPORT.json [EXPORT.json ..] [--func F] [--show N] [--walk K1,K2]
+(tools/ncolsim.py's commands of those names)";
 
 pub fn run(argv: Vec<String>) -> i32 {
     let mut argv = argv;
@@ -40,6 +41,54 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
     model::set_walk(walk);
     let cmd = argv[0].clone();
+    if cmd == "why" {
+        let Some(i) = argv.iter().position(|a| a == "--func") else {
+            die("ValueError: '--func' is not in list");
+        };
+        let func = argv.get(i + 1).cloned().unwrap_or_else(|| die("IndexError: --func needs a value"));
+        let mut rest: Vec<String> = Vec::new();
+        rest.extend_from_slice(&argv[1..i]);
+        if i + 2 < argv.len() {
+            rest.extend_from_slice(&argv[i + 2..]);
+        }
+        let paths: Vec<String> = rest.iter().filter(|x| x.ends_with(".json")).cloned().collect();
+        let args: Vec<String> = rest.iter().filter(|x| !x.ends_with(".json")).cloned().collect();
+        if args.is_empty() {
+            die("IndexError: list index out of range");
+        }
+        let name = args[0].clone();
+        let want_reg = if args.len() > 1 && !args[1].contains(':') {
+            Some(model::alias(&args[1]).unwrap_or(&args[1]).to_string())
+        } else {
+            None
+        };
+        let edits: Vec<String> = args[1..].iter().filter(|x| x.contains(':')).cloned().collect();
+        let fns = data::load(&paths);
+        let mut out = String::new();
+        let rc = why::cmd_why(&fns, &func, &name, want_reg.as_deref(), &edits, &mut out);
+        print!("{}", out);
+        let _ = std::io::stdout().flush();
+        return rc;
+    }
+    if cmd == "whatif" {
+        let Some(i) = argv.iter().position(|a| a == "--func") else {
+            die("ValueError: '--func' is not in list");
+        };
+        let func = argv.get(i + 1).cloned().unwrap_or_else(|| die("IndexError: --func needs a value"));
+        let mut rest: Vec<String> = Vec::new();
+        rest.extend_from_slice(&argv[1..i]);
+        if i + 2 < argv.len() {
+            rest.extend_from_slice(&argv[i + 2..]);
+        }
+        let paths: Vec<String> = rest.iter().filter(|x| x.ends_with(".json")).cloned().collect();
+        let edits: Vec<String> = rest.iter().filter(|x| !x.ends_with(".json")).cloned().collect();
+        let fns = data::load(&paths);
+        let mut out = String::new();
+        let rc = why::cmd_whatif(&fns, &func, &edits, &mut out);
+        print!("{}", out);
+        let _ = std::io::stdout().flush();
+        return rc;
+    }
     if !matches!(cmd.as_str(), "prio" | "replay" | "sim" | "ilin") {
         eprintln!("c2scope ncolsim: {:?} is not ported (ncolsim.py runs it)\n{}", cmd, USAGE);
         return 2;

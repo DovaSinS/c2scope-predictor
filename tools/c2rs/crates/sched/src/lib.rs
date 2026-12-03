@@ -14,8 +14,10 @@
 //! Python code); tests/sched_rs_diff.py diffs the two.
 
 pub mod c2sched;
+pub mod sched17_dag;
 pub mod sim17;
 pub mod want;
+pub mod want17;
 pub mod x86;
 
 use serde_json::Value;
@@ -77,17 +79,124 @@ fn usage() -> i32 {
 
 /// `c2scope sched17 ...`
 pub fn run17(args: Vec<String>) -> i32 {
-    if args.len() < 2 || args[0] != "check" {
+    if args.len() < 2 {
         return usage();
     }
-    let v = c2core::read_json(&args[1]);
-    match check17(&v["functions"], 10) {
-        Some(t) => {
-            print!("{}", t);
+    let cmd = args[0].as_str();
+    let src = &args[1];
+    let mut func = String::new();
+    let mut show_ready = false;
+    let mut k = 2usize;
+    while k < args.len() {
+        match args[k].as_str() {
+            "--func" => {
+                func = args.get(k + 1).cloned().unwrap_or_default();
+                k += 1;
+            }
+            "--ready" => show_ready = true,
+            _ => {}
+        }
+        k += 1;
+    }
+
+    let load_fns = |path: &str| -> Result<Vec<sched17_dag::Fn17>, String> {
+        let mut fns = if path.ends_with(".json") {
+            let v = c2core::read_json(path);
+            sched17_dag::from_export_json(&v)
+        } else {
+            let raw = if path == "-" {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+                buf
+            } else {
+                std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?
+            };
+            let txt = String::from_utf8_lossy(&raw);
+            sched17_dag::parse(&txt)
+        };
+        if !func.is_empty() {
+            fns.retain(|f| c2core::func_match(&func, &f.func));
+        }
+        Ok(fns)
+    };
+
+    match cmd {
+        "check" => {
+            if src.ends_with(".json") {
+                let v = c2core::read_json(src);
+                if let Some(t) = check17(&v["functions"], 10) {
+                    print!("{}", t);
+                    return 0;
+                }
+            }
+            let mut fns = match load_fns(src) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("c2scope sched17: {}", e);
+                    return 1;
+                }
+            };
+            if sched17_dag::fill_tables(&mut fns).is_err() {
+                return 3;
+            }
+            let mut n = 0usize;
+            let mut ok = 0usize;
+            let mut bad = Vec::new();
+            for f in &fns {
+                for (k, r) in f.regions.iter().enumerate() {
+                    let sel: Vec<Sel> = r.sel.iter().map(|s| s.to_sim_sel()).collect();
+                    if sel.len() < 2 {
+                        continue;
+                    }
+                    let Some(sim) = sim17::simulate(&sel, 3, false, false, &f.model) else {
+                        continue;
+                    };
+                    let tr: Vec<i64> = sel.iter().map(|s| s.lex).collect();
+                    n += 1;
+                    if sim == tr {
+                        ok += 1;
+                    } else {
+                        bad.push((f.func.clone(), k, tr, sim));
+                    }
+                }
+            }
+            println!("sched: {} of {} regions issued in the model's order", ok, n);
+            for (f, k, tr, sim) in bad.iter().take(10) {
+                println!("  {} region {}\n    traced {}\n    model  {}", f, k, pylist(tr), pylist(sim));
+            }
             0
         }
-        None => 3, // silent: c2sched17.py runs its own code
-
+        "predict" => {
+            let fns = match load_fns(src) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("c2scope sched17: {}", e);
+                    return 1;
+                }
+            };
+            match sched17_dag::predict_report(&fns, 8) {
+                Ok(s) => {
+                    print!("{}", s);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("c2scope sched17 predict: {}", e);
+                    1
+                }
+            }
+        }
+        "report" => {
+            let fns = match load_fns(src) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("c2scope sched17: {}", e);
+                    return 1;
+                }
+            };
+            print!("{}", sched17_dag::report(&fns, show_ready));
+            0
+        }
+        _ => usage(),
     }
 }
 
@@ -167,10 +276,67 @@ fn py_repr(s: &str) -> String {
     o
 }
 
+fn run_want17_cli(args: &[String]) -> i32 {
+    let mut wargs = want17::Want17Args {
+        log_path: String::new(),
+        asm_path: None,
+        func: String::new(),
+        asm_func: None,
+        orig_path: None,
+        want_asm_path: None,
+        region: None,
+        want_lex: None,
+        depth: 2,
+        top: 12,
+        edges: false,
+        encode_hk: 9,
+    };
+    let mut k = 0usize;
+    while k < args.len() {
+        match args[k].as_str() {
+            "--log" => { wargs.log_path = args.get(k + 1).cloned().unwrap_or_default(); k += 1; }
+            "--asm" => { wargs.asm_path = args.get(k + 1).cloned(); k += 1; }
+            "--func" => { wargs.func = args.get(k + 1).cloned().unwrap_or_default(); k += 1; }
+            "--asm-func" => { wargs.asm_func = args.get(k + 1).cloned(); k += 1; }
+            "--orig" => { wargs.orig_path = args.get(k + 1).cloned(); k += 1; }
+            "--want-asm" => { wargs.want_asm_path = args.get(k + 1).cloned(); k += 1; }
+            "--region" => { wargs.region = args.get(k + 1).and_then(|s| s.parse().ok()); k += 1; }
+            "--want-lex" => { wargs.want_lex = args.get(k + 1).cloned(); k += 1; }
+            "--depth" => { wargs.depth = args.get(k + 1).and_then(|s| s.parse().ok()).unwrap_or(2); k += 1; }
+            "--top" => { wargs.top = args.get(k + 1).and_then(|s| s.parse().ok()).unwrap_or(12); k += 1; }
+            "--encode-hk" => { wargs.encode_hk = args.get(k + 1).and_then(|s| s.parse().ok()).unwrap_or(9); k += 1; }
+            "--edges" => wargs.edges = true,
+            a => {
+                eprintln!("c2scope sched want17: unknown arg {:?}", a);
+                return 2;
+            }
+        }
+        k += 1;
+    }
+    let mut out = String::new();
+    match want17::run_want17(&wargs, &mut out) {
+        Ok(rc) => {
+            let so = std::io::stdout();
+            let mut so = so.lock();
+            let _ = so.write_all(out.as_bytes());
+            let _ = so.flush();
+            rc
+        }
+        Err(msg) => {
+            let _ = std::io::stdout().flush();
+            eprintln!("{}", msg);
+            1
+        }
+    }
+}
+
 /// `c2scope sched ...`
 pub fn run(args: Vec<String>) -> i32 {
     if args.len() >= 2 && args[0] == "log" {
         return run_log(&args[1..]);
+    }
+    if args.len() >= 2 && args[0] == "want17" {
+        return run_want17_cli(&args[1..]);
     }
     if args.len() < 2 || args[0] != "want" {
         return usage();

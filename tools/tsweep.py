@@ -778,7 +778,7 @@ def posdiff(ours, orig):
 
 
 class Ctx:
-    def __init__(self, src, func, cl, need_regs, need_scratch, orig, asm_func, work):
+    def __init__(self, src, func, cl, need_regs, need_scratch, orig, asm_func, work, need_ncol=False):
         self.func = func
         self.regs = self.picks = None
         self.ns = {}
@@ -805,9 +805,72 @@ class Ctx:
                 self.ns["rdiff"] = rdiff(ours, orig)
                 self.ns["posdiff"] = posdiff(ours, orig)
             self.lst = listing_offsets(asm, asm_func) if asm_func else {}
+        if need_ncol:
+            import c2ncol, c2build
+            hk = list(c2ncol.hooks())
+            hk[c2ncol.CAND] += "," + ",".join(c2ncol.why_specs())
+            hk.append(c2build.hooks("ncol_state", None) % dict(nblk=c2ncol.NBLK, ntup=c2ncol.NTUP, ninfo=13 * c2ncol.NBLK))
+            hk.append(c2build.hooks("ncol_fn", None))
+            hk.append(c2build.hooks("ncol_pref", None))
+            _, _, rc, out, log = c2trace.run_trace(src, hk, cl, keep=os.path.join(work, "n"), quiet=True, func=func)
+            cands, _, state = c2ncol.parse(log)
+            if not cands or not state:
+                raise RuntimeError("no NColor events (compile error?): " + out[-300:])
+            stem = os.path.splitext(os.path.basename(src))[0]
+            asm = os.path.join(work, "n", stem + ".asm")
+            asm_txt = open(asm, errors="replace").read()
+            pi, pj = c2trace.listing_proc(asm_txt, asm_func or func)
+            proc_txt = asm_txt[pi:pj]
+            live_fn = lambda b: state["live"][b] if 0 <= b < len(state["live"]) else 999
+            blk_fn = lambda t: state["blk"][t] if 0 <= t < len(state["blk"]) else None
+            hb = [c for c in cands if c["name"] == "hitBody$1"]
+            qb = [c for c in cands if c["name"] == "queryBody$1"]
+            filt, unfilt = [], []
+            for h in hb:
+                b0 = blk_fn(h["first"])
+                if b0 is None:
+                    continue
+                qs = [q for q in qb if blk_fn(q["first"]) == b0]
+                if len(qs) != 1:
+                    continue
+                q = qs[0]
+                hr = h["regions"][0]["reg"] if h["regions"] else "-"
+                qr = q["regions"][0]["reg"] if q["regions"] else "-"
+                item = (b0, hr, qr, h["prio"], q["prio"])
+                if "rcx" in (hr, qr):
+                    unfilt.append(item)
+                else:
+                    filt.append(item)
+            filt.sort(key=lambda x: x[0])
+            unfilt.sort(key=lambda x: x[0])
+            grp_ac = (
+                len(unfilt) == 24
+                and all(unfilt[i][2] == "rcx" for i in (0, 1, 2, 12, 13, 14))
+                and all(unfilt[i][1] == "rcx" for i in (7, 11, 19, 23))
+            )
+            dyn_live4 = (
+                live_fn(filt[0][0]) if filt else 999,
+                live_fn(filt[0][0] + 3) if filt else 999,
+                live_fn(unfilt[0][0]) if unfilt else 999,
+                live_fn(unfilt[3][0]) if len(unfilt) > 3 else 999,
+            )
+            self.ns.update(
+                live=live_fn,
+                maxlive=state["maxlive"],
+                const_spills=sum(1 for c in cands if not c["regions"] and (c["last"] - c["first"]) > 4000),
+                sub_cl=len(re.findall(r"\bsub\s+cl,\s*dl\b", proc_txt, re.I)),
+                sub_cnt=len(re.findall(r"\bsub\s+(?:cl|ecx),", proc_txt, re.I)),
+                add_cnt=len(re.findall(r"\badd\s+e\w+,\s*r8d\b", proc_txt, re.I)),
+                mov32_cnt=len(re.findall(r"\bmov\s+(?:e\w+|r\d+d|cl),\s*(?:32\b|020H\b|0x20\b)", proc_txt, re.I)),
+                filt_hb=sum(1 for x in filt if x[1] == "rdx"),
+                unfilt_hb=sum(1 for x in unfilt if x[1] == "rcx"),
+                grp_ac_ok=1 if grp_ac else 0,
+                live4=(live_fn(12), live_fn(15), live_fn(19), live_fn(70)),
+                dyn_live4=dyn_live4,
+            )
         self.ns.update(prio=self.prio, reg=self.reg, pops=self.pops, cur=self.cur, sreg=self.sreg, rot=self.rot,
                        off=self.off, gone=self.gone, sat=self.sat, ins=self.ins, dst=self.dst, hinge=lambda x, t: max(0, x - t),
-                       max=max, min=min, abs=abs, inf=math.inf)
+                       max=max, min=min, abs=abs, sum=sum, inf=math.inf)
 
     def _rows(self, var):
         return [r for r in self.regs["rows"] if r["name"] == (var[1:] if var.startswith("_") else var)]
@@ -884,7 +947,8 @@ def main():
     a = ap.parse_args(argv)
     a.asm_func = a.asm_func or a.func
     exprs = [a.metric] + a.show
-    need_regs = any(re.search(r"\b(prio|reg|pops)\(", e) for e in exprs)
+    need_ncol = X64 and any(re.search(r"\b(live|maxlive|const_spills|sub_cl|sub_cnt|add_cnt|mov32_cnt|unfilt_hb|filt_hb|grp_ac_ok|live4|dyn_live4)\b", e) for e in exprs)
+    need_regs = (not need_ncol) and any(re.search(r"\b(prio|reg|pops)\(", e) for e in exprs)
     need_scratch = any(re.search(r"\b(cur|sreg|rot|off|gone|sat|ins|dst)\(", e) for e in exprs)
     if re.search(r"\b(bdiff|rdiff|regdiff|posdiff)\b", " ".join(exprs)) and not a.asm_vs:
         sys.exit("bdiff/rdiff/regdiff need --asm-vs (the original's disassembly); give --metric for a trace-only score")
@@ -924,12 +988,12 @@ def main():
         open(p, "w").write(body)
         jobs.append((p, combo, d))
     print("%d spots, %d combinations, %d jobs (traces: %s)" % (len(spots), len(combos), a.jobs,
-          "+".join(n for n, f in (("regs", need_regs), ("scratch", need_scratch or orig)) if f)), flush=True)
+          "+".join(n for n, f in (("ncol", need_ncol), ("regs", need_regs), ("scratch", need_scratch or orig)) if f)), flush=True)
 
     def run(job):
         p, combo, d = job
         try:
-            ctx = Ctx(p, a.func, cl, need_regs, need_scratch, orig, a.asm_func, d)
+            ctx = Ctx(p, a.func, cl, need_regs, need_scratch, orig, a.asm_func, d, need_ncol=need_ncol)
             vals = [eval(e, {"__builtins__": {}}, ctx.ns) for e in exprs]
             return job, vals, None
         except SystemExit as e:

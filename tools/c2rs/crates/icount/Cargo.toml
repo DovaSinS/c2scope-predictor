@@ -1,0 +1,14 @@
+[package]
+name = "icount"
+version.workspace = true
+edition.workspace = true
+description = "icount & feshape: extra/missing instruction attribution and front-end IL shapes (tools/icount.py, tools/feshape.py)"
+
+[dependencies]
+c2core.workspace = true
+loadcse.workspace = true
+merges.workspace = true
+regex.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

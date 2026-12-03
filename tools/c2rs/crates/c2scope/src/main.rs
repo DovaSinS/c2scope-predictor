@@ -10,6 +10,10 @@
 //!   c2scope sched want|log ..  schedwant.py's perturbation replays of one region (x86 / x64), c2sched.py on a kept
 //!                             log (--log: the report, --verify); tools/c2rs/crates/sched
 //!   c2scope sched17 check EXPORT.json   c2sched17.py EXPORT.json: the x64 replay model against the traced order
+//!   c2scope merges [--from] LOG --func SUBSTR [--pairs] [--off HEX,..] [--all]   c2merges.py on a kept log (crates/merges)
+//!   c2scope loadcse [--from] LOG --func SUBSTR [--c2 BUILD] [--all] [--loc RE] [--json OUT]   loadcse.py on a kept log (crates/loadcse)
+//!   c2scope icount --log LOG --hooks HOOKS.json --asm ASM --orig ORIG --func SUBSTR ..   icount.py analysis & report (crates/icount)
+//!   c2scope feshape --log LOG --hooks HOOKS.json --func SUBSTR [--stage reader|inlined]   feshape.py shapes (crates/icount)
 //!   c2scope metrics lev A B   Levenshtein distance of two files' lines (x64metrics.lev; mostly used from Python)
 
 fn usage() -> ! {
@@ -33,6 +37,11 @@ fn main() {
         "slots" => std::process::exit(slots::run(args)),
         "sched" => std::process::exit(sched::run(args)),
         "sched17" => std::process::exit(sched::run17(args)),
+        "merges" => std::process::exit(merges::run(args)),
+        "loadcse" => std::process::exit(loadcse::run(args)),
+        "icount" => std::process::exit(icount::run(args)),
+        "feshape" => std::process::exit(icount::feshape::run(args)),
+        "lift" => std::process::exit(icount::lift::run(args)),
         "-h" | "--help" | "help" => usage(),
         _ => {
             eprintln!("c2scope: unknown command {:?}", cmd);

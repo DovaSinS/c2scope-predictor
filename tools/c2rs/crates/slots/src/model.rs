@@ -134,6 +134,7 @@ impl Elem {
 #[derive(Clone, Debug)]
 pub struct ListEntry {
     pub lname: Option<String>,
+    pub loff: Option<i64>,
     pub line: Value,
     pub nonempty: bool,
 }
@@ -141,6 +142,7 @@ pub struct ListEntry {
 /// A c2slots snapshot (c2slots.load): elements in their JSON order, LiveOnDef lists, the listing names, `fn`.
 #[derive(Clone, Debug)]
 pub struct Snap {
+    pub func_name: String,
     pub order: Vec<i64>,
     pub elems: HashMap<i64, Elem>,
     pub lod: HashMap<i64, Vec<i64>>,
@@ -179,6 +181,7 @@ impl Snap {
     pub fn from_value_ordered(s: &Value, order: Option<Vec<i64>>) -> Snap {
         let order = order.or_else(|| s.get("_order").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()));
         let mut sn = Snap {
+            func_name: s.get("func").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             order: vec![],
             elems: HashMap::new(),
             lod: HashMap::new(),
@@ -206,6 +209,7 @@ impl Snap {
                 if let Ok(i) = k.parse::<i64>() {
                     sn.listing.insert(i, ListEntry {
                         lname: x.get("lname").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        loff: int(x.get("loff")),
                         line: x.get("line").cloned().unwrap_or(Value::Null),
                         nonempty: x.as_object().map(|o| !o.is_empty()).unwrap_or(false),
                     });

@@ -3148,9 +3148,27 @@ def install():
         src = os.path.join(d, "c2trace.c")
         open(src, "w").write(DLL_SRC)
         db = c2build.get("dll_build")         # a cross compiler (17.00 x64) builds c2trace.dll with an x86 cl
-        rc, out = run_tool(["/nologo", "/O2", "/MT", "/LD", "/W2", src, "/Fo" + os.path.join(d, "c2trace.obj"),
-                            "/Fe" + os.path.join(d, "c2trace.dll")], trace=False,
-                           extra_env={"C2_BUILD": db} if db else None)
+        db_tc = os.path.join(ROOT, "work", "toolchain", "c2-" + c2build.ALIASES.get(db, db)) if db else None
+        if os.name == "nt" and db and (not db_tc or not os.path.isdir(db_tc)):
+            f4_root = os.environ.get("F4_MSVC_ROOT") or os.path.join(os.path.dirname(os.path.dirname(ROOT)), "vs2012")
+            vs11 = os.path.join(f4_root, "Program Files", "Microsoft Visual Studio 11.0")
+            x86_cl = os.path.join(vs11, "VC", "bin", "cl.exe")
+            sdk10_inc = r"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
+            sdk10_lib = r"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0"
+            win_x86_inc = os.path.join(ROOT, "work", "win_x86_inc")
+            e = os.environ.copy()
+            e["PATH"] = os.path.join(vs11, "VC", "bin") + os.pathsep + os.path.join(vs11, "Common7", "IDE") + os.pathsep + e.get("PATH", "")
+            incs = ([win_x86_inc] if os.path.isdir(os.path.join(win_x86_inc)) else [os.path.join(sdk10_inc, "um"), os.path.join(sdk10_inc, "shared")])
+            e["INCLUDE"] = os.pathsep.join([os.path.join(vs11, "VC", "include")] + incs)
+            e["LIB"] = os.pathsep.join([os.path.join(vs11, "VC", "lib"), os.path.join(sdk10_lib, "um", "x86")])
+            p = subprocess.run([x86_cl, "/nologo", "/O2", "/MT", "/LD", "/W2", "/D_CRT_SECURE_NO_WARNINGS", src,
+                                "/Fo" + os.path.join(d, "c2trace.obj"), "/Fe" + os.path.join(d, "c2trace.dll")],
+                               env=e, cwd=d, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+            rc, out = p.returncode, p.stdout + p.stderr
+        else:
+            rc, out = run_tool(["/nologo", "/O2", "/MT", "/LD", "/W2", src, "/Fo" + os.path.join(d, "c2trace.obj"),
+                                "/Fe" + os.path.join(d, "c2trace.dll")], trace=False,
+                               extra_env={"C2_BUILD": db} if db else None)
         if rc:
             sys.exit(out)
         _replace(os.path.join(TBIN, "c2trace.dll"), open(os.path.join(d, "c2trace.dll"), "rb").read())
@@ -3618,6 +3636,29 @@ def keep_path(keep):
 _KEEP_SAID = []
 
 
+class _LazyImage:
+    """Returned by run_trace when Rust handled cfg/compile: exposes .base immediately and loads Image('c2') only if another attribute is read."""
+    def __init__(self, base):
+        self.base = base
+        self._real = None
+
+    def __getattr__(self, name):
+        if self._real is None:
+            self._real = Image("c2")
+        return getattr(self._real, name)
+
+
+_RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope.exe")
+
+
+def rust_runner_bin():
+    if os.name != "nt" or c2build.get("arch") != "x64":
+        return None
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(_RUST_BIN):
+        return None
+    return _RUST_BIN
+
+
 def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None):
     """Compile src with the traced c2; returns (img, hooks, rc, cl output, raw log text).
     Relative `src` and `keep` paths are taken against the caller's cwd (resolved here, before anything runs elsewhere).
@@ -3630,6 +3671,75 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         # keep directory per call with only c2trace.cfg in it (the stray b/k_wm_b000.. at the repository root)
         sys.exit("c2trace: %s: no such source file" % src)
     keep = keep_path(keep) if keep else keep
+    ff = force_file(force)
+    rbin = rust_runner_bin() if (not ff and not remote_configured()) else None
+    if rbin is not None:
+        import json as _json
+        d = keep or tempfile.mkdtemp(prefix="c2trace_")
+        os.makedirs(d, exist_ok=True)
+        cfg, log = os.path.join(d, "c2trace.cfg"), os.path.join(d, "c2trace.log")
+        stem = os.path.splitext(os.path.basename(src))[0]
+        asm, obj = os.path.join(d, stem + ".asm"), os.path.join(d, stem + ".obj")
+        pdb = [] if any(a[:3] in ("/Fd", "-Fd") for a in cl) else ["/Fd" + os.path.join(d, stem + ".pdb")]
+        args = ["/nologo", "/c", "/O2"] + cl + pdb + ["/FAsc", "/Fa" + asm, "/Fo" + obj, os.path.abspath(src)]
+        f_eff = func
+        if f_eff is None:
+            f_eff = (os.environ["C2TRACE_FUNC"] if "C2TRACE_FUNC" in os.environ else ARGV_FUNC) or ""
+        elif f_eff is False:
+            f_eff = ""
+        meta_path = os.path.join(d, ".trace_meta.json")
+        base_cmd = [rbin, "trace", "run", src, "--c2", c2build.name(), "--out-dir", d, "--func", f_eff, "--json-meta", meta_path]
+        if maxn is not None:
+            base_cmd.extend(["--max", str(maxn)])
+        if exit_all:
+            base_cmd.append("--exit-all")
+        for ht in hook_texts:
+            base_cmd.extend(["--hook", ht])
+        res0 = subprocess.run(base_cmd + ["--no-compile", "--"] + cl, text=True)
+        if res0.returncode:
+            sys.exit(res0.returncode)
+        meta0 = _json.load(open(meta_path))
+        img = _LazyImage(meta0["base"])
+        hooks = meta0["hooks"]
+        k = ccache.key(src, args, [open(cfg).read(), ccache.file_sha(os.path.join(TBIN, "c2.dll")),
+                                   ccache.file_sha(os.path.join(TBIN, "c2trace.dll")), "trace"])
+        hit = ccache.get(k)
+        t0 = time.time()
+        STATS["cached" if hit else "compiles"] += 1
+        if hit:
+            info = ccache.meta(hit)
+            for name, dst in (("log", log), ("asm", asm), ("obj", obj)):
+                if os.path.exists(os.path.join(hit, name)):
+                    shutil.copy(os.path.join(hit, name), dst)
+            rc, out = info["rc"], info["out"]
+        else:
+            res1 = subprocess.run(base_cmd + ["--compile-only", "--"] + cl, text=True)
+            if res1.returncode:
+                sys.exit(res1.returncode)
+            meta1 = _json.load(open(meta_path))
+            rc, out = meta1["rc"], meta1["out"]
+            if os.path.exists(log) and rc >= 0 and _log_ended(log):
+                ccache.put(k, {"log": log, "asm": asm, "obj": obj}, {"rc": rc, "out": out, "src": os.path.abspath(src)})
+        try:
+            os.remove(meta_path)
+        except OSError:
+            pass
+        STATS["seconds"] += time.time() - t0
+        if not os.path.exists(log):
+            sys.stdout.write(out)
+            sys.exit("no log: the compile failed before c2 ran (cl rc %d)" % rc if rc else
+                     "no log written: c2trace.dll did not load or C2TRACE_* did not reach wine")
+        text = open(log, errors="replace").read()
+        if "\nset fename 1" in "\n" + open(cfg).read() and "# fename 1" not in text[:4096]:
+            sys.stderr.write("c2trace: the c2trace.dll that ran this compile predates `set fename` (a compile server's copy: "
+                             "redeploy %s there, or C2TRACE_REMOTE=0): call-target names in the plain IL dump are the old, "
+                             "wrong ones\n" % TBIN)
+        if keep:
+            if not quiet:
+                print("# kept %s" % d)
+        else:
+            shutil.rmtree(d, ignore_errors=True)
+        return img, hooks, rc, out, text
     if open(os.path.join(TBIN, "c2.dll"), "rb").read() == open(ORIG_C2, "rb").read() or \
             not os.path.exists(os.path.join(TBIN, "c2trace.dll")):
         sys.exit("traced toolchain not installed: uv run tools/c2trace.py install")

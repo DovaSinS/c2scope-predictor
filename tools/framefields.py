@@ -156,6 +156,35 @@ def main(argv):
     F = funcs[0]
     lst = c2slots.attach_listing(F, c2slots.listing_slots(asm, F["name"])) if os.path.exists(asm) else {}
     s = c2slots.snapshot(F, info, lst)
+    if X64 and c2slots.rust_engine() and not a.orig_src:
+        import json, shutil, tempfile
+        fd, spath = tempfile.mkstemp(suffix=".json", prefix="ff_snap_")
+        try:
+            with os.fdopen(fd, "w") as fp:
+                json.dump(s, fp)
+            rc = c2slots.run_rust(["framefields", spath, "--asm", asm, "--orig", a.orig] + (["--all"] if a.all else []))
+        finally:
+            os.unlink(spath)
+            shutil.rmtree(d, ignore_errors=True)
+        return rc
+    if X64 and c2slots.rust_engine() and a.orig_src:
+        import json, shutil, tempfile
+        _, f2, asm2, d2 = c2slots.trace(a.orig_src, a.func, cl)
+        if not f2:
+            shutil.rmtree(d, ignore_errors=True)
+            sys.exit("--orig-src: no frame elements for %r" % a.func)
+        fd, spath = tempfile.mkstemp(suffix=".json", prefix="ff_snap_")
+        try:
+            with os.fdopen(fd, "w") as fp:
+                json.dump(s, fp)
+            rc = c2slots.run_rust(
+                ["framefields", spath, "--asm", asm, "--orig-asm", asm2, "--orig-func", f2[0]["name"]]
+                + (["--all"] if a.all else []))
+        finally:
+            os.unlink(spath)
+            shutil.rmtree(d2, ignore_errors=True)
+            shutil.rmtree(d, ignore_errors=True)
+        return rc
     ours_txt, ours_cs = our_instrs(asm, F["name"])
     if a.orig_src:
         _, f2, asm2, d2 = c2slots.trace(a.orig_src, a.func, cl)

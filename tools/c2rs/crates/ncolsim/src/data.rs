@@ -44,6 +44,7 @@ pub struct Cand {
     pub covered_p: Option<Vec<(i64, i64, i64)>>,
     /// the JSON `apps` / `ranges` as printed (cmd_ilin compares and prints them)
     pub apps_json: Vec<i64>,
+    pub split: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ pub struct Rec {
     pub il: Option<Vec<String>>,
     pub il_pre: Option<Vec<String>>,
     pub regsets: Vec<Regset>,
+    pub no_adjust: bool,
     pub tmap: OnceCell<Option<Vec<Tup>>>,
     pub blkof: OnceCell<Vec<i64>>,
     pub bc: OnceCell<Bc>,
@@ -229,6 +231,7 @@ pub fn load(paths: &[String]) -> Vec<Rec> {
                     Some(J::List(l)) => l.iter().map(|r| Regset { n: opt_i(r.get("n")), regs: r.get("regs").map(ints).unwrap_or_default() }).collect(),
                     _ => vec![],
                 },
+                no_adjust: f.get("no_adjust").map(|x| x.truthy()).unwrap_or(false),
                 tmap: OnceCell::new(),
                 blkof: OnceCell::new(),
                 bc: OnceCell::new(),
@@ -272,5 +275,22 @@ impl Rec {
     }
     pub fn st(&self) -> &State {
         self.state.as_ref().unwrap_or_else(|| die_key("state"))
+    }
+    pub fn clone_for_sim(&self, new_cands: Option<Vec<Cand>>, new_state: Option<State>) -> Rec {
+        Rec {
+            func: self.func.clone(),
+            cands: new_cands.or_else(|| self.cands.clone()),
+            state: new_state.or_else(|| self.state.clone()),
+            il: self.il.clone(),
+            il_pre: self.il_pre.clone(),
+            regsets: self.regsets.clone(),
+            no_adjust: self.no_adjust,
+            tmap: OnceCell::new(),
+            blkof: OnceCell::new(),
+            bc: OnceCell::new(),
+            folds: OnceCell::new(),
+            cand_syms: OnceCell::new(),
+            regorder: OnceCell::new(),
+        }
     }
 }

@@ -9,6 +9,10 @@
 //!
 //! rasim reads its snapshots itself (its model needs no build parameter: the snapshot carries the build).
 
+pub mod capstone;
+pub mod listing;
+pub mod pe;
+
 use regex::Regex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -81,18 +85,34 @@ pub struct Build {
 
 impl Build {
     /// The build named by `sel` (a `--c2` value), else `C2_BUILD`, else 14.00.
-    pub fn select(sel: Option<&str>) -> Build {
+    pub fn try_select(sel: Option<&str>) -> Result<Build, String> {
         let env = std::env::var("C2_BUILD").unwrap_or_default();
         let name = build_name(sel.unwrap_or(&env));
         if name == DEFAULT_BUILD {
-            return Build { name, table: None };
+            return Ok(Build { name, table: None });
         }
-        let root = repo_root().unwrap_or_else(|| die("c2scope: cannot find the repository (tools/c2builds); set C2_ROOT"));
+        let root = repo_root().ok_or_else(|| {
+            "c2scope: cannot find the repository (tools/c2builds); set C2_ROOT".to_string()
+        })?;
         let p = root.join("tools").join("c2builds").join(format!("{}.json", name));
         if !p.exists() {
-            die(&format!("C2_BUILD={}: no build table tools/c2builds/{}.json", name, name));
+            return Err(format!(
+                "C2_BUILD={}: no build table tools/c2builds/{}.json",
+                name, name
+            ));
         }
-        Build { name, table: Some(read_json(&p.to_string_lossy())) }
+        let text = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        let table: Value =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {}", p.display(), e))?;
+        Ok(Build {
+            name,
+            table: Some(table),
+        })
+    }
+
+    /// The build named by `sel` (a `--c2` value), else `C2_BUILD`, else 14.00.
+    pub fn select(sel: Option<&str>) -> Build {
+        Self::try_select(sel).unwrap_or_else(|e| die(&e))
     }
 
     /// A key of the table (c2build.get).
@@ -159,5 +179,45 @@ mod tests {
         let got: Vec<bool> = ["?m@C@@QAEXXZ", "?m@C@N@@QAEXXZ", "?m@C@O@N@@QAEXXZ", "?m@CC@@QAEXXZ", "?m@D@C@@QAEXXZ"]
             .iter().map(|n| func_match("C::m", n)).collect();
         assert_eq!(got, [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn x64_capstone_and_tables() {
+        let cs = capstone::Disassembler::new(true).expect("capstone.dll should load");
+        let ins = cs.disasm_one(&[0x48, 0x8b, 0x41, 0x08], 0).expect("disasm");
+        assert_eq!(ins.mnemonic, "mov");
+        assert_eq!(ins.op_str, "rax, qword ptr [rcx + 8]");
+        assert_eq!(ins.disp_offset, 3);
+        assert_eq!(ins.disp_size, 1);
+
+        let cs32 = capstone::Disassembler::new(false).expect("cs32");
+        let full = cs32.disasm_all(&[0xe8, 0x10, 0x00, 0x00, 0x00, 0xc3], 0x1000);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].mnemonic, "call");
+        assert_eq!(full[0].imm0, Some(0x1015));
+        assert!(full[0].groups.contains(&capstone::CS_GRP_CALL));
+        assert!(full[1].groups.contains(&capstone::CS_GRP_RET));
+
+        let tabs = pe::c2_1700_tables().expect("c2_1700_tables");
+        assert_eq!(tabs.k8.len(), 0x4f5);
+        assert_eq!(tabs.atom.len(), 0x4f5);
+        assert_eq!(tabs.reg_by_name.get("rcx").copied(), Some(2));
+        assert_eq!(tabs.reg_by_name.get("rsp").copied(), Some(5));
+    }
+
+    #[test]
+    fn difflib_seq_matcher() {
+        let a = vec!["a", "b", "c", "d", "e"];
+        let b = vec!["a", "x", "c", "d", "y"];
+        let ops = listing::opcodes(&a, &b);
+        assert_eq!(
+            ops,
+            vec![
+                listing::Opcode::Equal(0, 1, 0, 1),
+                listing::Opcode::Replace(1, 2, 1, 2),
+                listing::Opcode::Equal(2, 4, 2, 4),
+                listing::Opcode::Replace(4, 5, 4, 5),
+            ]
+        );
     }
 }

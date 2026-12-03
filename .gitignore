@@ -5,3 +5,4 @@ __pycache__/
 *.obj
 *.asm
 tools/c2rs/target/
+predictor/target/

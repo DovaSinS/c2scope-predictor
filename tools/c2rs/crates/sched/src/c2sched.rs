@@ -270,13 +270,13 @@ fn instr_text(pre: &[String]) -> HashMap<i64, String> {
     out
 }
 
-fn flags(fl: i64) -> String {
+pub(crate) fn flags(fl: i64) -> String {
     let s: String = [(2, 'L'), (3, 'S'), (0, 'C'), (1, 'B')].iter().filter(|(b, _)| fl >> b & 1 == 1).map(|(_, c)| *c).collect();
     if s.is_empty() { "-".into() } else { s }
 }
 
 /// c2sched.short
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     let (op, ops) = match text.find('|') {
         Some(k) => (&text[..k], &text[k + 1..]),
         None => (text, ""),

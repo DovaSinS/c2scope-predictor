@@ -489,6 +489,27 @@ def _report(g, evs, pairs_all, offs=None):
     return out
 
 
+RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+
+
+def rust_engine():
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+        return None
+    return RUST_BIN
+
+
+def run_rust(bin_path, a, log_path):
+    import subprocess
+    cmd = [bin_path, "merges", "--from", log_path, "--func", a.func]
+    if a.pairs:
+        cmd.append("--pairs")
+    if a.off:
+        cmd.extend(["--off", a.off])
+    if a.all:
+        cmd.append("--all")
+    return subprocess.run(cmd).returncode
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="c2trace.py merges", usage=__doc__.replace("%", "%%"))
     ap.add_argument("--func", required=True)
@@ -503,13 +524,30 @@ def main(argv):
     ap.add_argument("src")
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
+    rb = rust_engine()
     if a.fromlog:
+        if rb is not None:
+            return run_rust(rb, a, a.src)
         rc, log, hk = 0, open(a.src, errors="replace").read(), None
     else:
         hk_texts = hooks_for(c2build.name())
         img, hk, rc, out, log = c2trace.run_trace(a.src, hk_texts, cl, maxn=a.max, keep=a.keep)
         if rc:
             sys.stdout.write(out)
+        if rb is not None:
+            import tempfile
+            if a.keep:
+                return run_rust(rb, a, os.path.join(a.keep, "c2trace.log")) or rc
+            fd, tmp = tempfile.mkstemp(suffix=".log", prefix="c2merges_")
+            try:
+                with os.fdopen(fd, "w") as fp:
+                    fp.write(log)
+                return run_rust(rb, a, tmp) or rc
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     funcs = [g for g in parse(log, hk) if c2trace.func_match(a.func, g["name"])]
     if not funcs:
         sys.exit("function %r not seen at FgDoLateFlowOpts" % a.func)

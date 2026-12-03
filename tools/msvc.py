@@ -86,8 +86,16 @@ def env():
         e["PATH"] = winpath(tc("VC/Bin")) + os.pathsep + e.get("PATH", "")
     else:
         e.update(WINEPREFIX=str(PREFIX), WINEDEBUG="-all", WINEPATH=winpath(tc("VC/Bin")))
-    e.update(INCLUDE=";".join(winpath(p) for p in [ROOT / "src" / "include", tc("VC/INCLUDE")] + sdk_include()),
-             LIB=";".join(winpath(p) for p in [tc("VC/LIB"), tc("SDK/Lib")]))
+    inc = [ROOT / "src" / "include", tc("VC/INCLUDE")] + sdk_include()
+    lib = [tc("VC/LIB"), tc("SDK/Lib")]
+    # Project 14 Windows port: the read-only VS2012 tree (F4_MSVC_ROOT, default ../../vs2012) adds its x64 headers / libs
+    f4_root = Path(os.environ.get("F4_MSVC_ROOT") or (ROOT.parent.parent / "vs2012"))
+    if NATIVE and f4_root.is_dir():
+        vs = f4_root / "Program Files" / "Microsoft Visual Studio 11.0" / "VC"
+        kits = f4_root / "Windows Kits" / "8.0"
+        inc = [p for p in inc + [vs / "include", kits / "Include" / "shared", kits / "Include" / "um"] if p.exists()]
+        lib = [p for p in lib + [vs / "lib" / "amd64", kits / "Lib" / "win8" / "um" / "x64"] if p.exists()]
+    e.update(INCLUDE=";".join(winpath(p) for p in inc), LIB=";".join(winpath(p) for p in lib))
     return e
 
 

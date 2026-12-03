@@ -2010,8 +2010,8 @@ def edited_prio(f, edits):
                 v, _, p = e[5:].partition("=")
                 out[byname[v]["name"]] = int(p)
             continue
-        if e.startswith("bucket:"):
-            continue                     # lists_after
+        if e.startswith("bucket:") or e.startswith("live:"):
+            continue                     # lists_after / with_live
         sign, rest = e[0], e[1:]
         kind, v, b, *n = rest.split(":")
         c = dict(byname[v])
@@ -2116,20 +2116,24 @@ def cmd_whatif(fns, func, edits):
     if not fs:
         sys.exit("whatif: no function %s" % func)
     f = fs[0]
-    np = edited_prio(f, edits)
-    lists, lp = lists_after(f, edits)
+    _uniq_names(f)
+    f2 = with_live(f, edits)
+    np = edited_prio(f2, edits)
+    lists, lp = lists_after(f2, edits)
     np.update(lp)
-    sp = split_edits(f, edits)
+    sp = split_edits(f2, edits)
     if sp and lists is not None:
         sys.exit("whatif: a bucket: edit and a split: edit on one candidate cannot be combined")
-    f2, np = apply_splits(f, sp, np) if sp else (f, np)
+    f2, np = apply_splits(f2, sp, np) if sp else (f2, np)
     base, new = simulate(f), simulate(f2, np, lists)
     for c in f2["cands"]:
         if c["name"] not in new:
             continue
         p0 = prio(c, f["state"])
+        p1 = np.get(c["name"], prio(c, f2["state"]) if f2 is not f else p0)
+        pchg = (" -> %d" % p1) if (c["name"] in np or (p1 is not None and p1 != p0)) else ""
         b0 = base.get(c["name"], "-")      # a split piece has no untraced counterpart
-        print("  %-14s prio %-8s%s  %-5s -> %-5s%s" % (c["name"], p0, (" -> %d" % np[c["name"]]) if c["name"] in np else "",
+        print("  %-14s prio %-8s%s  %-5s -> %-5s%s" % (c["name"], p0, pchg,
               b0, new[c["name"]], "   *" if b0 != new[c["name"]] else ""))
     return 0
 
@@ -5245,7 +5249,7 @@ def cmd_ilfull(fns, show=10, use=None):
 # (tests/ncolsim_rs_diff.py diffs the two, also from tests/run_tests.py). C2SCOPE_PY=1 keeps the Python code, as does a
 # checkout without the binary. A change to those commands (or to what they call) here must be made in the crate too.
 # docs/c2/ncolor.md section 14.
-RUST_CMDS = ("prio", "replay", "sim", "ilin")
+RUST_CMDS = ("prio", "replay", "sim", "ilin", "whatif", "why")
 
 
 def rust_engine():

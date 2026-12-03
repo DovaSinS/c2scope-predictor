@@ -1471,7 +1471,9 @@ def orig_map(s, asm, ins, callee_pop=None):
         pairs = regmap.align(ours, orig)
     slots, info = orig_slots(ins, callee_pop)
     okeys = dict(slots)
-    name2i = {L["lname"]: i for i, L in s["listing"].items()}
+    # lower case: `ours` went through regmap.norm, which lower-cases operands (Project 17 fix 2026-12-01: every local
+    # with a capital letter, `remapTable$`, was missed and slots --orig placed 0 of 0 elements)
+    name2i = {L["lname"].lower(): i for i, L in s["listing"].items()}
     votes = collections.defaultdict(collections.Counter)
     diffs = {True: collections.Counter(), False: collections.Counter()}     # keyed by "above the return address"
     for i, j in pairs:
@@ -1518,7 +1520,9 @@ def orig_map(s, asm, ins, callee_pop=None):
                       sum(v.values()))
         # the shift the x86 fit would take, in the listing's coordinates: -(body depth) when the frames agree
         return out, dict(info, pairs=len(pairs), ours=len(ours), orig=len(orig), shift=CL, pshift=CP, region=region,
-                         absolute=-(info["body"] - fr["A"] + frame_deltas(fr)[0]) if not fr.get("dyn") else None)
+                         # no local seen: CL is a 0 fallback, not a fit, so no "shift differs" note (Project 17 fix)
+                         absolute=-(info["body"] - fr["A"] + frame_deltas(fr)[0]) if not fr.get("dyn") and diffs[False]
+                         else None)
     # x86: the listing's offsets are the packer's (ESP frames relative to the return-address slot)
     for e, v in votes.items():
         key, n = v.most_common(1)[0]
@@ -1749,12 +1753,18 @@ def run_one(F, info, asm, a):
         print()
         what(s, a.what)
     if a.orig or a.image:
-        ins = read_orig(a.orig, a.image, int(a.va, 16) if a.va else None)
-        om, oi = orig_map(s, asm, ins, image_callee_pop(a.image) if a.image else None)
-        print_orig_info(oi)
-        side_by_side(s, om, res)
-        if a.search:
-            search(s, om, a.top, a.limit)
+        if a.orig and not a.image and is_x64() and rust_engine() and os.path.exists(asm):
+            extra = ["--search", "--top", str(a.top), "--limit", str(a.limit)] if a.search else []
+            rc = run_rust(["origmap", "{SNAP}", "--asm", asm, "--orig", a.orig] + extra, snap=s)
+            if rc:
+                sys.exit(rc)
+        else:
+            ins = read_orig(a.orig, a.image, int(a.va, 16) if a.va else None)
+            om, oi = orig_map(s, asm, ins, image_callee_pop(a.image) if a.image else None)
+            print_orig_info(oi)
+            side_by_side(s, om, res)
+            if a.search:
+                search(s, om, a.top, a.limit)
     return s
 
 
@@ -1785,6 +1795,8 @@ def offline(argv):
         if p and not os.path.isfile(p):
             sys.exit("%s: %s: no such file" % (argv[0], p))
     if argv[0] == "orig":
+        if a.orig and not a.image and is_x64() and rust_engine():
+            return run_rust(["orig", "--orig", a.orig])
         ins = read_orig(a.orig, a.image, int(a.va, 16) if a.va else None)
         slots, info = orig_slots(ins)
         cnt = collections.Counter(k for _, ks in slots for k in ks)
@@ -1795,6 +1807,9 @@ def offline(argv):
         return 0
     if argv[0] == "what" and rust_engine():
         return run_rust(["what", a.snap] + list(a.edits))
+    if argv[0] == "search" and a.orig and not a.image and is_x64() and rust_engine():
+        return run_rust(["origmap", a.snap, "--asm", a.asm, "--orig", a.orig, "--search",
+                         "--top", str(a.top), "--limit", str(a.limit)])
     s = load(a.snap)
     if argv[0] == "what":
         what(s, a.edits)

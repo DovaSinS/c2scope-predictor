@@ -14,7 +14,7 @@ pub const FULL: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "
 pub const XMM: [&str; 16] = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12",
     "xmm13", "xmm14", "xmm15"];
 const XBANKS: [i64; 2] = [320, 336];
-const XMASTER: i64 = 112;
+pub(crate) const XMASTER: i64 = 112;
 const T1_ORDER: [&str; 7] = ["rax", "rcx", "rdx", "rbx", "rdi", "rsi", "rbp"];
 const T2_ORDER: [&str; 8] = ["r8", "r9", "r10", "r11", "r14", "r15", "r12", "r13"];
 
@@ -173,7 +173,7 @@ pub fn cut(av: &[Rg], ranges: &[Rg]) -> Vec<Rg> {
     out
 }
 
-fn free_since(av: &[Rg], lo: i64) -> Option<i64> {
+pub(crate) fn free_since(av: &[Rg], lo: i64) -> Option<i64> {
     av.iter().find(|&&(b, e)| b <= lo && lo <= e).map(|&(b, _)| lo - b)
 }
 
@@ -320,7 +320,7 @@ impl Pw {
             Pw::Links(l) => if l.head.contains_key(&n) { l.walk(n) } else { vec![] },
         }
     }
-    fn items(&self) -> Vec<(i64, Vec<Rg>)> {
+    pub(crate) fn items(&self) -> Vec<(i64, Vec<Rg>)> {
         match self {
             Pw::Dict(m) => m.iter().map(|(k, v)| (*k, v.clone())).collect(),
             Pw::Links(l) => l.order.iter().map(|r| (*r, l.walk(*r))).collect(),
@@ -333,7 +333,7 @@ fn to_map(v: &[(i64, Vec<Rg>)]) -> IndexMap<i64, Vec<Rg>> {
 }
 
 /// ncolsim.il_prefwin_lists
-fn il_prefwin_lists(cands: &mut Vec<(i64, i64, Rg)>) -> (IndexMap<i64, Vec<Rg>>, IndexMap<i64, Vec<Rg>>) {
+pub(crate) fn il_prefwin_lists(cands: &mut Vec<(i64, i64, Rg)>) -> (IndexMap<i64, Vec<Rg>>, IndexMap<i64, Vec<Rg>>) {
     cands.sort();
     let mut lists: IndexMap<i64, Vec<Rg>> = IndexMap::new();
     let mut heads: HashMap<i64, usize> = HashMap::new();
@@ -1224,7 +1224,7 @@ fn intersect(ranges: &[Rg], pieces: &[Rg]) -> Vec<Rg> {
     s.into_iter().collect()
 }
 
-fn subtract(ranges: &[Rg], held: &[Rg]) -> Vec<Rg> {
+pub(crate) fn subtract(ranges: &[Rg], held: &[Rg]) -> Vec<Rg> {
     let mut out = vec![];
     for &(lo, hi) in ranges {
         let mut cur = vec![(lo, hi)];
@@ -1795,18 +1795,18 @@ fn used_order(f: &Rec) -> Vec<&'static str> {
 
 // ------------------------------------------------------------------------------------------- the order walk
 
-struct WalkArgs {
-    recent: i64,
-    prefwin: Option<Pw>,
-    own: Option<Rg>,
-    tied: Option<i64>,
-    avoid: &'static [&'static str],
-    use_: Option<HashSet<&'static str>>,
-    order: Vec<&'static str>,
-    strict: bool,
+pub(crate) struct WalkArgs {
+    pub recent: i64,
+    pub prefwin: Option<Pw>,
+    pub own: Option<Rg>,
+    pub tied: Option<i64>,
+    pub avoid: &'static [&'static str],
+    pub use_: Option<HashSet<&'static str>>,
+    pub order: Vec<&'static str>,
+    pub strict: bool,
 }
 
-fn walk_args(c: &Cand, st: &State, pw: &Option<Pw>) -> WalkArgs {
+pub(crate) fn walk_args(c: &Cand, st: &State, pw: &Option<Pw>) -> WalkArgs {
     let x = klass(c) == "xmm";
     let prefwin = match (x, pw) {
         (true, Some(p)) => {
@@ -1937,7 +1937,7 @@ fn pick(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, pw: &Option<Pw>, pref
     (r, extra)
 }
 
-fn uniq_names(cands: &mut [Cand]) {
+pub fn uniq_names(cands: &mut [Cand]) {
     let mut seen: HashMap<String, i64> = HashMap::new();
     for c in cands.iter_mut() {
         let k = seen.get(&c.name).cloned().unwrap_or(0) + 1;
@@ -1948,12 +1948,12 @@ fn uniq_names(cands: &mut [Cand]) {
     }
 }
 
-fn traced_prio(c: &Cand) -> i64 {
+pub(crate) fn traced_prio(c: &Cand) -> i64 {
     let p = c.prio.unwrap_or_else(|| crate::die("TypeError: unsupported operand type(s) for &: 'NoneType' and 'int'"));
     if p & 0x8000_0000 != 0 { p - (1i64 << 32) } else { p }
 }
 
-fn buckets(cands: &[Cand]) -> Vec<i64> {
+pub(crate) fn buckets(cands: &[Cand]) -> Vec<i64> {
     let mut out = vec![];
     let (mut b, mut prev): (i64, Option<i64>) = (0, None);
     for c in cands {
@@ -2099,8 +2099,51 @@ pub fn cmd_replay(fns: &mut [Rec], show: usize, out: &mut String) -> i32 {
     0
 }
 
+pub(crate) struct Watch {
+    pub name: String,
+    pub av: Option<Avail>,
+    pub pw: Option<IndexMap<i64, Vec<Rg>>>,
+    pub done: Done,
+    pub got: Option<&'static str>,
+    pub prefs: Vec<&'static str>,
+}
+
+pub(crate) fn max_zone_depth(f: &Rec) -> i64 {
+    let st = f.st();
+    let nb = st.blk.iter().take(st.ntup.max(0) as usize).copied().max().unwrap_or(0) + 1;
+    (0..nb).map(|b| depth(st, b)).max().unwrap_or(0)
+}
+
+pub(crate) fn order_of(f: &Rec, cands: &[Cand], pr: &[i64], lists: &HashMap<String, i64>) -> Vec<usize> {
+    let l: Vec<i64> = cands.iter().map(|c| *lists.get(&c.name).unwrap_or(&3)).collect();
+    let mut head: Option<usize> = None;
+    if max_zone_depth(f) != 0 && !f.no_adjust {
+        let hl = (0..cands.len()).filter(|&i| l[i] == 2).map(|i| pr[i]).max().unwrap_or(0);
+        let lim = 16 * 1i64.max(hl);
+        head = (0..cands.len())
+            .filter(|&i| l[i] == 3 && pr[i] > lim)
+            .min_by_key(|&i| (-pr[i], -cands[i].index.unwrap_or(i as i64)));
+    }
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by_key(|&i| {
+        let list_id = if Some(i) == head { 2 } else { l[i] };
+        (list_id, Some(i) != head, -pr[i], cands[i].index.unwrap_or(i as i64))
+    });
+    order
+}
+
 /// ncolsim.simulate for the CLI's records (no prio_of / lists / prefs_of / foldsim / constfold)
 fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str>> {
+    simulate_with(f, cands, None, None, None)
+}
+
+pub(crate) fn simulate_with(
+    f: &Rec,
+    cands: &mut [Cand],
+    prio_of: Option<&HashMap<String, i64>>,
+    lists: Option<&HashMap<String, i64>>,
+    mut watch: Option<&mut Watch>,
+) -> IndexMap<String, Option<&'static str>> {
     let st = f.st();
     let mut av = avail_of(st);
     let mut pw: Option<Pw> = if walk_has("pwlink") { pw_init(st, cands) } else {
@@ -2108,10 +2151,20 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
     };
     let mut hidden = pw_hidden(st);
     let mut ghost = HashSet::new();
-    let pr: Vec<i64> = cands.iter().map(|c| prio(c, Some(st)).unwrap_or_else(|| traced_prio(c))).collect();
-    let bk = buckets(cands);
-    let mut order: Vec<usize> = (0..cands.len()).collect();
-    order.sort_by_key(|&i| (bk[i], -pr[i], cands[i].index.unwrap_or(i as i64)));
+    let pr: Vec<i64> = cands.iter().map(|c| {
+        prio_of
+            .and_then(|m| m.get(&c.name).copied())
+            .or_else(|| prio(c, Some(st)))
+            .unwrap_or_else(|| traced_prio(c))
+    }).collect();
+    let order = if let Some(ls) = lists {
+        order_of(f, cands, &pr, ls)
+    } else {
+        let bk = buckets(cands);
+        let mut o: Vec<usize> = (0..cands.len()).collect();
+        o.sort_by_key(|&i| (bk[i], -pr[i], cands[i].index.unwrap_or(i as i64)));
+        o
+    };
     let mut got: IndexMap<String, Option<&'static str>> = IndexMap::new();
     let mut done: Done = IndexMap::new();
     let ext = walk_has("extend");
@@ -2119,7 +2172,7 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
         let c = &mut cands[i];
         av.bank = xbank(c);
         let reg0 = c.regions.first().map(|r| alias(&r.reg));
-        let modelled = !c.ranges.is_empty() && !c.regions.is_empty() && reg0.flatten().and_then(num).map(|n| av.has(n)).unwrap_or(false);
+        let modelled = !c.ranges.is_empty() && (c.split || (!c.regions.is_empty() && reg0.flatten().and_then(num).map(|n| av.has(n)).unwrap_or(false)));
         if !modelled {
             if c.regions.is_empty() && !c.ranges.is_empty() {
                 // `not c["regions"] and not c.get("_split")`: no region, not modelled
@@ -2140,7 +2193,20 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
             drop_loaded_mem(f, c);
         }
         let prefs: Vec<Option<&'static str>> = c.prefs0.iter().map(|n| regname(*n)).collect();
+        if let Some(w) = watch.as_deref_mut() {
+            if c.name == w.name {
+                w.av = Some(av.clone());
+                w.prefs = prefs.iter().flatten().copied().collect();
+                w.pw = Some(pw.as_ref().map(|p| p.items().into_iter().collect()).unwrap_or_default());
+                w.done = done.clone();
+            }
+        }
         let (r, extra) = pick(f, c, st, &mut av, &pw, &prefs, None, Some(&done));
+        if let Some(w) = watch.as_deref_mut() {
+            if c.name == w.name {
+                w.got = r;
+            }
+        }
         let cov = c.covered.take();
         let cvp = c.covered_p.take();
         got.insert(c.name.clone(), r);
