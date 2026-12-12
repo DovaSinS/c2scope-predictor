@@ -1,0 +1,36 @@
+[package]
+name = "c2scope"
+version.workspace = true
+edition.workspace = true
+description = "One binary for the c2 models: rasim, symkeys, metrics"
+
+[[bin]]
+name = "c2scope"
+path = "src/main.rs"
+
+[[bin]]
+name = "rasim"
+path = "src/bin/rasim.rs"
+
+[dependencies]
+rasim.workspace = true
+symkeys.workspace = true
+metrics.workspace = true
+c2core.workspace = true
+trace.workspace = true
+ncolsim.workspace = true
+slots.workspace = true
+sched.workspace = true
+merges.workspace = true
+loadcse.workspace = true
+icount.workspace = true
+eh64.workspace = true
+degoto.workspace = true
+il2c_od.workspace = true
+lift2il.workspace = true
+il2c.workspace = true
+lift64.workspace = true
+sweep.workspace = true
+realize.workspace = true
+c2force.workspace = true
+judge.workspace = true

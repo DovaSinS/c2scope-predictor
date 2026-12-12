@@ -1,0 +1,16 @@
+work/
+/Bin/
+__pycache__/
+.venv/
+*.obj
+*.asm
+tools/c2rs/target/
+predictor/target/
+tools/c2rs/target-*/
+predictor/target-*/
+# f4pred caches written next to the source
+*.keys.json
+*.ilk.txt
+*.trace.key
+*.ncol.json
+*.order.json

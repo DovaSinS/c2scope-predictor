@@ -1,0 +1,12 @@
+[package]
+name = "merges"
+version.workspace = true
+edition.workspace = true
+description = "c2merges: tail and head merges of the late flow optimiser (tools/c2merges.py)"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+regex.workspace = true
+indexmap.workspace = true
+sched.workspace = true

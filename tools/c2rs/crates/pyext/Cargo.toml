@@ -1,0 +1,18 @@
+[package]
+name = "c2scope-py"
+version.workspace = true
+edition.workspace = true
+description = "Python extension module c2scope_py: x64metrics' Levenshtein and difflib opcodes in Rust (loaded by tools/x64metrics.py), the trace tokenizer (tools/c2trace.py _split)"
+
+[lib]
+name = "c2scope_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+metrics.workspace = true
+trace.workspace = true
+# abi3: one build serves every CPython >= 3.8 (the project uses 3.11); extension-module: no libpython link
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py38"] }
+
+[build-dependencies]
+pyo3-build-config = "0.23"

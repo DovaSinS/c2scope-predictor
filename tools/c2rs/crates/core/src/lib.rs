@@ -1,0 +1,264 @@
+//! c2core: what the c2scope crates share.
+//!
+//! - the repository root (`C2_ROOT`, else the first ancestor of the executable or of the working directory that has
+//!   `tools/c2builds`),
+//! - the c2 build tables `tools/c2builds/<build>.json`, selected as tools/c2build.py does (`--c2 BUILD` or
+//!   `C2_BUILD`, the same aliases; 14.00 is the default build and has no table),
+//! - `--func` matching (c2trace.func_pat / anon_ns / func_match),
+//! - reading a JSON input (c2trace snapshots, `symkeys.py export` files).
+//!
+//! rasim reads its snapshots itself (its model needs no build parameter: the snapshot carries the build).
+
+pub mod bincmd;
+pub mod c2build;
+pub mod capstone;
+pub mod hash;
+pub mod image;
+pub mod msvc;
+pub mod listing;
+pub mod pe;
+pub mod tsweep;
+
+use regex::Regex;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// tools/c2build.py DEFAULT.
+pub const DEFAULT_BUILD: &str = "14.00";
+
+/// tools/c2build.py ALIASES.
+pub const ALIASES: &[(&str, &str)] = &[
+    ("14.00", DEFAULT_BUILD), ("14.00.50727.762", DEFAULT_BUILD), ("vs2005", DEFAULT_BUILD),
+    ("13.10", "13.10.3077"), ("vc71", "13.10.3077"), ("3077", "13.10.3077"), ("3052", "13.10.3052"),
+    ("15.00", "15.00.30729.1"), ("15.00.30729.01", "15.00.30729.1"), ("vc9sp1", "15.00.30729.1"),
+    ("vs2008sp1", "15.00.30729.1"), ("30729", "15.00.30729.1"),
+    ("17.00", "17.00.61030-x64"), ("17.00-x64", "17.00.61030-x64"), ("vs2012", "17.00.61030-x64"),
+    ("vc11", "17.00.61030-x64"), ("61030", "17.00.61030-x64"),
+    ("9044", "13.00.9044"), ("13.00", "13.00.9044"), ("vc6pp", "13.00.9044"),
+    ("8153", "15.00.8153-xbox360"), ("xbox360", "15.00.8153-xbox360"), ("xenon", "15.00.8153-xbox360"),
+];
+
+/// The panic payload of die() while die_raises(true) is on (a caught Python SystemExit).
+pub struct Died(pub String);
+
+thread_local!(static DIE_RAISES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// die() panics with Died(msg) on this thread instead of exiting (for callers that catch SystemExit).
+pub fn die_raises(on: bool) {
+    DIE_RAISES.with(|d| d.set(on));
+}
+
+pub fn die(msg: &str) -> ! {
+    if DIE_RAISES.with(|d| d.get()) {
+        std::panic::panic_any(Died(msg.to_string()));
+    }
+    eprintln!("{}", msg);
+    std::process::exit(1)
+}
+
+fn has_tables(p: &Path) -> bool {
+    p.join("tools").join("c2builds").is_dir()
+}
+
+/// The repository root: `C2_ROOT`, else an ancestor of the executable (tools/c2rs/target/release/c2scope) or of the
+/// working directory with tools/c2builds.
+pub fn repo_root() -> Option<PathBuf> {
+    if let Some(r) = std::env::var_os("C2_ROOT") {
+        return Some(PathBuf::from(r));
+    }
+    let mut starts = vec![];
+    if let Ok(e) = std::env::current_exe() {
+        starts.push(e);
+    }
+    if let Ok(c) = std::env::current_dir() {
+        starts.push(c);
+    }
+    for s in starts {
+        let mut p = s.as_path();
+        loop {
+            if has_tables(p) {
+                return Some(p.to_path_buf());
+            }
+            match p.parent() {
+                Some(q) => p = q,
+                None => break,
+            }
+        }
+    }
+    None
+}
+
+/// The canonical name of a build (aliases resolved), as c2build.name().
+pub fn build_name(b: &str) -> String {
+    let b = b.trim();
+    let b = if b.is_empty() { DEFAULT_BUILD } else { b };
+    ALIASES.iter().find(|(a, _)| *a == b).map(|(_, n)| n.to_string()).unwrap_or_else(|| b.to_string())
+}
+
+/// A c2 build table (None: the default build, 14.00, which has none).
+pub struct Build {
+    pub name: String,
+    pub table: Option<Value>,
+}
+
+impl Build {
+    /// The build named by `sel` (a `--c2` value), else `C2_BUILD`, else 14.00.
+    pub fn try_select(sel: Option<&str>) -> Result<Build, String> {
+        let env = std::env::var("C2_BUILD").unwrap_or_default();
+        let name = build_name(sel.unwrap_or(&env));
+        if name == DEFAULT_BUILD {
+            return Ok(Build { name, table: None });
+        }
+        let root = repo_root().ok_or_else(|| {
+            "c2scope: cannot find the repository (tools/c2builds); set C2_ROOT".to_string()
+        })?;
+        let p = root.join("tools").join("c2builds").join(format!("{}.json", name));
+        if !p.exists() {
+            // relpath(p, ROOT): the host's separator, as c2build.py prints it
+            let sep = std::path::MAIN_SEPARATOR;
+            return Err(format!("C2_BUILD={}: no build table tools{sep}c2builds{sep}{}.json", name, name));
+        }
+        let text = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        let table: Value =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {}", p.display(), e))?;
+        Ok(Build {
+            name,
+            table: Some(table),
+        })
+    }
+
+    /// The build named by `sel` (a `--c2` value), else `C2_BUILD`, else 14.00.
+    pub fn select(sel: Option<&str>) -> Build {
+        Self::try_select(sel).unwrap_or_else(|e| die(&e))
+    }
+
+    /// A key of the table (c2build.get).
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.table.as_ref().and_then(|t| t.get(key)).filter(|v| !v.is_null())
+    }
+}
+
+pub fn read_json(path: &str) -> Value {
+    let text = std::fs::read(path).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
+    serde_json::from_slice(&text).unwrap_or_else(|e| die(&format!("{}: {}", path, e)))
+}
+
+/// c2trace.func_pat: `Class::method` -> `?method@Class@`, `C::C` -> `??0C@`, `::f` -> `?f@@`; others unchanged.
+pub fn func_pat(pat: &str) -> String {
+    if pat.is_empty() || !pat.contains("::") {
+        return pat.to_string();
+    }
+    let parts: Vec<&str> = pat.split("::").filter(|x| !x.is_empty()).collect();
+    if parts.is_empty() {
+        return pat.to_string();
+    }
+    let name = parts[parts.len() - 1];
+    let scope = &parts[..parts.len() - 1];
+    let end = if scope.is_empty() { "@@" } else { "@" };
+    let rev: Vec<&str> = scope.iter().rev().cloned().collect();
+    if let Some(last) = scope.last() {
+        if name == *last || name == format!("~{}", last) {
+            return format!("??{}{}{}", if name.starts_with('~') { "1" } else { "0" }, rev.join("@"), end);
+        }
+    }
+    let mut v = vec![name];
+    v.extend(rev);
+    format!("?{}{}", v.join("@"), end)
+}
+
+/// c2trace.anon_ns: anonymous-namespace hashes removed.
+pub fn anon_ns(s: &str) -> String {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    if !s.contains("?A0x") {
+        return s.to_string();
+    }
+    RX.get_or_init(|| Regex::new(r"\?A0x[0-9a-fA-F]+@").unwrap()).replace_all(s, "?A0x@").into_owned()
+}
+
+/// c2trace.func_match: is decorated `name` selected by the --func value `pat` ('' selects everything)?
+pub fn func_match(pat: &str, name: &str) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    let p = anon_ns(&func_pat(pat));
+    let name = anon_ns(name.trim_matches('"'));
+    let (ln, lp) = (name.chars().count(), p.chars().count());
+    name.contains(&p) || (ln >= 79 && lp > ln && p.starts_with(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pats() {
+        let got: Vec<String> = ["C::m", "N::C::m", "C::C", "C::~C", "::f", "m@C"].iter().map(|p| func_pat(p)).collect();
+        assert_eq!(got, ["?m@C@", "?m@C@N@", "??0C@", "??1C@", "?f@@", "m@C"]);
+        let got: Vec<bool> = ["?m@C@@QAEXXZ", "?m@C@N@@QAEXXZ", "?m@C@O@N@@QAEXXZ", "?m@CC@@QAEXXZ", "?m@D@C@@QAEXXZ"]
+            .iter().map(|n| func_match("C::m", n)).collect();
+        assert_eq!(got, [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn x64_capstone_and_tables() {
+        let cs = capstone::Disassembler::new(true).expect("capstone.dll should load");
+        let ins = cs.disasm_one(&[0x48, 0x8b, 0x41, 0x08], 0).expect("disasm");
+        assert_eq!(ins.mnemonic, "mov");
+        assert_eq!(ins.op_str, "rax, qword ptr [rcx + 8]");
+        assert_eq!(ins.disp_offset, 3);
+        assert_eq!(ins.disp_size, 1);
+
+        let cs32 = capstone::Disassembler::new(false).expect("cs32");
+        let full = cs32.disasm_all(&[0xe8, 0x10, 0x00, 0x00, 0x00, 0xc3], 0x1000);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].mnemonic, "call");
+        assert_eq!(full[0].imm0, Some(0x1015));
+        assert!(full[0].groups.contains(&capstone::CS_GRP_CALL));
+        assert!(full[1].groups.contains(&capstone::CS_GRP_RET));
+
+        let tabs = pe::c2_1700_tables().expect("c2_1700_tables");
+        assert_eq!(tabs.k8.len(), 0x4f5);
+        assert_eq!(tabs.atom.len(), 0x4f5);
+        assert_eq!(tabs.reg_by_name.get("rcx").copied(), Some(2));
+        assert_eq!(tabs.reg_by_name.get("rsp").copied(), Some(5));
+    }
+
+    #[test]
+    fn difflib_seq_matcher() {
+        let a = vec!["a", "b", "c", "d", "e"];
+        let b = vec!["a", "x", "c", "d", "y"];
+        let ops = listing::opcodes(&a, &b);
+        assert_eq!(
+            ops,
+            vec![
+                listing::Opcode::Equal(0, 1, 0, 1),
+                listing::Opcode::Replace(1, 2, 1, 2),
+                listing::Opcode::Equal(2, 4, 2, 4),
+                listing::Opcode::Replace(4, 5, 4, 5),
+            ]
+        );
+    }
+}
+
+/// c2build._argv: take `--c2 BUILD` / `--c2=BUILD` and `--allow-local` (before any `--`) out of argv into the
+/// environment (C2_BUILD, EFFECTMINE_ALLOW_LOCAL=1), so child processes see them too.
+pub fn take_c2(a: &mut Vec<String>) {
+    let mut end = a.iter().position(|x| x == "--").unwrap_or(a.len());
+    if let Some(k) = a[..end].iter().position(|x| x == "--allow-local") {
+        std::env::set_var("EFFECTMINE_ALLOW_LOCAL", "1");
+        a.remove(k);
+        end -= 1;
+    }
+    for k in 0..end {
+        if a[k] == "--c2" && k + 1 < end {
+            std::env::set_var("C2_BUILD", &a[k + 1]);
+            a.drain(k..k + 2);
+            return;
+        }
+        if let Some(v) = a[k].strip_prefix("--c2=") {
+            std::env::set_var("C2_BUILD", v);
+            a.remove(k);
+            return;
+        }
+    }
+}

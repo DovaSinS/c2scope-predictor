@@ -1,0 +1,15 @@
+[package]
+name = "symkeys"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+indexmap.workspace = true
+rayon.workspace = true
+sched.workspace = true
+il2c.workspace = true
+lift2il.workspace = true

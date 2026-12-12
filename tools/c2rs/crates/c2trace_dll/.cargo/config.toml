@@ -1,0 +1,3 @@
+# The C DLL is built /MT: the CRT linked in (c2's folder has no VS 2022 runtime DLLs), its own FILE / strtok state.
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

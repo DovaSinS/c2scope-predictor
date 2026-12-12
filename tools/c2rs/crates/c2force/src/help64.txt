@@ -1,0 +1,46 @@
+usage: c2force.py --c2 17.00 SRC --func F [--force reg:VAR=REG ...] [--directives FILE]
+                  [--force inline:[CALLER,]CALLEE[#k]=yes|no ...] [--force inlinelog:[CALLER]]
+                  [--image EXE --va VA [--size N] | --asm-vs ORIG.txt] [--max-compiles N] [--run DRIVER.c[pp]]
+                  [--write-directives FILE] [--keep DIR] [--pairs N] [--json FILE] [-- <cl args>]
+  inline lines (`inline FUNC PATH yes|no`, docs/c2/c2force.md "Inline decisions") reach every compile of the run;
+  with an original and nothing given they are derived first, then the registers, slots and colours on them
+
+--pairs N  deriving (--asm-vs / --image): after the register, slot and colour searches' greedy steps, the top N moves
+           no step kept are tried in pairs on top of the kept ones (default 6; 0 = off; within --max-compiles, 16 a
+           search), and a move refused `interferes` with the move of the candidate holding its register to the one
+           it kept (a swap): two moves that only help together. --json `pairs`: {n, tried, kept, stages}
+
+positional arguments:
+  src
+
+options:
+  -h, --help            show this help message and exit
+  --func FUNC
+  --force FORCE
+  --directives DIRECTIVES
+  --image IMAGE         the original PE32+ executable (with --va): x64check's
+                        byte compare
+  --va VA
+  --size SIZE
+  --asm-vs ASM_VS       the original's listing (rows `+0x0000 mnem ops`)
+  --max-compiles MAX_COMPILES
+                        deriving directives: at most N forced compiles in the
+                        search (default 30)
+  --run RUN             DRIVER.c / .cpp: link both objects with it, run under
+                        wine, compare the outputs
+  --write-directives WRITE_DIRECTIVES
+                        write the directives used (given or derived) to FILE,
+                        the C2FORCE format: the file to check in beside the
+                        source and give to --directives
+  --keep KEEP
+  --slim                delete each trial compile's trace log (tens of MB)
+                        once it is read; base/ and forced/ keep theirs,
+                        listings and objects stay (C2FORCE_SLIM=1 the same)
+  --json FILE           the run's record (main writes it): verdict MATCH /
+                        STUCK / REVIEW (or DONE without an original), edits,
+                        return_review, call_review, pairs
+  --pairs N             deriving: after each search's greedy steps, try the
+                        top N moves no step kept in pairs on top of the kept
+                        ones (default 6; 0 = off), and a move refused
+                        `interferes` with the move of the candidate that holds
+                        its register; within --max-compiles

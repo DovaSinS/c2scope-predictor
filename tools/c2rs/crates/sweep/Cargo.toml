@@ -1,0 +1,15 @@
+[package]
+name = "sweep"
+version.workspace = true
+edition.workspace = true
+description = "agent L's ports: calleesum.py, tsweep.py (the sweep), helpersweep.py, sulever.py, constregs.py x86"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+il2c.workspace = true
+lift2il.workspace = true
+regex.workspace = true
+ncolsim.workspace = true
+serde_json.workspace = true
+symkeys.workspace = true

@@ -1,0 +1,1981 @@
+{
+ "symkeys_sort_ret": "51103972",
+ "symkeys_wt_op0": "2bf",
+ "symkeys_skip": {
+  "5113e3e0": 4,
+  "5113e460": 4,
+  "51143ca0": 4,
+  "51143cd0": 4
+ },
+ "version": "15.00.30729.1",
+ "c2_sha256": "e3dd31ec4cb066fdf27cea24efc37944bb9d6a2720e6310213217e571f288404",
+ "image_base": "51030000",
+ "patch": {
+  "cave_rva": "2164c0",
+  "text_vsize": "2154bc",
+  "entry_rva": "210029",
+  "iat_loadlibrarya": "10b8",
+  "file_delta": "c00",
+  "nsec": 4
+ },
+ "setup": {
+  "from": "../spore-decomp/work/toolchain/vc9sp1/VC",
+  "sdk": "../spore-decomp/work/toolchain/vc9sp1/WinSDK",
+  "sal": ""
+ },
+ "dll": {
+  "gdump": "1",
+  "grhash": "5125b9c0",
+  "gnew": "512582c8",
+  "regname": "51040080",
+  "opname": "5103eb78",
+  "ehop": "326",
+  "ulabop": "34b",
+  "fename": "1"
+ },
+ "functions": {
+  "@HandleCurrUncolorable@8": [
+   "30190",
+   371,
+   "pdb",
+   "?HandleCurrUncolorable@@YIPAUtagBV@@PAUtagSYM@@W4GLOBREGLASS_ENUM@@@Z"
+  ],
+  "@dop2_PreLowerGlobalOpts@4": [
+   "1257a0",
+   652,
+   "pdb",
+   "?dop2_PreLowerGlobalOpts@@YIHPAUtagFUNC@@@Z"
+  ],
+  "@dop2_Codegen@4": [
+   "125a40",
+   737,
+   "pdb",
+   "?dop2_Codegen@@YIHPAUtagFUNC@@@Z"
+  ],
+  "@dop2_CodegenUpdate@4": [
+   "125e80",
+   546,
+   "pdb",
+   "?dop2_CodegenUpdate@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@RegSimpleAssignBody@4": [
+   "f82f0",
+   641,
+   "pdb",
+   "?RegSimpleAssignBody@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@RegAssign@8": [
+   "f88b0",
+   1254,
+   "pdb",
+   "?RegAssign@@YIPAUtagSYM@@PAUtagTUPLE@@0@Z"
+  ],
+  "@dop2_CodegenFinish@4": [
+   "126110",
+   238,
+   "pdb",
+   "?dop2_CodegenFinish@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@CmdSetNextPos@8": [
+   "1c8ca0",
+   79,
+   "pdb",
+   "?CmdSetNextPos@@YIXGPAK@Z"
+  ],
+  "@dop2_GlobalRegAlloc@4": [
+   "125dd0",
+   170,
+   "pdb",
+   "?dop2_GlobalRegAlloc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@Globregs@4": [
+   "748d0",
+   869,
+   "pdb",
+   "?Globregs@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GrgIdentifyCandidates@4": [
+   "74700",
+   448,
+   "pdb",
+   "?GrgIdentifyCandidates@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@dop2_PostLowerPreRegAllocGlobalOpts@4": [
+   "125d30",
+   154,
+   "pdb",
+   "?dop2_PostLowerPreRegAllocGlobalOpts@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgEarlyTailDup@4": [
+   "482e0",
+   842,
+   "pdb",
+   "?FgEarlyTailDup@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@Color@4": [
+   "2f880",
+   1878,
+   "pdb",
+   "?Color@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@Spillcosts@12": [
+   "329e0",
+   4350,
+   "pdb",
+   "?Spillcosts@@YIXPAUtagFUNC@@W4GLOBREGLASS_ENUM@@PAUtagBV@@@Z"
+  ],
+  "@SpillObvious@16": [
+   "33af0",
+   515,
+   "pdb",
+   "?SpillObvious@@YIXPAUtagFUNC@@W4GLOBREGLASS_ENUM@@PAUtagBV@@2@Z"
+  ],
+  "@InsertInList@8": [
+   "33f00",
+   123,
+   "pdb",
+   "?InsertInList@@YIPAUtagSYM@@PAU1@0@Z"
+  ],
+  "@ChoosePhysReg@12": [
+   "36f30",
+   1790,
+   "pdb",
+   "?ChoosePhysReg@@YIXPAUtagSYM@@W4GLOBREGLASS_ENUM@@PAUtagBV@@@Z"
+  ],
+  "@InsertSplitPoints@28": [
+   "35a30",
+   5369,
+   "pdb",
+   "?InsertSplitPoints@@YIPAUtagBV@@PAUtagFUNC@@PAUtagSYM@@W4GLOBREGLASS_ENUM@@PAU1@33H@Z"
+  ],
+  "@OrderGlobregs@12": [
+   "33d00",
+   493,
+   "pdb",
+   "?OrderGlobregs@@YIPAUtagBV@@PAUtagFUNC@@W4GLOBREGLASS_ENUM@@PAU1@@Z"
+  ],
+  "@Schedule@8": [
+   "1a9d20",
+   315,
+   "pdb",
+   "?Schedule@@YIXPAUtagFUNC@@H@Z"
+  ],
+  "@SpillOrDefer@12": [
+   "2ffe0",
+   421,
+   "pdb",
+   "?SpillOrDefer@@YIPAUtagBV@@PAUtagSYM@@PAUtagFUNC@@W4GLOBREGLASS_ENUM@@@Z"
+  ],
+  "@InsertByBenefit@8": [
+   "33f80",
+   208,
+   "pdb",
+   "?InsertByBenefit@@YIPAUtagSYM@@PAU1@0@Z"
+  ],
+  "@InsertNewGlobregs@8": [
+   "359b0",
+   122,
+   "pdb",
+   "?InsertNewGlobregs@@YIPAUtagSYM@@PAUtagBV@@PAU1@@Z"
+  ],
+  "@FgCoalesceLabels@4": [
+   "43510",
+   293,
+   "pdb",
+   "?FgCoalesceLabels@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@EncEmitFunc@4": [
+   "3fcb0",
+   774,
+   "pdb",
+   "?EncEmitFunc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@EncSetOffsets@12": [
+   "40a00",
+   1662,
+   "pdb",
+   "?EncSetOffsets@@YIXPAUtagFUNC@@EE@Z"
+  ],
+  "@Encode@4": [
+   "40600",
+   851,
+   "pdb",
+   "?Encode@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@dop2_EncodeAndRelated@4": [
+   "126440",
+   184,
+   "pdb",
+   "?dop2_EncodeAndRelated@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@dop2_PreEncode@4": [
+   "1262e0",
+   334,
+   "pdb",
+   "?dop2_PreEncode@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@dop2_FinalFlowOpts@4": [
+   "126210",
+   196,
+   "pdb",
+   "?dop2_FinalFlowOpts@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgCodeMotion@4": [
+   "4dd20",
+   1724,
+   "pdb",
+   "?FgCodeMotion@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@SchSelectInstrs@4": [
+   "1aa260",
+   469,
+   "pdb",
+   "?SchSelectInstrs@@YIHI@Z"
+  ],
+  "@SchSchedGraph@4": [
+   "1aa040",
+   529,
+   "pdb",
+   "?SchSchedGraph@@YIXPAUtagDAGGRAPH@@@Z"
+  ],
+  "@SchAddToReadyList@4": [
+   "1aa440",
+   135,
+   "pdb",
+   "?SchAddToReadyList@@YIXPAUtagDAGNODE@@@Z"
+  ],
+  "@SchComputeStaticPriority@4": [
+   "1a9e60",
+   462,
+   "pdb",
+   "?SchComputeStaticPriority@@YIXPAUtagDAGGRAPH@@@Z"
+  ],
+  "@MscClean@4": [
+   "ba710",
+   3060,
+   "pdb",
+   "?MscClean@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MdmSuperHack@4": [
+   "1ffe50",
+   1668,
+   "pdb",
+   "?MdmSuperHack@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@RemoveSplitGlobregs@4": [
+   "34060",
+   68,
+   "pdb",
+   "?RemoveSplitGlobregs@@YIPAUtagSYM@@PAU1@@Z"
+  ],
+  "@dop2_PostCodegenFlowOpts@4": [
+   "1260b0",
+   88,
+   "pdb",
+   "?dop2_PostCodegenFlowOpts@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LateGlobalOptimize@16": [
+   "1819c0",
+   322,
+   "pdb",
+   "?LateGlobalOptimize@@YIXPAUtagFUNC@@HHH@Z"
+  ],
+  "@FPColor@4": [
+   "1d9750",
+   647,
+   "pdb",
+   "?FPColor@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FPSpillcosts@8": [
+   "1da2f0",
+   2439,
+   "pdb",
+   "?FPSpillcosts@@YIXPAUtagFUNC@@PAUtagBV@@@Z"
+  ],
+  "@FPRemoveSplitGlobregs@8": [
+   "1dea80",
+   352,
+   "pdb",
+   "?FPRemoveSplitGlobregs@@YIPAUtagSYM@@PAU1@PAUtagBV@@@Z"
+  ],
+  "@RegBuildGlobalConflict@4": [
+   "f9c30",
+   3575,
+   "pdb",
+   "?RegBuildGlobalConflict@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@RegResetRegMap@4": [
+   "faa30",
+   177,
+   "pdb",
+   "?RegResetRegMap@@YIXPAUtagTUPLE@@@Z"
+  ],
+  "@RegSpill@12": [
+   "f8e80",
+   1299,
+   "pdb",
+   "?RegSpill@@YIXKPAUtagTUPLE@@0@Z"
+  ],
+  "@RegFixConflict@8": [
+   "faaf0",
+   1187,
+   "pdb",
+   "?RegFixConflict@@YIXPAUtagTUPLE@@K@Z"
+  ],
+  "@Spill@8": [
+   "39660",
+   1431,
+   "pdb",
+   "?Spill@@YIXPAUtagFUNC@@PAUtagSYM@@@Z"
+  ],
+  "@CmdSubstDef@12": [
+   "1cb530",
+   443,
+   "pdb",
+   "?CmdSubstDef@@YIPAUtagBV@@PAUtagSYM@@KPAU1@@Z"
+  ],
+  "@ColRemoveGlobregFromHashTable@8": [
+   "3a940",
+   212,
+   "pdb",
+   "?ColRemoveGlobregFromHashTable@@YIXPAUtagSYM@@H@Z"
+  ],
+  "@RestrictToReg@4": [
+   "3d5c0",
+   273,
+   "pdb",
+   "?RestrictToReg@@YIHPAUtagSYM@@@Z"
+  ],
+  "@ForceSingleBlockLives@4": [
+   "3d540",
+   121,
+   "pdb",
+   "?ForceSingleBlockLives@@YIXPAUtagSYM@@@Z"
+  ],
+  "@ForceNoAirlocks@4": [
+   "3d410",
+   290,
+   "pdb",
+   "?ForceNoAirlocks@@YIXPAUtagSYM@@@Z"
+  ],
+  "@BetterToDefer@4": [
+   "3bf40",
+   238,
+   "pdb",
+   "?BetterToDefer@@YIHPAUtagSYM@@@Z"
+  ],
+  "@FoldAwaySplitGlobreg@4": [
+   "3c040",
+   257,
+   "pdb",
+   "?FoldAwaySplitGlobreg@@YIHPAUtagSYM@@@Z"
+  ],
+  "@TryToRecalc@4": [
+   "3c2f0",
+   4137,
+   "pdb",
+   "?TryToRecalc@@YIXPAUtagSYM@@@Z"
+  ],
+  "@UpdateAffectedGlobregs@20": [
+   "37850",
+   2255,
+   "pdb",
+   "?UpdateAffectedGlobregs@@YIPAUtagBV@@PAUtagFUNC@@W4GLOBREGLASS_ENUM@@PAUtagSYM@@PAU1@3@Z"
+  ],
+  "@CmdUpdateCost@12": [
+   "1c9aa0",
+   321,
+   "pdb",
+   "?CmdUpdateCost@@YIXPAUtagTUPLE@@PAUtagSYM@@PAUtagBLOCK@@@Z"
+  ],
+  "@CmdProcessBytePressure@12": [
+   "1ca800",
+   1030,
+   "pdb",
+   "?CmdProcessBytePressure@@YIPAUtagTUPLE@@PAU1@PAUtagBV@@PAUtagSYM@@@Z"
+  ],
+  "@GrgNewGlobreg@4": [
+   "79d10",
+   220,
+   "pdb",
+   "?GrgNewGlobreg@@YIPAUtagSYM@@PAU1@@Z"
+  ],
+  "@NewLiveRanges@4": [
+   "34a20",
+   1344,
+   "pdb",
+   "?NewLiveRanges@@YIXPAUtagSYM@@@Z"
+  ],
+  "@RewriteSplitGlobregs@12": [
+   "352f0",
+   1723,
+   "pdb",
+   "?RewriteSplitGlobregs@@YIXPAUtagFUNC@@PAUtagCOBLOCKLIST@@PAUtagBV@@@Z"
+  ],
+  "@GrgAirlockEnterloads@12": [
+   "778d0",
+   1077,
+   "pdb",
+   "?GrgAirlockEnterloads@@YIXPAUtagFUNC@@PAUtagBLOCK@@H@Z"
+  ],
+  "@AlignmentWins@8": [
+   "40960",
+   144,
+   "pdb",
+   "?AlignmentWins@@YIHPAUtagTUPLE@@H@Z"
+  ],
+  "@FgCoalesceLabel@8": [
+   "436f0",
+   94,
+   "pdb",
+   "?FgCoalesceLabel@@YIXPAUtagTUPLE@@0@Z"
+  ],
+  "@FgCrossJumpRemove@4": [
+   "4b060",
+   981,
+   "pdb",
+   "?FgCrossJumpRemove@@YIPAUtagTUPLE@@PAU1@@Z"
+  ],
+  "@FgDoCommonHeadMerge@8": [
+   "4dac0",
+   603,
+   "pdb",
+   "?FgDoCommonHeadMerge@@YIHPAUtagTUPLE@@0@Z"
+  ],
+  "@FgDoCommonTailMerge@20": [
+   "4d2b0",
+   1355,
+   "pdb",
+   "?FgDoCommonTailMerge@@YIHPAUtagFUNC@@PAUtagTUPLE@@1KPAH@Z"
+  ],
+  "@FgDoLateFlowOpts@8": [
+   "49150",
+   384,
+   "pdb",
+   "?FgDoLateFlowOpts@@YIXPAUtagFUNC@@W4FG_MERGE_ENUM@@@Z"
+  ],
+  "@FgDoLateFlowOptsOnce@20": [
+   "49500",
+   1693,
+   "pdb",
+   "?FgDoLateFlowOptsOnce@@YIHPAUtagFUNC@@W4FG_MERGE_ENUM@@PAUtagFGDAGGRAPH@@2PAH@Z"
+  ],
+  "@FgInsertAirlockBlock@16": [
+   "455f0",
+   1129,
+   "pdb",
+   "?FgInsertAirlockBlock@@YIPAUtagBLOCK@@PAUtagFUNC@@PAUtagARC@@PAU1@2@Z"
+  ],
+  "@FgMdInstrsMatch@8": [
+   "465b0",
+   476,
+   "pdb",
+   "?FgMdInstrsMatch@@YIEPAUtagTUPLE@@0@Z"
+  ],
+  "@FgTryCommonHeadMerge@4": [
+   "4d970",
+   317,
+   "pdb",
+   "?FgTryCommonHeadMerge@@YIHPAUtagTUPLE@@@Z"
+  ],
+  "@FgTryCommonTailMerge@8": [
+   "4d170",
+   307,
+   "pdb",
+   "?FgTryCommonTailMerge@@YIHPAUtagFUNC@@PAUtagTUPLE@@@Z"
+  ],
+  "@FgTryHeadMerge@16": [
+   "4b440",
+   1061,
+   "pdb",
+   "?FgTryHeadMerge@@YIHPAUtagTUPLE@@PAUtagFGDAGGRAPH@@1PAH@Z"
+  ],
+  "@FgTryTailMerge@16": [
+   "4ab10",
+   1340,
+   "pdb",
+   "?FgTryTailMerge@@YIHPAUtagTUPLE@@PAUtagFGDAGGRAPH@@1PAH@Z"
+  ],
+  "@LgFindLoops@8": [
+   "9dc40",
+   1598,
+   "pdb",
+   "?LgFindLoops@@YIHPAUtagFUNC@@H@Z"
+  ],
+  "?MscRVOProcessFunc@@YIXPAUtagFUNC@@@Z": [
+   "b9260",
+   1040,
+   "pdb",
+   "?MscRVOProcessFunc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@RewriteAsReal@4": [
+   "39c00",
+   738,
+   "pdb",
+   "?RewriteAsReal@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@SsaOptimizeEnd@4": [
+   "106a70",
+   449,
+   "pdb",
+   "?SsaOptimizeEnd@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@TupRemoveLabel@4": [
+   "10fec0",
+   208,
+   "pdb",
+   "?TupRemoveLabel@@YIXPAUtagTUPLE@@@Z"
+  ],
+  "@WpaRangeGlobopt@4": [
+   "122ac0",
+   532,
+   "pdb",
+   "?WpaRangeGlobopt@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@ColProcessSplitGlobregs@12": [
+   "340b0",
+   1025,
+   "pdb",
+   "?ColProcessSplitGlobregs@@YIXPAUtagFUNC@@PAUtagBV@@H@Z"
+  ],
+  "@ColorStackElements@12": [
+   "109920",
+   2018,
+   "pdb",
+   "?ColorStackElements@@YIXPAUtagFUNC@@HPAUtagBV@@@Z"
+  ],
+  "@ConsiderCandidate@40": [
+   "80830",
+   522,
+   "pdb",
+   "?ConsiderCandidate@@YIHPAUtagCANDIDATES@@PAUtagFUNC@@HHPAJPAEHH_J@Z"
+  ],
+  "@FPAddToPriorityList@8": [
+   "1dac80",
+   447,
+   "pdb",
+   "?FPAddToPriorityList@@YIPAUtagSYM@@PAUtagBV@@PAU1@@Z"
+  ],
+  "@FPCheckColorability@12": [
+   "1db1f0",
+   2804,
+   "pdb",
+   "?FPCheckColorability@@YIHPAUtagFUNC@@PAUtagSYM@@PAUtagBV@@@Z"
+  ],
+  "@FPSpillWorthless@12": [
+   "1dae50",
+   911,
+   "pdb",
+   "?FPSpillWorthless@@YIPAUtagSYM@@PAUtagFUNC@@PAU1@PAUtagBV@@@Z"
+  ],
+  "@FgCoalesceLabelGroup@12": [
+   "43760",
+   105,
+   "pdb",
+   "?FgCoalesceLabelGroup@@YIXPAUtagTUPLE@@00@Z"
+  ],
+  "@FgCoalesceLabelGroupBlks@16": [
+   "4cbf0",
+   369,
+   "pdb",
+   "?FgCoalesceLabelGroupBlks@@YIXPAUtagTUPLE@@00PAUtagFUNC@@@Z"
+  ],
+  "@GdfInsertArtificialAssigns@4": [
+   "515c0",
+   929,
+   "pdb",
+   "?GdfInsertArtificialAssigns@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GetCandidateInsertionPoint@12": [
+   "823b0",
+   115,
+   "pdb",
+   "?GetCandidateInsertionPoint@@YIPAUtagTUPLE@@PAU1@PAUtagFUNC@@PAH@Z"
+  ],
+  "@GetInlinee@28": [
+   "82a20",
+   688,
+   "pdb",
+   "?GetInlinee@@YIPAUtagFUNC@@PAUtagCANDIDATES@@PAU1@PAJHHHH@Z"
+  ],
+  "@GoptLocalCopyPropagation@4": [
+   "6e210",
+   290,
+   "pdb",
+   "?GoptLocalCopyPropagation@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@HshBuildTable@4": [
+   "7d6a0",
+   1406,
+   "pdb",
+   "?HshBuildTable@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@HshEnterAssign@8": [
+   "7e0d0",
+   532,
+   "pdb",
+   "?HshEnterAssign@@YIPAUtagSYM@@PAUtagTUPLE@@E@Z"
+  ],
+  "@InlBadCandidate@16": [
+   "81760",
+   90,
+   "pdb",
+   "?InlBadCandidate@@YIHPAUtagCALLGRAPHNODE@@PAUtagTUPLE@@HPAUtagFUNC@@@Z"
+  ],
+  "@InlCallGraphDecision@16": [
+   "810d0",
+   1436,
+   "pdb",
+   "?InlCallGraphDecision@@YIHPAUtagCALLGRAPHNODE@@PAUtagCANDIDATES@@PAUtagFUNC@@E@Z"
+  ],
+  "@Inline@4": [
+   "800d0",
+   652,
+   "pdb",
+   "?Inline@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@InlineInlinee@28": [
+   "83860",
+   2502,
+   "pdb",
+   "?InlineInlinee@@YIHPAUtagFUNC@@0PAUtagTUPLE@@11HH@Z"
+  ],
+  "@LoptRemoveEmptyLoop@8": [
+   "63960",
+   797,
+   "pdb",
+   "?LoptRemoveEmptyLoop@@YIEPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@Lower@4": [
+   "1e4270",
+   1504,
+   "pdb",
+   "?Lower@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LurUnrollModuloDoLoop@16": [
+   "ad970",
+   861,
+   "pdb",
+   "?LurUnrollModuloDoLoop@@YIXPAUtagFUNC@@PAUtagLOOP@@HH@Z"
+  ],
+  "@MscMergeSort@8": [
+   "b8a70",
+   205,
+   "pdb",
+   "?MscMergeSort@@YIPAXPAXP6IH00@Z@Z"
+  ],
+  "@Opeq@4": [
+   "1a9490",
+   103,
+   "pdb",
+   "?Opeq@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@OptFuncExpr@8": [
+   "cc5f0",
+   217,
+   "pdb",
+   "?OptFuncExpr@@YIXPAUtagFUNC@@H@Z"
+  ],
+  "@OptLeftWeightTree@4": [
+   "d37e0",
+   464,
+   "pdb",
+   "?OptLeftWeightTree@@YIPAUtagTUPLE@@PAU1@@Z"
+  ],
+  "@RdrReadProc@4": [
+   "e8d60",
+   1445,
+   "pdb",
+   "?RdrReadProc@@YIPAUtagFUNC@@PAUtagSYMBOL@@@Z"
+  ],
+  "@ShouldInlineCallTuple@32": [
+   "80f20",
+   421,
+   "pdb",
+   "?ShouldInlineCallTuple@@YIHPAUtagCANDIDATES@@PAUtagFUNC@@HHJE_J@Z"
+  ],
+  "@ShouldInlineInlinee@28": [
+   "82d70",
+   763,
+   "pdb",
+   "?ShouldInlineInlinee@@YIHPAUtagFUNC@@0PAUtagTUPLE@@1PAJHH@Z"
+  ],
+  "@StkGSBufferLevel@4": [
+   "10a110",
+   37,
+   "pdb",
+   "?StkGSBufferLevel@@YIEPAUtagSYMBOL@@@Z"
+  ],
+  "@SymAlloc@4": [
+   "10ded0",
+   469,
+   "pdb",
+   "?SymAlloc@@YIPAUtagSYM@@E@Z"
+  ],
+  "@SymAllocPool@0": [
+   "10dc40",
+   192,
+   "pdb",
+   "?SymAllocPool@@YIPAUtagSYMPOOL@@XZ"
+  ],
+  "@SymFree@4": [
+   "10e0b0",
+   196,
+   "pdb",
+   "?SymFree@@YIXPAUtagSYM@@@Z"
+  ],
+  "@SymGarbageCollection@4": [
+   "10f200",
+   120,
+   "pdb",
+   "?SymGarbageCollection@@YIHPAUtagFUNC@@@Z"
+  ],
+  "@SymInit@0": [
+   "10dd10",
+   299,
+   "pdb",
+   "?SymInit@@YIXXZ"
+  ],
+  "@SymMakeHashVar@4": [
+   "10e460",
+   109,
+   "pdb",
+   "?SymMakeHashVar@@YIPAUtagSYM@@G@Z"
+  ],
+  "@SymMakeTmpReg@4": [
+   "10e3e0",
+   109,
+   "pdb",
+   "?SymMakeTmpReg@@YIPAUtagSYM@@G@Z"
+  ],
+  "@SymMakeUserVar@4": [
+   "10e520",
+   512,
+   "pdb",
+   "?SymMakeUserVar@@YIPAUtagSYM@@PAUtagSYMBOL@@@Z"
+  ],
+  "@SymNewEquiv@16": [
+   "10ea70",
+   228,
+   "pdb",
+   "?SymNewEquiv@@YIPAUtagSYM@@PAU1@GKJ@Z"
+  ],
+  "@TupFindBlock@4": [
+   "114270",
+   19,
+   "pdb",
+   "?TupFindBlock@@YIPAUtagBLOCK@@PAUtagTUPLE@@@Z"
+  ],
+  "@TupMakeTmpReg@4": [
+   "113ca0",
+   42,
+   "pdb",
+   "?TupMakeTmpReg@@YIPAUtagTUPLE@@G@Z"
+  ],
+  "@TupMakeTmpVar@4": [
+   "113cd0",
+   39,
+   "pdb",
+   "?TupMakeTmpVar@@YIPAUtagTUPLE@@G@Z"
+  ],
+  "@colorElemental@12": [
+   "10a140",
+   961,
+   "pdb",
+   "?colorElemental@@YIHPAUtagSYM@@HH@Z"
+  ],
+  "@AddrModes@4": [
+   "1aa750",
+   432,
+   "pdb",
+   "?AddrModes@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgDFOReorderLoopRecog@8": [
+   "43340",
+   66,
+   "pdb",
+   "?FgDFOReorderLoopRecog@@YIXPAUtagFUNC@@H@Z"
+  ],
+  "@FgLowerSwitches@4": [
+   "46810",
+   161,
+   "pdb",
+   "?FgLowerSwitches@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgReturnValueMerge@4": [
+   "48630",
+   1209,
+   "pdb",
+   "?FgReturnValueMerge@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgSimpleFoldCmps@4": [
+   "4ea40",
+   540,
+   "pdb",
+   "?FgSimpleFoldCmps@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GdfCalcAvail@8": [
+   "56370",
+   159,
+   "pdb",
+   "?GdfCalcAvail@@YIXPAUtagBLOCK@@0@Z"
+  ],
+  "@GdfInsertAssertions@4": [
+   "51f10",
+   687,
+   "pdb",
+   "?GdfInsertAssertions@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GdfRemoveDeadStores@8": [
+   "53640",
+   1124,
+   "pdb",
+   "?GdfRemoveDeadStores@@YIXPAUtagBLOCK@@0@Z"
+  ],
+  "@GlobalOptimize@4": [
+   "67260",
+   2525,
+   "pdb",
+   "?GlobalOptimize@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GoptCanonicalize@4": [
+   "688b0",
+   7855,
+   "pdb",
+   "?GoptCanonicalize@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GoptCleanUp@4": [
+   "72a10",
+   2385,
+   "pdb",
+   "?GoptCleanUp@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GoptConstantFoldCompareBlk@12": [
+   "73840",
+   1712,
+   "pdb",
+   "?GoptConstantFoldCompareBlk@@YIXPAUtagBLOCK@@PAUtagFUNC@@H@Z"
+  ],
+  "@GoptOptimizeBlock@8": [
+   "6e340",
+   288,
+   "pdb",
+   "?GoptOptimizeBlock@@YIXPAUtagBLOCK@@PAUtagFUNC@@@Z"
+  ],
+  "@GoptOptimizeLoop@8": [
+   "6e680",
+   328,
+   "pdb",
+   "?GoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@GoptRemoveAssumes@4": [
+   "6afd0",
+   395,
+   "pdb",
+   "?GoptRemoveAssumes@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GoptReverseCopyProp@4": [
+   "6b360",
+   1121,
+   "pdb",
+   "?GoptReverseCopyProp@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GoptSingleUseCopyProp@4": [
+   "6c510",
+   5644,
+   "pdb",
+   "?GoptSingleUseCopyProp@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@GoptTermFunc@4": [
+   "68160",
+   280,
+   "pdb",
+   "?GoptTermFunc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@ItfFuncInterf2@4": [
+   "987a0",
+   5991,
+   "pdb",
+   "?ItfFuncInterf2@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LoFinalLower@4": [
+   "1ce2d0",
+   8022,
+   "pdb",
+   "?LoFinalLower@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LoFinishFinalLower@4": [
+   "1ce040",
+   637,
+   "pdb",
+   "?LoFinishFinalLower@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LoptHoistFinalValues@8": [
+   "61bd0",
+   884,
+   "pdb",
+   "?LoptHoistFinalValues@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptInitFunc@4": [
+   "56d00",
+   593,
+   "pdb",
+   "?LoptInitFunc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LoptLinearFunctionTestReplace@8": [
+   "5df80",
+   827,
+   "pdb",
+   "?LoptLinearFunctionTestReplace@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptOptimizeLandingPadPhase1@8": [
+   "66ba0",
+   173,
+   "pdb",
+   "?LoptOptimizeLandingPadPhase1@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptStrengthReduce@12": [
+   "5b100",
+   4248,
+   "pdb",
+   "?LoptStrengthReduce@@YIXPAUtagLOOP@@PAUtagFUNC@@E@Z"
+  ],
+  "@LoptTermFunc@4": [
+   "57bc0",
+   630,
+   "pdb",
+   "?LoptTermFunc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LurUnroll@4": [
+   "a5270",
+   298,
+   "pdb",
+   "?LurUnroll@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MdmEnsureNotEndInCall@4": [
+   "202030",
+   394,
+   "pdb",
+   "?MdmEnsureNotEndInCall@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MdmInsertEntryExit@4": [
+   "1fab00",
+   484,
+   "pdb",
+   "?MdmInsertEntryExit@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MscBuildQuestion@4": [
+   "b9680",
+   176,
+   "pdb",
+   "?MscBuildQuestion@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MscProcessParams@8": [
+   "b2d30",
+   540,
+   "pdb",
+   "?MscProcessParams@@YIXPAUtagFUNC@@H@Z"
+  ],
+  "@Mul2Shift@4": [
+   "c6f90",
+   119,
+   "pdb",
+   "?Mul2Shift@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@Peeps@4": [
+   "202dc0",
+   1334,
+   "pdb",
+   "?Peeps@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@SizeOpt@4": [
+   "fe7f0",
+   100,
+   "pdb",
+   "?SizeOpt@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@Sizeext@4": [
+   "20d200",
+   234,
+   "pdb",
+   "?Sizeext@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgRemoveDuplicateArcs@4": [
+   "468c0",
+   207,
+   "pdb",
+   "?FgRemoveDuplicateArcs@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@ItfSummarizeFuncInterf@12": [
+   "96e40",
+   6080,
+   "pdb",
+   "?ItfSummarizeFuncInterf@@YIXPAUtagFUNC@@II@Z"
+  ],
+  "@LoptFindInductionVariables@4": [
+   "58d20",
+   1327,
+   "pdb",
+   "?LoptFindInductionVariables@@YIHPAUtagLOOP@@@Z"
+  ],
+  "@dop2_GetInitialTuples@0": [
+   "125120",
+   549,
+   "pdb",
+   "?dop2_GetInitialTuples@@YIPAUtagFUNC@@XZ"
+  ],
+  "@dop2_InitialOptsAndSetup@4": [
+   "125350",
+   1098,
+   "pdb",
+   "?dop2_InitialOptsAndSetup@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?dop2_InsertProfileProbes@@YIXPAUtagFUNC@@@Z": [
+   "126b60",
+   71,
+   "pdb",
+   "?dop2_InsertProfileProbes@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@AddStackElement@8": [
+   "107c20",
+   245,
+   "pdb",
+   "?AddStackElement@@YIXPAUtagSYM@@H@Z"
+  ],
+  "@CanExtendLifetime@16": [
+   "1df470",
+   1033,
+   "pdb",
+   "?CanExtendLifetime@@YIPAUtagTUPLE@@PAUtagSYM@@PAU1@1PAUtagBV@@@Z"
+  ],
+  "@CgiFinalLowerHardIntrin@4": [
+   "1baa00",
+   2564,
+   "pdb",
+   "?CgiFinalLowerHardIntrin@@YIHPAUtagTUPLE@@@Z"
+  ],
+  "@ColMakeSplitPoint@16": [
+   "3a770",
+   308,
+   "pdb",
+   "?ColMakeSplitPoint@@YIPAUtagTUPLE@@PAU1@PAUtagBV@@11@Z"
+  ],
+  "@CreateGlobregs@4": [
+   "79120",
+   602,
+   "pdb",
+   "?CreateGlobregs@@YIXPAPAUtagSYM@@@Z"
+  ],
+  "@FPInitialRegPressure@8": [
+   "1d99e0",
+   1822,
+   "pdb",
+   "?FPInitialRegPressure@@YIPAUtagBV@@PAUtagFUNC@@PAU1@@Z"
+  ],
+  "@FPMakeSplitPoint@8": [
+   "1debf0",
+   38,
+   "pdb",
+   "?FPMakeSplitPoint@@YIPAUtagTUPLE@@PAU1@PAUtagBV@@@Z"
+  ],
+  "@FPPeeps@4": [
+   "1d2090",
+   1216,
+   "pdb",
+   "?FPPeeps@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FPUpdateRegisterPressure@16": [
+   "1dc960",
+   4675,
+   "pdb",
+   "?FPUpdateRegisterPressure@@YIPAUtagBV@@PAUtagFUNC@@PAUtagSYM@@PAU1@2@Z"
+  ],
+  "@FbvSetBit@8": [
+   "266d0",
+   33,
+   "pdb",
+   "?FbvSetBit@@YIXPAUtagBV@@K@Z"
+  ],
+  "@FgDoEarlyLateFlowOptsOnce@4": [
+   "48eb0",
+   652,
+   "pdb",
+   "?FgDoEarlyLateFlowOptsOnce@@YIIPAUtagFUNC@@@Z"
+  ],
+  "@FoldTooCheapDefs@8": [
+   "30410",
+   1098,
+   "pdb",
+   "?FoldTooCheapDefs@@YIXPAUtagFUNC@@PAUtagBV@@@Z"
+  ],
+  "@GoptCommonSubExpression@12": [
+   "6fa10",
+   464,
+   "pdb",
+   "?GoptCommonSubExpression@@YIPAUtagTUPLE@@PAU1@PAUtagBLOCK@@PAUtagFUNC@@@Z"
+  ],
+  "@GoptSingleUseCopyPropLegal@12": [
+   "6db30",
+   799,
+   "pdb",
+   "?GoptSingleUseCopyPropLegal@@YIEPAUtagTUPLE@@0PAUtagSYM@@@Z"
+  ],
+  "@GrgChangeRegToImmed@12": [
+   "77ef0",
+   109,
+   "pdb",
+   "?GrgChangeRegToImmed@@YIPAUtagTUPLE@@PAU1@0PAUtagSYM@@@Z"
+  ],
+  "@HshInsertEntry@12": [
+   "7e4a0",
+   183,
+   "pdb",
+   "?HshInsertEntry@@YIPAUtagHASHENTRY@@IKG@Z"
+  ],
+  "@InsertColoredLifetimeEndSplit@16": [
+   "1dc610",
+   837,
+   "pdb",
+   "?InsertColoredLifetimeEndSplit@@YIHPAUtagTUPLE@@PAUtagSYM@@1PAUUNDOINFO@@@Z"
+  ],
+  "@ItfBuildCallInterf@20": [
+   "9a820",
+   2021,
+   "pdb",
+   "?ItfBuildCallInterf@@YIXPAUtagTUPLE@@PAUtagBV@@IPAUtagSYM@@PAUtagBLOCK@@@Z"
+  ],
+  "@ItfBuildInterference@4": [
+   "8a810",
+   2031,
+   "pdb",
+   "?ItfBuildInterference@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@LoAddCallScratchRegs@4": [
+   "1e5420",
+   1466,
+   "pdb",
+   "?LoAddCallScratchRegs@@YIXPAUtagTUPLE@@@Z"
+  ],
+  "@LoptAddCandidate@4": [
+   "5a520",
+   57,
+   "pdb",
+   "?LoptAddCandidate@@YIXPAUtagTUPLE@@@Z"
+  ],
+  "@LoptBlockMoveInit@8": [
+   "61440",
+   1927,
+   "pdb",
+   "?LoptBlockMoveInit@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptBuildAddressModes@4": [
+   "65470",
+   4933,
+   "pdb",
+   "?LoptBuildAddressModes@@YIXPAUtagLOOP@@@Z"
+  ],
+  "@LoptCleanUpLoop@8": [
+   "66d10",
+   1063,
+   "pdb",
+   "?LoptCleanUpLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptCountedLoop@8": [
+   "5da80",
+   708,
+   "pdb",
+   "?LoptCountedLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptEliminateInductionVariables@8": [
+   "5e2c0",
+   483,
+   "pdb",
+   "?LoptEliminateInductionVariables@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "@LoptFindCandidates@8": [
+   "597e0",
+   3383,
+   "pdb",
+   "?LoptFindCandidates@@YIPAUtagGOPTLIST@@PAUtagLOOP@@H@Z"
+  ],
+  "@LtcgMarkExtRef_OneSym@4": [
+   "a3fe0",
+   74,
+   "pdb",
+   "?LtcgMarkExtRef_OneSym@@YIXPAUtagSYMBOL@@@Z"
+  ],
+  "@MainCont@0": [
+   "1246e0",
+   133,
+   "pdb",
+   "?MainCont@@YIXXZ"
+  ],
+  "@MainContReal@0": [
+   "124540",
+   408,
+   "pdb",
+   "?MainContReal@@YIXXZ"
+  ],
+  "@MainEnd@0": [
+   "124770",
+   250,
+   "pdb",
+   "?MainEnd@@YIXXZ"
+  ],
+  "@MainFinal@0": [
+   "124870",
+   161,
+   "pdb",
+   "?MainFinal@@YIXXZ"
+  ],
+  "@MainInit@8": [
+   "124360",
+   466,
+   "pdb",
+   "?MainInit@@YIXHPAPAG@Z"
+  ],
+  "@MdmFlexParams@4": [
+   "2006d0",
+   2945,
+   "pdb",
+   "?MdmFlexParams@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MscCollectUsedRegs@8": [
+   "bd660",
+   612,
+   "pdb",
+   "?MscCollectUsedRegs@@YIPAUtagBV@@PAUtagFUNC@@PAH@Z"
+  ],
+  "@MscGSMakeProtectedCopy@24": [
+   "b6db0",
+   906,
+   "pdb",
+   "?MscGSMakeProtectedCopy@@YIXPAUtagFUNC@@PAUtagTUPLE@@PAUtagSYM@@11PAPAU2@@Z"
+  ],
+  "@QSortColors@12": [
+   "10a590",
+   296,
+   "pdb",
+   "?QSortColors@@YIXHHH@Z"
+  ],
+  "@SSGetUnameW@4": [
+   "debc0",
+   35,
+   "pdb",
+   "?SSGetUnameW@@YIPAGPAUtagSYMBOL@@@Z"
+  ],
+  "@SbvNext@4": [
+   "27560",
+   164,
+   "pdb",
+   "?SbvNext@@YIKPAUtagBV@@@Z"
+  ],
+  "@SplitAtMismatchedFlowJoinPoints@8": [
+   "1dbe00",
+   1254,
+   "pdb",
+   "?SplitAtMismatchedFlowJoinPoints@@YIHPAUtagFUNC@@PAUtagSYM@@@Z"
+  ],
+  "@SplitAtPostDefEndPoints@8": [
+   "1dc2f0",
+   371,
+   "pdb",
+   "?SplitAtPostDefEndPoints@@YIHPAUtagSYM@@PAUtagTUPLE@@@Z"
+  ],
+  "@StkColorCmp@12": [
+   "10a510",
+   120,
+   "pdb",
+   "?StkColorCmp@@YIHHHH@Z"
+  ],
+  "@StkSetStackAlignment@4": [
+   "10bb40",
+   253,
+   "pdb",
+   "?StkSetStackAlignment@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@StkStackAlloc@4": [
+   "107060",
+   643,
+   "pdb",
+   "?StkStackAlloc@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@TupAlloc@4": [
+   "10f7b0",
+   92,
+   "pdb",
+   "?TupAlloc@@YIPAUtagTUPLE@@E@Z"
+  ],
+  "@TupFree@4": [
+   "10f820",
+   483,
+   "pdb",
+   "?TupFree@@YIXPAUtagTUPLE@@@Z"
+  ],
+  "@TupMakeBranch@28": [
+   "1136e0",
+   221,
+   "pdb",
+   "?TupMakeBranch@@YIPAUtagTUPLE@@KEPAU1@00P6IX00@Z0@Z"
+  ],
+  "@TupMakeCall@28": [
+   "1132e0",
+   123,
+   "pdb",
+   "?TupMakeCall@@YIPAUtagTUPLE@@KGPAU1@0EP6IX00@Z0@Z"
+  ],
+  "@TupMakePragma@4": [
+   "113be0",
+   30,
+   "pdb",
+   "?TupMakePragma@@YIPAUtagTUPLE@@K@Z"
+  ],
+  "@TupMakeQuestion@36": [
+   "112be0",
+   289,
+   "pdb",
+   "?TupMakeQuestion@@YIPAUtagTUPLE@@KGPAU1@000EP6IX00@Z0@Z"
+  ],
+  "@UndoRegCandidate@12": [
+   "77d10",
+   467,
+   "pdb",
+   "?UndoRegCandidate@@YIXPAUtagFUNC@@PAUtagSYM@@PAUtagTUPLE@@@Z"
+  ],
+  "@WrnEmitWarnings@4": [
+   "116fc0",
+   317,
+   "pdb",
+   "?WrnEmitWarnings@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@X87MapGFxToSTx@4": [
+   "1d48d0",
+   278,
+   "pdb",
+   "?X87MapGFxToSTx@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@allotemp@8": [
+   "1f8020",
+   113,
+   "pdb",
+   "?allotemp@@YIJJJ@Z"
+  ],
+  "@datalloc@4": [
+   "1f7c80",
+   416,
+   "pdb",
+   "?datalloc@@YIJPAUtagSYMBOL@@@Z"
+  ],
+  "@getsym@4": [
+   "d7c00",
+   1536,
+   "pdb",
+   "?getsym@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@tailmatch@12": [
+   "128380",
+   94,
+   "pdb",
+   "?tailmatch@@YIHPBG0H@Z"
+  ],
+  "@BuildLiveOnEntryAndExitSets@4": [
+   "1d4e20",
+   975,
+   "pdb",
+   "?BuildLiveOnEntryAndExitSets@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@FgCanMoveCode@12": [
+   "4e3f0",
+   237,
+   "pdb",
+   "?FgCanMoveCode@@YIPAUtagTUPLE@@PAU1@0PAUtagFUNC@@@Z"
+  ],
+  "@GoptCopyPropagation@4": [
+   "702a0",
+   1051,
+   "pdb",
+   "?GoptCopyPropagation@@YIEPAUtagTUPLE@@@Z"
+  ],
+  "@LoptSimpleCopyPropagate@4": [
+   "5e7e0",
+   233,
+   "pdb",
+   "?LoptSimpleCopyPropagate@@YIXPAUtagLOOP@@@Z"
+  ],
+  "?FPHoistOutOfLoop@@YIXPAUtagLOOP@@PAUtagTUPLE@@PAUtagSYM@@PAUtagBV@@PAUtagFUNC@@@Z": [
+   "1decf0",
+   1512,
+   "pdb",
+   "?FPHoistOutOfLoop@@YIXPAUtagLOOP@@PAUtagTUPLE@@PAUtagSYM@@PAUtagBV@@PAUtagFUNC@@@Z"
+  ],
+  "?FgDeleteTuples@@YIXPAUtagBLOCK@@E@Z": [
+   "44d90",
+   178,
+   "pdb",
+   "?FgDeleteTuples@@YIXPAUtagBLOCK@@E@Z"
+  ],
+  "?FgDeleteUnusedLabels@@YIXPAUtagFUNC@@@Z": [
+   "437d0",
+   102,
+   "pdb",
+   "?FgDeleteUnusedLabels@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?FgFlowOpts@@YIHPAUtagFUNC@@@Z": [
+   "4c930",
+   465,
+   "pdb",
+   "?FgFlowOpts@@YIHPAUtagFUNC@@@Z"
+  ],
+  "?FgInsertSafeAirlockBlock2@@YIPAUtagBLOCK@@PAUtagFUNC@@PAUtagARC@@PAU1@2PAPAU1@@Z": [
+   "45a60",
+   333,
+   "pdb",
+   "?FgInsertSafeAirlockBlock2@@YIPAUtagBLOCK@@PAUtagFUNC@@PAUtagARC@@PAU1@2PAPAU1@@Z"
+  ],
+  "?FgRemoveAllDeadCodeAfterBranchOrReturn@@YIXPAUtagFUNC@@@Z": [
+   "48be0",
+   424,
+   "pdb",
+   "?FgRemoveAllDeadCodeAfterBranchOrReturn@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?FgRemoveDeadRelocatedLabels@@YIXXZ": [
+   "46b60",
+   61,
+   "pdb",
+   "?FgRemoveDeadRelocatedLabels@@YIXXZ"
+  ],
+  "?FgRemoveLabelIfUnused@@YIEPAUtagTUPLE@@@Z": [
+   "438d0",
+   74,
+   "pdb",
+   "?FgRemoveLabelIfUnused@@YIEPAUtagTUPLE@@@Z"
+  ],
+  "?FgRemoveUnusedCodeBlock@@YIXPAUtagFUNC@@PAUtagTUPLE@@@Z": [
+   "4a7a0",
+   408,
+   "pdb",
+   "?FgRemoveUnusedCodeBlock@@YIXPAUtagFUNC@@PAUtagTUPLE@@@Z"
+  ],
+  "?FgTransferLabelRefs@@YIXPAUtagTUPLE@@0@Z": [
+   "44c30",
+   56,
+   "pdb",
+   "?FgTransferLabelRefs@@YIXPAUtagTUPLE@@0@Z"
+  ],
+  "?GoptDeleteTuples@@YIXPAUtagBLOCK@@H@Z": [
+   "67de0",
+   276,
+   "pdb",
+   "?GoptDeleteTuples@@YIXPAUtagBLOCK@@H@Z"
+  ],
+  "?HoistOutOfLoop@@YIHPAUtagLOOP@@PAUtagTUPLE@@PAUtagSYM@@PAUtagFUNC@@@Z": [
+   "3d800",
+   728,
+   "pdb",
+   "?HoistOutOfLoop@@YIHPAUtagLOOP@@PAUtagTUPLE@@PAUtagSYM@@PAUtagFUNC@@@Z"
+  ],
+  "?InsertConstraintAirLockBlockBetween@@YIPAUtagBLOCK@@PAUtagFUNC@@PAU1@PAUtagARC@@1@Z": [
+   "1d55e0",
+   123,
+   "pdb",
+   "?InsertConstraintAirLockBlockBetween@@YIPAUtagBLOCK@@PAUtagFUNC@@PAU1@PAUtagARC@@1@Z"
+  ],
+  "?LgBuildLoopGraph@@YIXPAUtagFUNC@@H@Z": [
+   "9d890",
+   694,
+   "pdb",
+   "?LgBuildLoopGraph@@YIXPAUtagFUNC@@H@Z"
+  ],
+  "?LgBuildLoopGraphMinimal@@YIXPAUtagFUNC@@H@Z": [
+   "9d820",
+   103,
+   "pdb",
+   "?LgBuildLoopGraphMinimal@@YIXPAUtagFUNC@@H@Z"
+  ],
+  "?LgoDelete@@YIXPAUtagFUNC@@@Z": [
+   "182560",
+   208,
+   "pdb",
+   "?LgoDelete@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?MscSWEqualize@@YIXPAUtagFUNC@@QAPAUtagSHRINKLOC@@1@Z": [
+   "bcae0",
+   734,
+   "pdb",
+   "?MscSWEqualize@@YIXPAUtagFUNC@@QAPAUtagSHRINKLOC@@1@Z"
+  ],
+  "?MscShrinkWrap@@YIPAUtagTUPLE@@PAUtagFUNC@@PAU1@@Z": [
+   "bb400",
+   2699,
+   "pdb",
+   "?MscShrinkWrap@@YIPAUtagTUPLE@@PAUtagFUNC@@PAU1@@Z"
+  ],
+  "?PogoFixOPEXITGOTOs@@YIXPAUtagFUNC@@@Z": [
+   "15d090",
+   492,
+   "pdb",
+   "?PogoFixOPEXITGOTOs@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?PogoLowerProbes@@YIXPAUtagFUNC@@@Z": [
+   "158c90",
+   384,
+   "pdb",
+   "?PogoLowerProbes@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?PogoOptRemoveDeadCode@@YIXPAUtagFUNC@@@Z": [
+   "16d410",
+   467,
+   "pdb",
+   "?PogoOptRemoveDeadCode@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?PogoPrepAnalyzeCallSites@@YIXPAUtagFUNC@@@Z": [
+   "170680",
+   981,
+   "pdb",
+   "?PogoPrepAnalyzeCallSites@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?SehRemoveExceptNodes@@YIXPAUtagFUNC@@@Z": [
+   "1a8950",
+   453,
+   "pdb",
+   "?SehRemoveExceptNodes@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?TupRemoveRange@@YIXPAUtagTUPLE@@0@Z": [
+   "10ffe0",
+   162,
+   "pdb",
+   "?TupRemoveRange@@YIXPAUtagTUPLE@@0@Z"
+  ],
+  "?WvmFinLowerExcept@@YIXPAUtagFUNC@@@Z": [
+   "13b070",
+   4027,
+   "pdb",
+   "?WvmFinLowerExcept@@YIXPAUtagFUNC@@@Z"
+  ]
+ },
+ "probes": {
+  "5105fc8c": "@Color@4+pop",
+  "510671a9": "@ChoosePhysReg@12+cand",
+  "51063a05": "@Spillcosts@12+blkend",
+  "51063a15": "@Spillcosts@12+died",
+  "51063a4e": "@Spillcosts@12+liveref",
+  "51063a5c": "@Spillcosts@12+livethru",
+  "51064079": "@RemoveSplitGlobregs@4+splitrm",
+  "51066f94": "@ChoosePhysReg@12+nbr",
+  "51066fb0": "@ChoosePhysReg@12+nbrpref",
+  "51067114": "@ChoosePhysReg@12+avail",
+  "51067120": "@ChoosePhysReg@12+pref",
+  "51067502": "@ChoosePhysReg@12+partner",
+  "51063f0b": "@InsertInList@8+prefs4",
+  "51062dc6": "@Spillcosts@12+pref21",
+  "51062e1b": "@Spillcosts@12+pref22",
+  "510632cb": "@Spillcosts@12+pref23",
+  "5106334f": "@Spillcosts@12+pref24",
+  "51063410": "@Spillcosts@12+pref25",
+  "510637ca": "@Spillcosts@12+pref26",
+  "511d9ea1": "@SchComputeStaticPriority@4+edge",
+  "5112a055": "@RegBuildGlobalConflict@4+physdef",
+  "5112a22a": "@RegBuildGlobalConflict@4+kill",
+  "5112a3e5": "@RegBuildGlobalConflict@4+lastuse",
+  "5112a8ad": "@RegBuildGlobalConflict@4+lastuse_gr",
+  "5112a5d7": "@RegBuildGlobalConflict@4+tmplast",
+  "5112a650": "@RegBuildGlobalConflict@4+tmpconf",
+  "51129f65": "@RegBuildGlobalConflict@4+tmpdef",
+  "51063b42": "@SpillObvious@16+so",
+  "51067ab7": "@UpdateAffectedGlobregs@20+isp",
+  "51067c8a": "@UpdateAffectedGlobregs@20+nbr8",
+  "51067e92": "@UpdateAffectedGlobregs@20+nbr",
+  "5105fc9f": "@Color@4+poprec",
+  "51069ba2": "@Spill@8+needlives",
+  "511f9b2b": "@CmdUpdateCost@12+imm",
+  "511f9b5c": "@CmdUpdateCost@12+imm1",
+  "511f9b9a": "@CmdUpdateCost@12+two",
+  "511f9bd4": "@CmdUpdateCost@12+gen",
+  "511fa961": "@CmdProcessBytePressure@12+and",
+  "51066ce9": "@InsertSplitPoints@28+byte",
+  "51063f12": "@InsertInList@8+rec",
+  "51064d10": "@NewLiveRanges@4+piece",
+  "51065595": "@RewriteSplitGlobregs@12+usepiece",
+  "510657a2": "@RewriteSplitGlobregs@12+defpiece",
+  "510a7c30": "@GrgAirlockEnterloads@12+enter",
+  "5105f885": "@Color@4+entry"
+ },
+ "globals": {
+  "_CurFunc": "51258400",
+  "_Function": "51253cf4",
+  "_RegName": "51040080",
+  "_TupOpcodeName": "5103eb78",
+  "weights": "5125b840",
+  "_NextIntPos": "512558a0",
+  "_IntPhysRegs": "512536a0",
+  "_RegSym": "51250640",
+  "_RegOrders": "5103a4fc",
+  "_SCHED_ccc": "51255b98",
+  "_issueArray": "51255bac",
+  "_OpSchedInfoP0": "510314e8",
+  "_OpSchedInfo": "512894c8",
+  "_RegMap": "51255d58",
+  "_regAvail": "51255a3c",
+  "_Speed": "51253d10",
+  "_BvConflicts": "51255be8"
+ },
+ "slots": {
+  "sbv": {
+   "bits": 64,
+   "next": 12,
+   "words": 4
+  },
+  "v13": false
+ },
+ "hooks": {
+  "slots": [
+   "51139920=g51258400>0>0>4$,s1,g51255af8>0,g51255af4>0,s2",
+   "5113998a={SYM:ebx},ebx>0>0x1c,ebx>0>0x18",
+   "51139a3e={LOD:ecx}",
+   "51139b4a=ebx,edi,esi>4",
+   "51139bd5=ebx,{SYM:ebp>-4}",
+   "51139c1d={LOD:ecx}",
+   "5113a140={SYM:s1},g51255ae4>0,g51255af4>0",
+   "5113a179=ebx,edi>4",
+   "5113a202=ebx",
+   "5113a24b={LOD:ecx}",
+   "5113a37a={LOD:ecx}",
+   "5113a110/xa0",
+   "5113a4d9=eax",
+   "51139c64=ebp>-0xc,ebp>-8,ebp>-0x10,ebp>-0x14",
+   "51139cd4=ebp>-0xc",
+   "51139d65=g51255ae4>0,edi,ebp>-0x10,g51255af4>0,ebp>8>0x5c,ebp>8>0xb0,g51255ae0>0,g5125f5d4>0>0xd20,g51253d1c>0,ebp>8>0x48",
+   "51139f6e=ebp>0xc,ebp>-4,eax",
+   "51139ff5=esi,esi>0x3c,ecx"
+  ],
+  "symkeys": {
+   "init": "5113dd10",
+   "alloc": "5113ded0=eax,g51253cf0>0,a0,a1,a2,a3,a4,a5,a6,a7,a8/xeax>0x1c,eax",
+   "free": "5113e0e3=esi>0x1c,ebp>-4",
+   "uservar": "5113e520=eax>4$,eax,eax>0x28/xeax",
+   "equiv": "5113ea70=eax,eax>8,s3/xeax,eax>0x10,eax>0x20",
+   "splice": "510b3860=s5>0x28>0x18>4$,s5>0x14/xeax",
+   "read": "51118d60/xeax",
+   "opt": "510fc5f0=g51258400>0>0>4$",
+   "gc": "5113f200",
+   "hshwalk": "510ad6a0/xeax",
+   "hshasg": "510ae0d0/xeax",
+   "pool": "5113dc40/xeax>4>0x1c",
+   "getinl": "510b2a20=s1>4>0x28>0x18>4$,s1>4>0x14/xeax",
+   "sort": "510e8a70=a0/xebx>4~5103eb78$,ebx>0x14,eax>8,eax>0x10,eax>0x18>0x1c,eax>0x28>8,eax>0x28>0x18>0x1c,eax>0>8,eax>0>0x10,eax>0>0x18>0x1c,eax>0>0x28>8,eax>0>0x28>0x18>0x1c",
+   "sortx": "511037e0/xeax>0x28>0x28>8,eax>0x28>0x28>0x18>0x1c,eax>0x28>0x28>0x2c>0x18>0x1c,eax>0x28>0x28>0x28,eax>0x28>0x28>0>8,eax>0x28>0x28>0>0x18>0x1c,eax>0x28>0>0x28>8,eax>0x28>0>0x28>0x18>0x1c,eax>0x28>0>0x28>0x2c>0x18>0x1c,eax>0x28>0>0x28>0x28,eax>0x28>0>0x28>0>8,eax>0x28>0>0x28>0>0x18>0x1c,eax,eax>4,eax>8,eax>0x10,eax>0x28,eax>0x28>8,eax>0x28>0x10,eax>0x28>4,eax>0x28>0x18>0x1c,eax>0x28>0x18>4,eax>0x28>0x18>0x14,eax>0x28>0x18,eax>0x28>0x2c,eax>0x28>0x2c>8,eax>0x28>0x2c>0x18>0x1c,eax>0x28>0x2c>0x18>4,eax>0x28>0x2c>0x18>0x14,eax>0x28>0x28,eax>0x28>0x30>8,eax>0x28>0x30>0x18>0x14,eax>0x28>0,eax>0x28>0>8,eax>0x28>0>0x10,eax>0x28>0>4,eax>0x28>0>0x18>0x1c,eax>0x28>0>0x18>4,eax>0x28>0>0x18>0x14,eax>0x28>0>0x18,eax>0x28>0>0x2c,eax>0x28>0>0x2c>8,eax>0x28>0>0x2c>0x18>0x1c,eax>0x28>0>0x2c>0x18>4,eax>0x28>0>0x2c>0x18>0x14,eax>0x28>0>0x28,eax>0x28>0>0x30>8,eax>0x28>0>0x30>0x18>0x14,eax>0x28>0>0,eax>0x28>0>0>8,eax>0x28>0>0>0x10,eax>0x28>0>0>4,eax>0x28>0>0>0x18>0x1c,eax>0x28>0>0>0x18>4,eax>0x28>0>0>0x18>0x14,eax>0x28>0>0>0x18,eax>0x28>0>0>0x2c,eax>0x28>0>0>0x2c>8,eax>0x28>0>0>0x2c>0x18>0x1c,eax>0x28>0>0>0x2c>0x18>4,eax>0x28>0>0>0x2c>0x18>0x14,eax>0x28>0>0>0x28,eax>0x28>0>0>0x30>8,eax>0x28>0>0>0x30>0x18>0x14,eax>0x28>0>0>0,eax>0x28>0>0>0>8,eax>0x28>0>0>0>0x10,eax>0x28>0>0>0>4,eax>0x28>0>0>0>0x18>0x1c,eax>0x28>0>0>0>0x18>4,eax>0x28>0>0>0>0x18>0x14,eax>0x28>0>0>0>0x18,eax>0x28>0>0>0>0x2c,eax>0x28>0>0>0>0x2c>8,eax>0x28>0>0>0>0x2c>0x18>0x1c,eax>0x28>0>0>0>0x2c>0x18>4,eax>0x28>0>0>0>0x2c>0x18>0x14,eax>0x28>0>0>0>0x28,eax>0x28>0>0>0>0x30>8,eax>0x28>0>0>0>0x30>0x18>0x14,eax>0x28>0>0>0>0",
+   "sort3": "51103975=ebx>0x28>0>0>8,ebx>0x28>0>0>0x10,ebx>0x28>0>0>0x18>0x1c,ebx>0x28>0>0>0x28>8,ebx>0x28>0>0>0x28>0x18>0x1c,ebx>0x28>0>0>0x2c>0x18>0x1c,ebx>0x28>0>0>0x28,ebx>0x28>0>0>0>8,ebx>0x28>0>0>0>0x10,ebx>0x28>0>0>0>0x18>0x1c,ebx>0x28>0>0>0>0x2c>0x18>0x1c,ebx>0x28>0>0>0>0>8"
+  },
+  "default": [
+   "@Color@4=s1",
+   "@Spillcosts@12=s1,s2,s3"
+  ],
+  "regs": [
+   "@Color@4=g51258400>0>0>4$,g51258400>0>0x44,g51258400>0>8>0>0x1c%",
+   "@OrderGlobregs@12=s1",
+   "5105fc8c=esi,esi>0xc,esi>0x40,esi>0x24,esi>0x44,esi>0x1c,esi>0>0x1c,esi>0>4,esi>0>0>4$,ebp>-0xc",
+   "@ChoosePhysReg@12=s1/xa1,a1>0x10>0x1c~51040080$",
+   "510671a9=esi~51040080$,esi~5125b840",
+   "@SpillOrDefer@12=ecx",
+   "@HandleCurrUncolorable@8=ebx",
+   "@Spillcosts@12",
+   "51063a05=edi,ebp>-0x18,ebp>-0x10",
+   "51063a15=eax,eax>0x18,edx,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "51063a4e=eax,eax>0x18,edx,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "51063a5c=eax,edx,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "51064079=edx",
+   "51066f94=ecx,ecx>0x1c,ecx>0x20>0>0,ecx>0x20>0>4,ecx>0x20>0>8,ecx>0x40,ecx>0x10,ecx>0>0>4$,ecx>0>0x1c,ecx>0>4",
+   "51066fb0=edi,esi>4>0x1c,esi>8",
+   "51067114=ebp>8,ebp>8>0x1c,ebp>8>0x20>0>0,ebp>8>0x20>0>4,ebp>8>0x20>0>8",
+   "51067120=eax>4>0x1c,eax>8",
+   "51067502=esi,esi>0x1c,esi>0x10",
+   "@InsertInList@8=eax,eax>0x1c,eax>0x20>0>0,eax>0x20>0>4,eax>0x20>0>8,eax>0x40,eax>0x38>4>0x1c,eax>0x38>8,eax>0x38>0>4>0x1c,eax>0x38>0>8,eax>0x38>0>0>4>0x1c,eax>0x38>0>0>8/xeax,eax>4,eax>0x24,eax>0x28,eax>0x2c,eax>0x34,eax>0xc,eax>0x44,eax>0x3c>4,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "51063f0b=eax,eax>0x38>0>0>0>4>0x1c,eax>0x38>0>0>0>8,eax>0x38>0>0>0>0>4>0x1c,eax>0x38>0>0>0>0>8,eax>0x38>0>0>0>0>0>4>0x1c,eax>0x38>0>0>0>0>0>8,eax>0x38>0>0>0>0>0>0>4>0x1c,eax>0x38>0>0>0>0>0>0>8",
+   "@InsertByBenefit@8",
+   "51062dc6=edi,edi>0x1c,ebx>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "51062e1b=edi,edi>0x1c,esi>0x10>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "510632cb=edi,edi>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "5106334f=edi,edi>0x1c,ebx>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "51063410=ebx,ebx>0x1c,esi>0x10>0x1c,esi,esi>4,esi>0x1c,ebx>0x10",
+   "510637ca=ebx,ebx>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,ebx>0x10"
+  ],
+  "il_spec": "=g51258400>0>0>4$,g51258400>0>8>0>0x1c%+",
+  "il_default": [
+   "@dop2_PreLowerGlobalOpts@4",
+   "@dop2_Codegen@4",
+   "@dop2_PostLowerPreRegAllocGlobalOpts@4",
+   "@FgEarlyTailDup@4",
+   "@Globregs@4",
+   "@Color@4",
+   "@dop2_CodegenUpdate@4",
+   "@dop2_PostCodegenFlowOpts@4",
+   "@dop2_CodegenFinish@4",
+   "@LateGlobalOptimize@16",
+   "@dop2_FinalFlowOpts@4",
+   "@FgCodeMotion@4",
+   "@FgCoalesceLabels@4",
+   "@dop2_PreEncode@4",
+   "@MscClean@4",
+   "@MdmSuperHack@4",
+   "@dop2_EncodeAndRelated@4",
+   "@EncEmitFunc@4"
+  ],
+  "scratch": [
+   "@RegSimpleAssignBody@4=g51258400>0>0>4$",
+   "@RegAssign@8=s1>0x1c>0x1c,g512558a0>0>0~51040080$,s2,s2!/xeax>0x1c~51040080$,a1>0x1c>0x30>0x1c~51040080$",
+   "@CmdSetNextPos@8=eax",
+   "@Encode@4=g51258400>0>0>4$,g51258400>0>8>0>0x1c%"
+  ],
+  "sched": [
+   "@Schedule@8=g51258400>0>0>4$,g51258400>0>8>0>0x1c%",
+   "@SchSchedGraph@4=g51255b98>0",
+   "@SchAddToReadyList@4=ecx>0x1c,ecx>0x2c,ecx>0x38,ecx>0x24,ecx>0x40,ecx>0x34,g51255b98>0,ecx>0x3c,ecx>0x1c>4,ecx>0x1c>8,ecx>0x1c>0x28>8,ecx>0x1c>0x28>0>8",
+   "@SchSelectInstrs@4=g51255b98>0/xeax,g51255b98>0,g51255bac>0>0x1c,g51255bb0>0>0x1c,g51255bb4>0>0x1c",
+   "@MdmSuperHack@4=g51258400>0>0>4$,g51258400>0>8>0>0x1c%",
+   "511d9ea1=esi>0x1c,eax>0xc>0x1c,eax>0x14,eax>0x10,esi>0x3c"
+  ],
+  "scratch_x": [
+   "@RegSimpleAssignBody@4=g51258400>0>0>4$,g51253d10>0",
+   "@RegAssign@8=s1>0x1c>0x1c,g512558a0>0>0~51040080$,s2,s2!,s1>0x1c,s1>8,s1>0x1c>4,s1>0x1c>0x30>0x1c,g51255d58#9,g51255a3c#9,g512558a0>0>0/xeax>0x1c~51040080$,a1>0x1c>0x30>0x1c~51040080$,eax>0x1c,g512558a0>0>0,a1>0x1c>0x30>0x1c",
+   "@CmdSetNextPos@8=eax,ecx",
+   "@Encode@4=g51258400>0>0>4$,g51258400>0>8>0>0x1c%",
+   "@RegResetRegMap@4=eax>0x20",
+   "@RegSpill@12",
+   "@RegFixConflict@8=s2",
+   "@RegBuildGlobalConflict@4",
+   "5112a055=esi",
+   "5112a22a=edi",
+   "5112a3e5=edi",
+   "5112a8ad=esi",
+   "5112a5d7=edi",
+   "5112a650=eax",
+   "51129f65=ebx>0x1c"
+  ],
+  "regs_dec": [
+   "51063b42=eax,eax>0x1c,eax>0x24,eax>0x40,eax>0x3c>4,eax>4,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "@Spill@8=s2,s2>0x1c",
+   "@CmdSubstDef@12=s1/xa1",
+   "@ColRemoveGlobregFromHashTable@8=edi,edi>0x1c",
+   "@RestrictToReg@4=ebx/xeax",
+   "@ForceSingleBlockLives@4=s1",
+   "@ForceNoAirlocks@4=s1",
+   "@BetterToDefer@4=ebx,ecx/xeax",
+   "@FoldAwaySplitGlobreg@4=s1/xa1",
+   "51067ab7=esi",
+   "51067c8a=esi",
+   "51067e92=esi",
+   "51063f12=eax,eax>4,eax>0x24,eax>0x28,eax>0x2c,eax>0x34,eax>0xc,eax>0x44,eax>0x3c>4,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "5105fc9f=esi,esi>4,esi>0x24,esi>0x28,esi>0x2c,esi>0x34,esi>0x20>0,esi>0x3c>4,esi>0x3c>4~510389f8,esi>0x3c>0x2c>0x10,g51253d10>0",
+   "@TryToRecalc@4=s1",
+   "51069ba2=eax",
+   "511f9b2b=esi,eax",
+   "511f9b5c=esi",
+   "511f9b9a=esi",
+   "511f9bd4=esi>0x1c,eax",
+   "511fa961=edi,g51254350>0>0>0,g51254350>0>0>4,g51254350>0>0>8",
+   "51066ce9=ebp>0xc,g51254350>0>0>0,g51254350>0>0>4,g51254350>0>0>8",
+   "51064d10=eax,eax>0x1c,esi,esi>0x1c",
+   "51065595=eax,eax>0x1c,edi,edi>0x1c",
+   "510657a2=eax,eax>0x1c,ebx,ebx>0x1c",
+   "510a7c30=esi,esi>0x1c,eax",
+   "5105f885=g512582c4>0,g51253dd0>0>0x1c,g51253dd0>0>0x30>0x1c,g51253dd0>0>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g51253dd0>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c",
+   "@GrgNewGlobreg@4=eax/xeax,eax>0x1c"
+  ],
+  "regs_dec_exit": {
+   "18": 12
+  },
+  "regs_cand": [
+   "510a4799=esi,esi>0x14,esi>0xa,esi>0x18,esi>0x18>4,esi>0x18>8>0,esi>0x18>0x1c,esi>0x18>0>4$",
+   "510a4890=esi>0x18"
+  ],
+  "origin": {
+   "ra": "?RewriteAsReal@@YIXPAUtagFUNC@@@Z=g51258400>0>0>4$,g51258400>0>8>0>0x1c%"
+  }
+ },
+ "opsched": [
+  "510314e8",
+  "2be"
+ ],
+ "sched_delay_cmp": [
+  "2f",
+  "33",
+  "f"
+ ],
+ "regs_ops": {
+  "enterload": "2e0",
+  "last": "2be"
+ },
+ "force": {
+  "reg": {
+   "at": "510671d1",
+   "gr": "ebp+8",
+   "best": [
+    "ebp-4"
+   ],
+   "regavail": "51255a3c"
+  },
+  "slot": {
+   "at": "5113a0dc",
+   "nelem": "51255af8",
+   "num2sym": "51255af0",
+   "lod": "51255aec",
+   "colours": "51255ae8",
+   "ncolours": "51255ae4",
+   "func": "51253cf4",
+   "cap": "48",
+   "flags": "b0",
+   "alloca": "100",
+   "nohome": "52",
+   "cookie": "5c",
+   "gscopy": "1",
+   "overlays": "51254334",
+   "colour": "51139d81",
+   "nparams": "51255af4",
+   "step": "ebp-20",
+   "elem": {
+    "at": "5113a145",
+    "sym": "s2",
+    "ret": "s1",
+    "npar": "g51255af4"
+   }
+  },
+  "spill": {
+   "at": "51063b42",
+   "web": "eax"
+  },
+  "fpreg": {
+   "at": "51063b42",
+   "web": "eax",
+   "cls": "ebp-4",
+   "clsbase": "512582c8"
+  },
+  "swap": {
+   "at": "51103977",
+   "tup": "ebx",
+   "pre": "51103968",
+   "fpcls": "5000"
+  },
+  "sched": {
+   "pick": "511da323",
+   "region": "511da06c",
+   "ready": "51255bc4",
+   "entry": "51255ba8",
+   "exit": "51255ba4",
+   "lex": "3a",
+   "unit": "3e",
+   "fl": "40",
+   "bad": "51237940",
+   "badkind": "0",
+   "speed": "51253d10",
+   "last": "0",
+   "unitloc": "esi",
+   "busy": "5125585c",
+   "busyloc": "ebx",
+   "busyloc2": "ebp-c"
+  },
+  "scratch": {
+   "at": "51128987",
+   "tmp": "edi",
+   "leaf": "ebp+8",
+   "regmap": "51255d58",
+   "regavail": "51255a3c",
+   "conflicts": "51255be8",
+   "regsym": "51250640",
+   "next": "512558a0",
+   "list": "512536a0"
+  },
+  "flow": {
+   "tail": [
+    "5107d2b0",
+    -1,
+    "edx",
+    "ecx",
+    "-"
+   ],
+   "walk": [
+    "5107d4bd",
+    -1,
+    "ebp-5c",
+    "-",
+    "-"
+   ],
+   "size": [
+    "5107d609",
+    -1,
+    "ecx",
+    "edi",
+    "-"
+   ],
+   "copy": [
+    "5107e2a4",
+    -1,
+    "edi",
+    "eax",
+    "s3"
+   ],
+   "move": [
+    "5107e3f0",
+    4,
+    "eax",
+    "edi",
+    "-"
+   ],
+   "jcchead": [
+    "5107b440",
+    12,
+    "s1",
+    "-",
+    "-"
+   ],
+   "dohead": [
+    "5107dac0",
+    8,
+    "s1",
+    "s2",
+    "-"
+   ],
+   "ftail": [
+    "5107ab10",
+    12,
+    "s1",
+    "-",
+    "-"
+   ],
+   "cross": [
+    "5107b060",
+    4,
+    "s1",
+    "-",
+    "-"
+   ]
+  },
+  "inline": {
+   "top": "510b00d0",
+   "sict": "510b0f20",
+   "icgd": "510b10d0",
+   "cc": "510b0830",
+   "cand": "edi",
+   "node": "88",
+   "nfl": "50"
+  }
+ },
+ "absent_functions": [
+  "FgDFOReorderLoopRecogEx",
+  "GetReg",
+  "GoptOptimizeInstr",
+  "GoptQuickConstantFoldCompare",
+  "GoptRehashMemRefs",
+  "GrgFreeUnusedImmeds",
+  "Half",
+  "MdmAvoidMOBStalls",
+  "MscAvoidStoreForwardStalls",
+  "MscRVO",
+  "NColFoldTooCheap",
+  "NColor",
+  "RegSimpleAssign",
+  "Riscify",
+  "SsaOptimize",
+  "Vectorize",
+  "Vectorize_Finish"
+ ]
+}

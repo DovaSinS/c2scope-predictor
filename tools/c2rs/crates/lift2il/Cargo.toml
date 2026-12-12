@@ -1,0 +1,13 @@
+[package]
+name = "lift2il"
+version.workspace = true
+edition.workspace = true
+description = "lift2il: retail x86 machine code -> c2's IL at Lower's entry (tools/lift2il.py, w8_emit.Image, crtfp)"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+icount.workspace = true
+indexmap.workspace = true

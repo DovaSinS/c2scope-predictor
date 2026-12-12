@@ -1,0 +1,19 @@
+# c2trace.dll in Rust: the port of DLL_SRC in tools/c2trace.py (the tracer the patched c2.dll loads). 32-bit only:
+#   cargo build --release --target i686-pc-windows-msvc        (-> <target>/i686-pc-windows-msvc/release/c2trace.dll)
+# Its own workspace: the root workspace (tools/c2rs) builds 64-bit tools and excludes this crate.
+[package]
+name = "c2trace_dll"
+version = "0.1.0"
+edition = "2021"
+description = "c2trace.dll: c2.dll function-entry/exit tracer and c2force (port of tools/c2trace.py DLL_SRC)"
+
+[lib]
+name = "c2trace"
+crate-type = ["cdylib"]
+
+[workspace]
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+overflow-checks = false     # C's DWORD / int arithmetic wraps; the port relies on it

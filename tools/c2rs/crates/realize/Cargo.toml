@@ -1,0 +1,15 @@
+[package]
+name = "realize"
+version.workspace = true
+edition.workspace = true
+description = "agent M's port of tools/realize.py (the x64 / cl 17.00 path) with rwsweep's library part"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+il2c.workspace = true
+lift2il.workspace = true
+ncolsim.workspace = true
+sweep.workspace = true
+regex.workspace = true
+indexmap.workspace = true

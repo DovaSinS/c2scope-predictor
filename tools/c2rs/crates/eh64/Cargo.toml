@@ -1,0 +1,10 @@
+[package]
+name = "eh64"
+version.workspace = true
+edition.workspace = true
+description = "x64 executables read alone: tools/ehinfo64.py (C++ EH tables) and tools/frameinfo64.py (address-taken slots)"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+regex.workspace = true

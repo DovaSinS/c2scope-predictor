@@ -1,0 +1,42 @@
+# c2scope: the Rust side of the c2 tools (docs/c2/symkeys.md section 12, README.md here).
+# `cargo build --release` here builds target/release/c2scope, the `rasim` alias and the Python extension.
+[workspace]
+resolver = "2"
+exclude = ["crates/c2trace_dll"]   # agent A: 32-bit cdylib with its own workspace (i686 build only)
+members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/merges", "crates/loadcse", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/icount", "crates/eh64", "crates/degoto", "crates/il2c_od", "crates/lift2il", "crates/il2c", "crates/lift64", "crates/sweep", "crates/realize", "crates/c2force", "crates/judge"]
+default-members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/merges", "crates/loadcse", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/icount", "crates/eh64", "crates/degoto", "crates/il2c_od", "crates/lift2il", "crates/il2c", "crates/lift64", "crates/sweep", "crates/realize", "crates/c2force", "crates/judge"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+indexmap = "2"
+rayon = "1"
+c2core = { path = "crates/core" }
+rasim = { path = "crates/rasim" }
+symkeys = { path = "crates/symkeys" }
+metrics = { path = "crates/metrics" }
+trace = { path = "crates/trace" }
+ncolsim = { path = "crates/ncolsim" }
+slots = { path = "crates/slots" }
+sched = { path = "crates/sched" }
+merges = { path = "crates/merges" }
+loadcse = { path = "crates/loadcse" }
+icount = { path = "crates/icount" }
+eh64 = { path = "crates/eh64" }
+degoto = { path = "crates/degoto" }
+il2c_od = { path = "crates/il2c_od" }
+lift2il = { path = "crates/lift2il" }
+il2c = { path = "crates/il2c" }
+lift64 = { path = "crates/lift64" }
+sweep = { path = "crates/sweep" }
+realize = { path = "crates/realize" }
+c2force = { path = "crates/c2force" }
+judge = { path = "crates/judge" }
+
+[profile.release]
+opt-level = 3

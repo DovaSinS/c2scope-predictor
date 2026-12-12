@@ -1,0 +1,69 @@
+usage: From an abstract allocation edit to the C++ that realises it.  Doc: docs/c2/realize.md
+
+usage: realize.py edit    <tu.cpp> --func F EDIT [EDIT..] [--want-regs v=reg,..] [--asm-vs ORIG.s] [--top N]
+                          [--constructs a,b] [--jobs 6] [--limit N] [--list] [--keep DIR] [-- <cl args>]
+       realize.py --from-rasim auto|ANSWERS.txt|- <tu.cpp> --func F [--asm-vs ORIG.s] [--want-regs v=reg,..]
+                          [--regmap REGMAP.txt] [--max-answers N] [--max-compiles N] [--with-store] [--no-callee]
+                          [-- <cl args>]
+       realize.py --from slots|scratch <tu.cpp> --func F --asm-vs ORIG.s [--max-compiles N] [--pairs 0|1|2] [-- <cl args>]
+       realize.py measure <base.cpp> <variant.cpp> --func F [--keys] [--slots] [--scratch] [-- <cl args>]
+       realize.py pairs   <probes.cpp> [--keys] [--slots] [--scratch] [--only RE] [--diff] [-- <cl args>]
+   --c2 13.10 / 13.10.3052 / 15.00 as on every tool. --c2 17.00 (a build table with arch x64): NColor, predicted with
+   ncolsim: edits +app:V:B[:N] / -app:V:B[:N] / ref / unref / before:A:B, `--from-ncol --want-regs v=reg`, measure,
+   pairs (probe files), and a pair search over ncolsim edits (--pairs, --pair-compiles, --pair-top; docs/c2/ncolor.md
+   10, docs/c2/realize.md "cl 17.00 x64").
+   --asm-func DECORATED: the function of our listing scored
+   against --asm-vs when it is not --func itself (as tsweep's; default --func).
+
+The models answer in abstract edits; this tool goes the other way.
+
+edit     EDIT is one abstract edit in the syntax `rasim need` / `rasim want` print, or symkeys' form:
+           ref:VAR:B[:C]    one more reference to VAR in block B          unref:VAR:B    a reference fewer
+           extend:VAR:B     VAR's range reaches block B                   drop:VAR:B     the range leaves B
+           var:NAME:B[:C]   a new candidate referenced in B               P:B:+1 / -1    one more / fewer candidate in B
+           add:frame@V:n    n more frame symbol keys before V's first reference;  sub:CLS@V:n  n fewer (V earlier)
+           uses:X=N  pos:X=P  conf+:A,B  conf-:A,B    the slot model's what-ifs (c2slots.py what)
+           ins:N  drop:N    a scratch pick more before pick N / pick N gone (rasim scratch)
+           alias2:CHAIN  ptrlocal:CHAIN  subobj:CHAIN   the load-reuse levers of docs/c2/loadcse.md (they change code)
+           byval:NAME       the calls of NAME (`*`: all) that return a class by value, through a by-value inline
+                            forwarding template (rwsweep's byval family; it changes code)
+           keep:VAR[@LINE]  a store to VAR that the original keeps and ours removes as dead (the last store to VAR
+                            in the body, or the one on LINE of the TU): names the removing pass first (IL at
+                            GdfRemoveDeadStores / copy propagation / ... entries), then tries opt.md 6's constructs
+                            (address escaping before a later call, a destructible local after it, volatile, a later
+                            use of the value, a block boundary); exact = the store back and nothing else changed
+         Blocks are numbered as `c2trace.py regs --why` numbers them. The tool maps block B to source lines through
+         the trace's line info, generates every catalogued construct for that edit kind at the statement boundaries
+         of those lines (CONSTRUCTS below; docs/c2/realize.md has the measured table), compiles and traces each
+         variant once, and reports per variant: did the requested edit happen (`exact`: it and nothing else; `yes`:
+         it and the side effects listed after `also:`; `no`, with what it did instead), the code cost (`code`:
+         aligned diff of the listings with registers masked, operands kept: 0 = code-neutral; `bag`: the same as a
+         multiset without frame displacements: 0 = the same instructions in another order; `regs`: the diff with
+         registers), the registers of --want-regs, and with --asm-vs the rdiff (the ranking: tsweep.rdiff) and the
+         bdiff (0 = the match) against the original.
+         Several EDITs are realised one by one and then together. --list prints the candidates and stops.
+         `ref:V:B` / `extend:V:B` for a V that is never modified (this, a read-only parameter) has one code-neutral
+         form on 14.00 / 15.00: `if ((int)V & 1) S; else S;` around an assignment S of the block (eqif; merged
+         after Color). Differences also list `tie:A>B` (equal priorities whose defOrd order flipped).
+--from-rasim   the pipeline. ANSWERS.txt is the output of `rasim need SNAP reg:..` / `rasim want SNAP regmap.txt`
+         (`-`: stdin); `auto` makes it (regmap --all against --asm-vs, then rasim want). Three stages, stopping at
+         the first variant that reaches the goal (bdiff 0 with --asm-vs, tsweep's instruction compare and not the
+         CI rule; otherwise the wanted registers with bag 0):
+           1. each answer made of source-level edits, each edit through its code-neutral constructs;
+           2. every structural code-neutral construct that touches a block an answer names (an order answer
+              `before:A:B` is turned into blocks by `rasim need 'A>B'`), singly, then those that changed the
+              allocation's inputs without changing an instruction together (per family, and all);
+           3. stub bodies for the bodiless callees that receive a local's address (docs/c2/callee.md).
+         An answer of several edits is realised as products of each edit's best realisations; an edit without a
+         construct (canreg:, pref:, ..) is left out with a note; `before:` becomes `rasim need 'A>B'`'s edits.
+         regmap's swaps are asked of `rasim need` too. With no match, the closest variants are combined (--pairs).
+         Prints `FOUND ... <variant.cpp>` or `NOT FOUND ... closest: ...`.
+--from slots|scratch   the same with the answers of the slot model (single what-ifs and model-ranked pairs against
+         the original's slot map) or of the scratch model (rasim's re-alignment scan, singles and pairs).
+measure  what did a source change do, in abstract edits: compiles both files and prints the difference of the two
+         traces of F (per block P, references, ranges, new and lost candidates, constants, interference, copies,
+         preferences, registers, priorities) and the code cost. With --keys also the symbol-key difference.
+pairs    the same for a probe file: every function named X__base is compared with each X__<variant> in the file
+         (one compile). This is how the catalogue was measured: tests/data/realize.cpp, work/scratch/realize/.
+
+Variants are kept in work/realize/<tu>-<dirhash>[@build]/ (or --keep DIR).

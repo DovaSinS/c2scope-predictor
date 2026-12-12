@@ -1,0 +1,9 @@
+[package]
+name = "rasim"
+version.workspace = true
+edition.workspace = true
+description = "What-if simulator for c2's register-allocation priorities (VS2005 SP1 c2.dll), driven by c2trace exports"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "il2c"
+version.workspace = true
+edition.workspace = true
+description = "il2c: C++ from c2's IL (tools/il2c.py, il2c_lift.py, l2c_search.py)"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+sched.workspace = true
+degoto.workspace = true
+il2c_od.workspace = true
+lift2il.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+metrics.workspace = true
+lift64.workspace = true

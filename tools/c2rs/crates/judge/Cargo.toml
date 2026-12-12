@@ -1,0 +1,22 @@
+[package]
+name = "judge"
+version.workspace = true
+edition.workspace = true
+description = "agent O's ports (wave 3): judge.py, effectmine.py, rwsweep.py's sweep (x64)"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+il2c.workspace = true
+regex.workspace = true
+indexmap.workspace = true
+realize.workspace = true
+ncolsim.workspace = true
+sweep.workspace = true
+lift2il.workspace = true
+icount.workspace = true # agent R (effectmine frontend)
+sched.workspace = true # agent R (effectmine frontend)
+slots.workspace = true # agent S (effectmine slots)
+symkeys.workspace = true # agent S (effectmine keys)
+loadcse.workspace = true # agent S (effectmine loads child)
+serde_json.workspace = true # agent S

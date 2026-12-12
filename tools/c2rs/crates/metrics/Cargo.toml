@@ -1,0 +1,11 @@
+[package]
+name = "metrics"
+version.workspace = true
+edition.workspace = true
+description = "x64metrics' hot loops: Levenshtein distance and difflib.SequenceMatcher opcodes over interned sequences"
+
+[dependencies]
+c2core.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+trace.workspace = true

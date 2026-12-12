@@ -1,0 +1,2086 @@
+{
+ "symkeys_sort_ret": "107712e6",
+ "symkeys_wt_op0": "24a",
+ "symkeys_skip": {
+  "1076cde6": 2,
+  "1076ed2c": 2,
+  "1079770b": 3,
+  "1079f8e7": 3
+ },
+ "symkeys_free_by": "kind",
+ "symkeys_nofree": [
+  "hash",
+  "glob",
+  "other"
+ ],
+ "version": "13.10.3052",
+ "c2_sha256": "d440f00231efe276cf001cf6257b4568469c72c3033eb28d5323e6ac91f19972",
+ "image_base": "10700000",
+ "patch": {
+  "cave_rva": "165d20",
+  "text_vsize": "164d17",
+  "entry_rva": "af7f",
+  "iat_loadlibrarya": "166144"
+ },
+ "dll": {
+  "ilpas_off": "24",
+  "gdump": "1",
+  "gsbv32": "1",
+  "gloop": "a6",
+  "grhash": "108807b4",
+  "gnew": "10882154",
+  "gspb": "16",
+  "gsps": "18",
+  "gspl": "1c",
+  "gloopp": "9c",
+  "regname": "10867e40",
+  "opname": "10874360",
+  "opcount": "24a",
+  "blk": "18",
+  "len": "16",
+  "mem": "2c",
+  "fename": "1",
+  "ehop": "2ad",
+  "ulabop": "2d0",
+  "fcoff": "16",
+  "fpdump": "1"
+ },
+ "functions": {
+  "@MainInit@8": [
+   "881e",
+   205,
+   "high",
+   "sig 1.00 from 6030 rva a3cb"
+  ],
+  "@LtcgMarkExtRef_OneSym@4": [
+   "bf37",
+   31,
+   "high",
+   "sig 1.00 from 6030 rva b1a6"
+  ],
+  "@FPRemoveSplitGlobregs@8": [
+   "e293",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@FPInitialRegPressure@8": [
+   "10856",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@FPSpillWorthless@12": [
+   "10b25",
+   590,
+   "high",
+   "sig 1.00 from 6030 rva 10c46"
+  ],
+  "@FPSpillcosts@8": [
+   "1127f",
+   176,
+   "high",
+   "calls 1.00 from 6030 rva 113a0"
+  ],
+  "@FPColor@4": [
+   "1132f",
+   454,
+   "high",
+   "sig 1.00 from 6030 rva 11450"
+  ],
+  "@FPAddToPriorityList@8": [
+   "118db",
+   248,
+   "high",
+   "calls 1.00 from 6030 rva 119fc"
+  ],
+  "@FPUpdateRegisterPressure@16": [
+   "11ba0",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@InsertColoredLifetimeEndSplit@16": [
+   "11cc1",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@SplitAtPostDefEndPoints@8": [
+   "1251c",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@FPCheckColorability@12": [
+   "12535",
+   1032,
+   "high",
+   "calls 1.00 from 6030 rva 12652"
+  ],
+  "@TupFindBlock@4": [
+   "1ad74",
+   24,
+   "high",
+   "sig 1.00 from 6030 rva 1afdd"
+  ],
+  "@CgiFinalLowerHardIntrin@4": [
+   "22713",
+   313,
+   "high",
+   "calls 0.93 from 6030 rva 22a07"
+  ],
+  "@HandleCurrUncolorable@8": [
+   "22ca6",
+   261,
+   "high",
+   "calls 0.95 from 6030 rva 101b42"
+  ],
+  "@RegSpill@12": [
+   "247f8",
+   630,
+   "high",
+   "sig 1.00 from 6030 rva 24966"
+  ],
+  "@RegFixConflict@8": [
+   "24a9b",
+   96,
+   "high",
+   "sig 1.00 from 6030 rva 24c09"
+  ],
+  "@HoistOutOfLoop@16": [
+   "265dc",
+   619,
+   "high",
+   "sig 1.00 from 6030 rva 26714"
+  ],
+  "@ForceSingleBlockLives@4": [
+   "278c9",
+   93,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@CmdProcessBytePressure@12": [
+   "308f0",
+   477,
+   "medium",
+   "calls match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@TryToRecalc@4": [
+   "3fbf0",
+   420,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@BetterToDefer@4": [
+   "405e4",
+   154,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@FoldAwaySplitGlobreg@4": [
+   "41150",
+   45,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@GoptDeleteTuples@8": [
+   "4301c",
+   162,
+   "high",
+   "sig 1.00 from 6030 rva 49670"
+  ],
+  "@CmdUpdateCost@12": [
+   "494fa",
+   148,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@FgCoalesceLabelGroupBlks@16": [
+   "4b3a6",
+   252,
+   "high",
+   "sig 1.00 from 6030 rva 5ee3a"
+  ],
+  "@FgInsertSafeAirlockBlock2@20": [
+   "5029b",
+   147,
+   "high",
+   "sig 1.00 from 6030 rva 89da4"
+  ],
+  "@LgFindLoops@8": [
+   "529b6",
+   79,
+   "high",
+   "calls 1.00 from 6030 rva 4b8d0"
+  ],
+  "@GoptOptimizeLoop@8": [
+   "54f17",
+   248,
+   "high",
+   "sig 1.00 from 6030 rva 6e20e"
+  ],
+  "@LoptCleanUpLoop@8": [
+   "554a1",
+   200,
+   "high",
+   "sig 1.00 from 6030 rva 6e634"
+  ],
+  "@LoptHoistFinalValues@8": [
+   "55569",
+   34,
+   "high",
+   "sig 1.00 from 6030 rva 6e3ff"
+  ],
+  "@LoptRemoveEmptyLoop@8": [
+   "555bc",
+   48,
+   "high",
+   "sig 1.00 from 6030 rva 6e452"
+  ],
+  "@LoptBuildAddressModes@4": [
+   "555ec",
+   163,
+   "high",
+   "calls 1.00 from 6030 rva 6e33e"
+  ],
+  "@LoptCountedLoop@8": [
+   "5568f",
+   30,
+   "high",
+   "sig 1.00 from 6030 rva 6e3e1"
+  ],
+  "@LoptFindCandidates@8": [
+   "55751",
+   28,
+   "high",
+   "calls 0.98 from 6030 rva 6e9c0"
+  ],
+  "@LoptEliminateInductionVariables@8": [
+   "55803",
+   30,
+   "high",
+   "sig 1.00 from 6030 rva 6ea14"
+  ],
+  "@LoptFindInductionVariables@4": [
+   "55a69",
+   209,
+   "high",
+   "sig 1.00 from 6030 rva 6f2a1"
+  ],
+  "@LoptStrengthReduce@12": [
+   "55f44",
+   196,
+   "high",
+   "calls 1.00 from 6030 rva 6f035"
+  ],
+  "@LoptSimpleCopyPropagate@4": [
+   "56751",
+   207,
+   "high",
+   "sig 1.00 from 6030 rva 6fcf7"
+  ],
+  "@LoptBlockMoveInit@8": [
+   "5687e",
+   44,
+   "high",
+   "sig 1.00 from 6030 rva 6eac8"
+  ],
+  "@LoptOptimizeLandingPadPhase1@8": [
+   "568aa",
+   122,
+   "high",
+   "sig 1.00 from 6030 rva 6f3d8"
+  ],
+  "@LoptLinearFunctionTestReplace@8": [
+   "56942",
+   125,
+   "high",
+   "sig 1.00 from 6030 rva 6eaf4"
+  ],
+  "@FgInsertAirlockBlock@16": [
+   "57b3a",
+   883,
+   "high",
+   "sig 1.00 from 6030 rva 667b9"
+  ],
+  "@LurUnroll@4": [
+   "590ee",
+   72,
+   "high",
+   "sig 1.00 from 6030 rva 72eec"
+  ],
+  "@TupMakeQuestion@36": [
+   "5c23b",
+   266,
+   "high",
+   "sig 1.00 from 6030 rva 5efda"
+  ],
+  "@LoptAddCandidate@4": [
+   "61c4f",
+   51,
+   "high",
+   "sig 1.00 from 6030 rva 8349b"
+  ],
+  "@FPPeeps@4": [
+   "66830",
+   242,
+   "high",
+   "calls 0.99 from 6030 rva 80fb8"
+  ],
+  "@TupAlloc@4": [
+   "6bbdb",
+   62,
+   "high",
+   "sig 1.00 from 6030 rva 91cae"
+  ],
+  "@TupFree@4": [
+   "6bc3b",
+   50,
+   "high",
+   "sig 1.00 from 6030 rva 92243"
+  ],
+  "@SymAlloc@4": [
+   "6c2c5",
+   67,
+   "high",
+   "sig 1.00 from 6030 rva 91db5"
+  ],
+  "@TupMakeBranch@28": [
+   "6cc24",
+   284,
+   "high",
+   "sig 1.00 from 6030 rva 92ac8"
+  ],
+  "@SymMakeTmpReg@4": [
+   "6cde6",
+   91,
+   "high",
+   "sig 1.00 from 6030 rva 92a1b"
+  ],
+  "@SymFree@4": [
+   "6ce77",
+   58,
+   "high",
+   "sig 1.00 from 6030 rva 929c5"
+  ],
+  "@SymAllocPool@0": [
+   "6cfcb",
+   130,
+   "high",
+   "sig 1.00 from 6030 rva 4a8a8"
+  ],
+  "@GdfRemoveDeadStores@8": [
+   "6e0e0",
+   228,
+   "high",
+   "sig 1.00 from 6030 rva 96a3e"
+  ],
+  "@SymMakeHashVar@4": [
+   "6ed2c",
+   91,
+   "high",
+   "sig 1.00 from 6030 rva 4b00a"
+  ],
+  "@HshInsertEntry@12": [
+   "6eecc",
+   166,
+   "high",
+   "sig 1.00 from 6030 rva 4aee0"
+  ],
+  "@HshEnterAssign@8": [
+   "6f051",
+   448,
+   "high",
+   "sig 1.00 from 6030 rva 4b4df"
+  ],
+  "@GoptConstantFoldCompareBlk@12": [
+   "6f311",
+   353,
+   "high",
+   "calls 1.00 from 6030 rva 4b29d"
+  ],
+  "@OptLeftWeightTree@4": [
+   "701d4",
+   138,
+   "high",
+   "sig 1.00 from 6030 rva 94910"
+  ],
+  "@TupRemoveLabel@4": [
+   "7230f",
+   95,
+   "high",
+   "sig 1.00 from 6030 rva 970c8"
+  ],
+  "@dop2_Codegen@4": [
+   "72954",
+   305,
+   "high",
+   "calls 0.96 from 6030 rva 995af"
+  ],
+  "@Lower@4": [
+   "72ea0",
+   275,
+   "high",
+   "calls 0.93 from 6030 rva 9b0fc"
+  ],
+  "@dop2_PreLowerGlobalOpts@4": [
+   "73b2e",
+   414,
+   "high",
+   "calls 0.99 from 6030 rva a2881"
+  ],
+  "@SymGarbageCollection@4": [
+   "73dac",
+   47,
+   "high",
+   "sig 1.00 from 6030 rva a2abc"
+  ],
+  "@FgFlowOpts@4": [
+   "741e3",
+   29,
+   "high",
+   "sig 1.00 from 6030 rva 97cd7"
+  ],
+  "@LgBuildLoopGraph@8": [
+   "74253",
+   405,
+   "high",
+   "calls 0.97 from 6030 rva 97d21"
+  ],
+  "@FgCoalesceLabels@4": [
+   "7446c",
+   50,
+   "high",
+   "sig 1.00 from 6030 rva 978a4"
+  ],
+  "@FgDeleteUnusedLabels@4": [
+   "7450c",
+   101,
+   "high",
+   "sig 1.00 from 6030 rva 97982"
+  ],
+  "@OptFuncExpr@8": [
+   "74580",
+   45,
+   "high",
+   "sig 1.00 from 6030 rva a2857"
+  ],
+  "@getsym@4": [
+   "7562a",
+   110,
+   "high",
+   "calls 0.98 from 6030 rva 4f85c"
+  ],
+  "@dop2_InitialOptsAndSetup@4": [
+   "7655d",
+   461,
+   "medium",
+   "calls 0.69 from 6030 rva 4fdec"
+  ],
+  "@allotemp@8": [
+   "767ab",
+   121,
+   "high",
+   "sig 1.00 from 6030 rva 4fd3b"
+  ],
+  "@SymMakeUserVar@4": [
+   "76b83",
+   224,
+   "high",
+   "calls 0.90 from 6030 rva 4ffb7"
+  ],
+  "@RdrReadProc@4": [
+   "76d16",
+   870,
+   "high",
+   "calls 0.94 from 6030 rva 51599"
+  ],
+  "@TupMakePragma@4": [
+   "77a12",
+   25,
+   "high",
+   "sig 1.00 from 6030 rva 5115e"
+  ],
+  "@dop2_GetInitialTuples@0": [
+   "77d8a",
+   192,
+   "high",
+   "calls 0.97 from 6030 rva 51c33"
+  ],
+  "@FgDoLateFlowOpts@8": [
+   "786ed",
+   55,
+   "high",
+   "sig 1.00 from 6030 rva 9c3f3"
+  ],
+  "@FgDoLateFlowOptsOnce@8": [
+   "78724",
+   54,
+   "high",
+   "sig 1.00 from 6030 rva 9c77f"
+  ],
+  "@FgRemoveLabelIfUnused@4": [
+   "7875a",
+   42,
+   "high",
+   "sig 1.00 from 6030 rva 9c42a"
+  ],
+  "@dop2_EncodeAndRelated@4": [
+   "78858",
+   142,
+   "medium",
+   "calls 0.63 from 6030 rva 9e3dd"
+  ],
+  "@EncEmitFunc@4": [
+   "788e6",
+   607,
+   "medium",
+   "calls 0.88 from 6030 rva 9e17c"
+  ],
+  "@FgLowerSwitches@4": [
+   "78d4c",
+   78,
+   "high",
+   "sig 1.00 from 6030 rva 9e46b"
+  ],
+  "@EncSetOffsets@12": [
+   "79230",
+   180,
+   "high",
+   "calls 0.94 from 6030 rva 9ec90"
+  ],
+  "@SymInit@0": [
+   "798a6",
+   241,
+   "high",
+   "sig 1.00 from 6030 rva 52e08"
+  ],
+  "@Encode@4": [
+   "79d51",
+   175,
+   "medium",
+   "calls 0.84 from 6030 rva 9f730"
+  ],
+  "@Inline@4": [
+   "7a716",
+   282,
+   "high",
+   "calls 0.99 from 6030 rva 52031"
+  ],
+  "@MscProcessParams@8": [
+   "7abeb",
+   231,
+   "medium",
+   "calls 0.69 from 6030 rva 9b53f"
+  ],
+  "@dop2_CodegenUpdate@4": [
+   "7ad85",
+   432,
+   "high",
+   "calls 0.99 from 6030 rva 9ba53"
+  ],
+  "@RegSimpleAssign@4": [
+   "7af35",
+   229,
+   "medium",
+   "calls 0.51 from 6030 rva 9bd18"
+  ],
+  "@StkStackAlloc@4": [
+   "7b1c5",
+   277,
+   "high",
+   "calls 0.97 from 6030 rva 9bc03"
+  ],
+  "@StkSetStackAlignment@4": [
+   "7b39f",
+   49,
+   "high",
+   "calls 0.98 from 6030 rva 9c26d"
+  ],
+  "@MdmInsertEntryExit@4": [
+   "7b5bc",
+   236,
+   "medium",
+   "calls 0.79 from 6030 rva 9ca03"
+  ],
+  "@dop2_CodegenFinish@4": [
+   "7ba0f",
+   83,
+   "high",
+   "sig 1.00 from 6030 rva 9ce0e"
+  ],
+  "@LoFinalLower@4": [
+   "7ba62",
+   101,
+   "high",
+   "calls 0.98 from 6030 rva 9cec1"
+  ],
+  "@dop2_PreEncode@4": [
+   "7c6dd",
+   233,
+   "high",
+   "calls 0.97 from 6030 rva 9dd1f"
+  ],
+  "@TupMakeCall@28": [
+   "7db9b",
+   174,
+   "high",
+   "sig 1.00 from 6030 rva 555fb"
+  ],
+  "@GdfInsertAssertions@4": [
+   "7ea99",
+   44,
+   "high",
+   "sig 1.00 from 6030 rva 4cc25"
+  ],
+  "@GdfInsertArtificialAssigns@4": [
+   "7ee3e",
+   53,
+   "high",
+   "calls 0.98 from 6030 rva 4e114"
+  ],
+  "@LgBuildLoopGraphMinimal@8": [
+   "7f0b4",
+   35,
+   "high",
+   "sig 1.00 from 6030 rva a7658"
+  ],
+  "@FgCodeMotion@4": [
+   "7fbe7",
+   323,
+   "high",
+   "sig 1.00 from 6030 rva b016b"
+  ],
+  "@FgRemoveAllDeadCodeAfterBranchOrReturn@4": [
+   "7fd9a",
+   258,
+   "high",
+   "sig 1.00 from 6030 rva b007d"
+  ],
+  "@dop2_GlobalRegAlloc@4": [
+   "809ed",
+   129,
+   "high",
+   "sig 1.00 from 6030 rva a5471"
+  ],
+  "@GrgNewGlobreg@4": [
+   "80a6e",
+   208,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@SbvNext@4": [
+   "80c04",
+   74,
+   "high",
+   "sig 1.00 from 6030 rva a6de1"
+  ],
+  "@GrgAirlockEnterloads@12": [
+   "80c4e",
+   45,
+   "medium",
+   "calls match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@Color@4": [
+   "80c85",
+   388,
+   "high",
+   "calls 1.00 from 6030 rva a8969"
+  ],
+  "@ColRemoveGlobregFromHashTable@8": [
+   "80e09",
+   129,
+   "medium",
+   "calls match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@dop2_PostLowerPreRegAllocGlobalOpts@4": [
+   "812c0",
+   122,
+   "high",
+   "sig 1.00 from 6030 rva a56c8"
+  ],
+  "@Globregs@4": [
+   "81584",
+   470,
+   "high",
+   "calls 0.99 from 6030 rva a54f2"
+  ],
+  "@FgEarlyTailDup@4": [
+   "81eb8",
+   241,
+   "high",
+   "sig 1.00 from 6030 rva a61d6"
+  ],
+  "@FgRemoveDuplicateArcs@4": [
+   "81fa9",
+   52,
+   "high",
+   "sig 1.00 from 6030 rva a62c7"
+  ],
+  "@CreateGlobregs@4": [
+   "83812",
+   197,
+   "high",
+   "sig 1.00 from 6030 rva a8334"
+  ],
+  "@FoldTooCheapDefs@8": [
+   "83bdc",
+   37,
+   "high",
+   "calls 0.99 from 6030 rva a8edc"
+  ],
+  "@InsertInList@8": [
+   "84234",
+   56,
+   "high",
+   "sig 1.00 from 6030 rva a9e17"
+  ],
+  "@Spillcosts@12": [
+   "843ae",
+   110,
+   "high",
+   "calls 1.00 from 6030 rva a926d"
+  ],
+  "@SpillObvious@16": [
+   "8447e",
+   32,
+   "high",
+   "calls 0.99 from 6030 rva a9d71"
+  ],
+  "@OrderGlobregs@12": [
+   "850f9",
+   94,
+   "high",
+   "sig 1.00 from 6030 rva ac06a"
+  ],
+  "@UpdateAffectedGlobregs@20": [
+   "8533c",
+   507,
+   "medium",
+   "calls match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@InsertSplitPoints@28": [
+   "85a4a",
+   794,
+   "high",
+   "calls 1.00 from 6030 rva aa78f"
+  ],
+  "@ChoosePhysReg@12": [
+   "85d64",
+   668,
+   "medium",
+   "calls 0.88 from 6030 rva aab62"
+  ],
+  "@RewriteAsReal@4": [
+   "8632b",
+   36,
+   "high",
+   "sig 1.00 from 6030 rva ac3c2"
+  ],
+  "@RegBuildGlobalConflict@4": [
+   "867f8",
+   121,
+   "high",
+   "sig 1.00 from 6030 rva ac819"
+  ],
+  "@GetReg@8": [
+   "86b9d",
+   288,
+   "high",
+   "sig 1.00 from 6030 rva ad33b"
+  ],
+  "@RegResetRegMap@4": [
+   "86d78",
+   56,
+   "high",
+   "sig 1.00 from 6030 rva ac8d1"
+  ],
+  "@MdmAvoidMOBStalls@4": [
+   "870f4",
+   190,
+   "high",
+   "calls 1.00 from 6030 rva ad885"
+  ],
+  "@MdmFlexParams@4": [
+   "872b4",
+   110,
+   "high",
+   "calls 0.99 from 6030 rva adbe0"
+  ],
+  "@Riscify@4": [
+   "873ee",
+   90,
+   "high",
+   "sig 1.00 from 6030 rva ad4fe"
+  ],
+  "@dop2_FinalFlowOpts@4": [
+   "87895",
+   154,
+   "high",
+   "sig 1.00 from 6030 rva aea6e"
+  ],
+  "@SchSelectInstrs@4": [
+   "884bb",
+   112,
+   "high",
+   "sig 1.00 from 6030 rva b050d"
+  ],
+  "@SchComputeStaticPriority@4": [
+   "887fa",
+   122,
+   "high",
+   "sig 1.00 from 6030 rva b0da6"
+  ],
+  "@SchSchedGraph@4": [
+   "8891f",
+   155,
+   "high",
+   "sig 1.00 from 6030 rva b0b9b"
+  ],
+  "@SchAddToReadyList@4": [
+   "889ba",
+   47,
+   "high",
+   "sig 1.00 from 6030 rva b049a"
+  ],
+  "@Schedule@8": [
+   "88b24",
+   132,
+   "high",
+   "calls 0.98 from 6030 rva b1009"
+  ],
+  "@MscClean@4": [
+   "8925f",
+   172,
+   "high",
+   "sig 1.00 from 6030 rva b03a0"
+  ],
+  "@MdmSuperHack@4": [
+   "89624",
+   172,
+   "high",
+   "sig 1.00 from 6030 rva b19b3"
+  ],
+  "@MdmEnsureNotEndInCall@4": [
+   "89b98",
+   86,
+   "high",
+   "sig 1.00 from 6030 rva b1904"
+  ],
+  "@MscCollectUsedRegs@8": [
+   "8a08c",
+   388,
+   "high",
+   "sig 1.00 from 6030 rva b2b9c"
+  ],
+  "@CmdSubstDef@12": [
+   "8abf3",
+   32,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@Spill@8": [
+   "8bc69",
+   622,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@UndoRegCandidate@12": [
+   "8c0c9",
+   259,
+   "high",
+   "sig 1.00 from 6030 rva b68ed"
+  ],
+  "@FgTryCommonHeadMerge@4": [
+   "8cdb5",
+   127,
+   "high",
+   "sig 1.00 from 6030 rva ae9f5"
+  ],
+  "@FgTryCommonTailMerge@4": [
+   "8ce34",
+   113,
+   "high",
+   "calls 0.99 from 6030 rva ae984"
+  ],
+  "@FgTryHeadMerge@4": [
+   "8ceb5",
+   77,
+   "high",
+   "calls 1.00 from 6030 rva ae937"
+  ],
+  "@FgMdInstrsMatch@8": [
+   "8d0b8",
+   119,
+   "high",
+   "sig 1.00 from 6030 rva aeb38"
+  ],
+  "@SpillOrDefer@12": [
+   "8de4b",
+   133,
+   "high",
+   "sig 1.00 from 6030 rva b3eda"
+  ],
+  "@ShouldInlineCallTuple@28": [
+   "8e0c2",
+   149,
+   "high",
+   "sig 1.00 from 6030 rva 60c81"
+  ],
+  "@ConsiderCandidate@36": [
+   "8e157",
+   83,
+   "high",
+   "sig 1.00 from 6030 rva 60d16"
+  ],
+  "@InlCallGraphDecision@12": [
+   "8e318",
+   448,
+   "high",
+   "sig 1.00 from 6030 rva 60ac1"
+  ],
+  "@GetInlinee@28": [
+   "8e567",
+   284,
+   "high",
+   "sig 1.00 from 6030 rva 60ed7"
+  ],
+  "@ShouldInlineInlinee@20": [
+   "8e888",
+   187,
+   "high",
+   "calls 0.99 from 6030 rva 61102"
+  ],
+  "@GetCandidateInsertionPoint@12": [
+   "8e968",
+   164,
+   "medium",
+   "calls 0.55 from 6030 rva 62009"
+  ],
+  "@InlineInlinee@20": [
+   "8ebc4",
+   915,
+   "medium",
+   "calls 0.83 from 6030 rva 615b7"
+  ],
+  "@InlBadCandidate@12": [
+   "8fcfa",
+   33,
+   "high",
+   "sig 1.00 from 6030 rva 67438"
+  ],
+  "@datalloc@4": [
+   "8feb8",
+   149,
+   "medium",
+   "calls 0.67 from 6030 rva 98fc2"
+  ],
+  "@dop2_InsertProfileProbes@4": [
+   "90b52",
+   40,
+   "high",
+   "sig 1.00 from 6030 rva 99b09"
+  ],
+  "@LoAddCallScratchRegs@4": [
+   "91546",
+   919,
+   "high",
+   "sig 1.00 from 6030 rva a163c"
+  ],
+  "@MscMergeSort@8": [
+   "92193",
+   161,
+   "high",
+   "sig 1.00 from 6030 rva 95adb"
+  ],
+  "@FgDoEarlyLateFlowOptsOnce@4": [
+   "92d1c",
+   36,
+   "high",
+   "sig 1.00 from 6030 rva a46e6"
+  ],
+  "@FgReturnValueMerge@4": [
+   "93254",
+   99,
+   "high",
+   "sig 1.00 from 6030 rva a5003"
+  ],
+  "@MscBuildQuestion@4": [
+   "932d9",
+   76,
+   "high",
+   "sig 1.00 from 6030 rva a4ab7"
+  ],
+  "@Peeps@4": [
+   "933bd",
+   44,
+   "medium",
+   "calls 0.88 from 6030 rva a5890"
+  ],
+  "@ItfFuncInterf2@4": [
+   "933e9",
+   693,
+   "high",
+   "calls 1.00 from 6030 rva a3304"
+  ],
+  "@GrgIdentifyCandidates@4": [
+   "936a4",
+   204,
+   "high",
+   "sig 1.00 from 6030 rva a3185"
+  ],
+  "@Mul2Shift@4": [
+   "93abf",
+   40,
+   "high",
+   "sig 1.00 from 6030 rva a4635"
+  ],
+  "@FgCoalesceLabelGroup@12": [
+   "94354",
+   104,
+   "high",
+   "sig 1.00 from 6030 rva 58b0e"
+  ],
+  "@AddrModes@4": [
+   "94c08",
+   36,
+   "high",
+   "sig 1.00 from 6030 rva 99b31"
+  ],
+  "@RegAssign@8": [
+   "94e3c",
+   313,
+   "high",
+   "calls 1.00 from 6030 rva 9c134"
+  ],
+  "@CmdSetNextPos@8": [
+   "953a6",
+   27,
+   "high",
+   "sig 1.00 from 6030 rva 9c388"
+  ],
+  "@FgRemoveDeadRelocatedLabels@0": [
+   "9607d",
+   14,
+   "high",
+   "sig 1.00 from 6030 rva a22e7"
+  ],
+  "@GoptOptimizeBlock@8": [
+   "965f5",
+   163,
+   "high",
+   "sig 1.00 from 6030 rva 4cdff"
+  ],
+  "@GoptCopyPropagation@4": [
+   "96768",
+   85,
+   "high",
+   "sig 1.00 from 6030 rva 4d2ee"
+  ],
+  "@GdfCalcAvail@8": [
+   "96d13",
+   92,
+   "high",
+   "sig 1.00 from 6030 rva 4de1b"
+  ],
+  "@GoptCommonSubExpression@12": [
+   "97064",
+   92,
+   "high",
+   "sig 1.00 from 6030 rva 4d6a8"
+  ],
+  "@TupMakeTmpReg@4": [
+   "9770b",
+   38,
+   "high",
+   "sig 1.00 from 6030 rva 98427"
+  ],
+  "@GoptRemoveAssumes@4": [
+   "979b1",
+   191,
+   "high",
+   "sig 1.00 from 6030 rva 4e594"
+  ],
+  "@LoptTermFunc@4": [
+   "97a70",
+   514,
+   "high",
+   "sig 1.00 from 6030 rva 4e392"
+  ],
+  "@LoptInitFunc@4": [
+   "97f9f",
+   433,
+   "high",
+   "sig 1.00 from 6030 rva 4e2e4"
+  ],
+  "@GrgChangeRegToImmed@12": [
+   "98511",
+   104,
+   "high",
+   "sig 1.00 from 6030 rva a6bb3"
+  ],
+  "@GoptTermFunc@4": [
+   "9870d",
+   275,
+   "high",
+   "sig 1.00 from 6030 rva a2c38"
+  ],
+  "@GoptLocalCopyPropagation@4": [
+   "98d07",
+   43,
+   "high",
+   "sig 1.00 from 6030 rva a2bee"
+  ],
+  "@GoptCleanUp@4": [
+   "98d32",
+   54,
+   "high",
+   "calls 1.00 from 6030 rva a2f5f"
+  ],
+  "@Half@4": [
+   "98de2",
+   88,
+   "high",
+   "sig 1.00 from 6030 rva a3766"
+  ],
+  "@Opeq@4": [
+   "98f77",
+   24,
+   "high",
+   "sig 1.00 from 6030 rva a377a"
+  ],
+  "@SizeOpt@4": [
+   "99066",
+   22,
+   "high",
+   "sig 1.00 from 6030 rva a4327"
+  ],
+  "@AddStackElement@8": [
+   "99e09",
+   180,
+   "high",
+   "sig 1.00 from 6030 rva b501a"
+  ],
+  "@FgTryTailMerge@4": [
+   "9aa64",
+   280,
+   "high",
+   "sig 1.00 from 6030 rva af8da"
+  ],
+  "@FgDagFindStartTuple@8": [
+   "9ad42",
+   156,
+   "high",
+   "sig 1.00 from 6030 rva af7fe"
+  ],
+  "@FgCrossJumpRemove@4": [
+   "9adde",
+   172,
+   "high",
+   "sig 1.00 from 6030 rva b37f8"
+  ],
+  "@FgCanMoveCode@12": [
+   "9af16",
+   68,
+   "high",
+   "sig 1.00 from 6030 rva b3953"
+  ],
+  "@RestrictToReg@4": [
+   "9b80c",
+   35,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@ColorStackElements@8": [
+   "9d16a",
+   862,
+   "medium",
+   "calls 0.88 from 6030 rva 68b01"
+  ],
+  "@colorElemental@12": [
+   "9dac6",
+   381,
+   "medium",
+   "calls 0.81 from 6030 rva 6953f"
+  ],
+  "@WrnEmitWarnings@4": [
+   "9e348",
+   260,
+   "high",
+   "calls 0.99 from 6030 rva 5332f"
+  ],
+  "@TupMakeTmpVar@4": [
+   "9f8e7",
+   35,
+   "high",
+   "sig 1.00 from 6030 rva 54710"
+  ],
+  "@ItfBuildInterference@4": [
+   "a0528",
+   1205,
+   "high",
+   "calls 0.97 from 6030 rva 5a110"
+  ],
+  "@ItfSummarizeFuncInterf@12": [
+   "a22af",
+   305,
+   "high",
+   "sig 1.00 from 6030 rva 5b93e"
+  ],
+  "@FgSimpleFoldCmps@4": [
+   "a3b6c",
+   40,
+   "high",
+   "sig 1.00 from 6030 rva 5dac7"
+  ],
+  "@HshBuildTable@4": [
+   "a556f",
+   32,
+   "medium",
+   "calls 0.85 from 6030 rva 57cea"
+  ],
+  "@GoptSingleUseCopyProp@4": [
+   "a568b",
+   53,
+   "high",
+   "sig 1.00 from 6030 rva 575cb"
+  ],
+  "@GlobalOptimize@4": [
+   "a5c3f",
+   120,
+   "high",
+   "sig 1.00 from 6030 rva 58bb3"
+  ],
+  "@GoptReverseCopyProp@4": [
+   "a6407",
+   85,
+   "high",
+   "sig 1.00 from 6030 rva 59361"
+  ],
+  "@GoptCanonicalize@4": [
+   "a64e0",
+   172,
+   "high",
+   "calls 0.96 from 6030 rva 593ef"
+  ],
+  "@ItfBuildCallInterf@20": [
+   "a7dc1",
+   142,
+   "high",
+   "calls 1.00 from 6030 rva 605b5"
+  ],
+  "@FgDeleteTuples@8": [
+   "a874e",
+   98,
+   "high",
+   "sig 1.00 from 6030 rva 75201"
+  ],
+  "@TupRemoveRange@8": [
+   "a99ec",
+   74,
+   "high",
+   "sig 1.00 from 6030 rva 67025"
+  ],
+  "@FgCoalesceLabel@8": [
+   "aaf0d",
+   63,
+   "high",
+   "sig 1.00 from 6030 rva 7dc42"
+  ],
+  "@FgDoCommonTailMerge@16": [
+   "ac80c",
+   313,
+   "medium",
+   "calls 0.83 from 6030 rva b6aa0"
+  ],
+  "@FgDoCommonHeadMerge@8": [
+   "ac958",
+   182,
+   "high",
+   "sig 1.00 from 6030 rva 76c37"
+  ],
+  "@ColMakeSplitPoint@16": [
+   "aca0e",
+   16,
+   "high",
+   "6030 match (3052); fpcolor2 hooks check"
+  ],
+  "@SehRemoveExceptNodes@4": [
+   "ada62",
+   36,
+   "high",
+   "sig 1.00 from 6030 rva 903ae"
+  ],
+  "@InsertByBenefit@8": [
+   "af7bd",
+   61,
+   "high",
+   "sig 1.00 from 6030 rva 6017e"
+  ],
+  "@MainContReal@0": [
+   "b06ce",
+   319,
+   "high",
+   "calls 0.97 from 6030 rva b9796"
+  ],
+  "@MainCont@0": [
+   "b080d",
+   87,
+   "high",
+   "sig 1.00 from 6030 rva b98d5"
+  ],
+  "@MscSWEqualize@12": [
+   "b22c7",
+   608,
+   "high",
+   "sig 1.00 from 6030 rva b9ffa"
+  ],
+  "@GoptSingleUseCopyPropLegal@12": [
+   "b326a",
+   313,
+   "high",
+   "sig 1.00 from 6030 rva 80843"
+  ],
+  "@AlignmentWins@8": [
+   "b3bae",
+   123,
+   "high",
+   "sig 1.00 from 6030 rva 5e683"
+  ],
+  "@ColProcessSplitGlobregs@12": [
+   "b45b2",
+   643,
+   "high",
+   "calls 1.00 from 6030 rva 63151"
+  ],
+  "@NewLiveRanges@4": [
+   "b4e5c",
+   426,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@RewriteSplitGlobregs@12": [
+   "b53f4",
+   216,
+   "medium",
+   "calls match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@InsertNewGlobregs@8": [
+   "b54cc",
+   87,
+   "high",
+   "calls 1.00 from 6030 rva 63e49"
+  ],
+  "@ForceNoAirlocks@4": [
+   "b65aa",
+   79,
+   "high",
+   "sig match from 6030 (work/index/13.10.3052/c2.dll.csv)"
+  ],
+  "@FgTransferLabelRefs@8": [
+   "b8343",
+   44,
+   "high",
+   "sig 1.00 from 6030 rva b7407"
+  ],
+  "@QSortColors@12": [
+   "b8a06",
+   48,
+   "high",
+   "calls 0.98 from 6030 rva 8cb20"
+  ],
+  "@StkColorCmp@12": [
+   "b979e",
+   95,
+   "medium",
+   "calls 0.82 from 6030 rva 8e2d9"
+  ],
+  "@MainEnd@0": [
+   "bcbb4",
+   110,
+   "high",
+   "sig 1.00 from 6030 rva bdcf9"
+  ],
+  "@MainFinal@0": [
+   "bf681",
+   79,
+   "high",
+   "sig 1.00 from 6030 rva c08ac"
+  ],
+  "@tailmatch@12": [
+   "fedf6",
+   85,
+   "high",
+   "sig 1.00 from 6030 rva 100602"
+  ],
+  "@LurUnrollModuloDoLoop@16": [
+   "10f6a4",
+   935,
+   "high",
+   "sig 1.00 from 6030 rva 110fef"
+  ],
+  "@SplitAtMismatchedFlowJoinPoints@8": [
+   "122e5a",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@FPMakeSplitPoint@8": [
+   "1232f8",
+   16,
+   "high",
+   "6030 match (3052); fpcolor2 hooks check"
+  ],
+  "@FPHoistOutOfLoop@20": [
+   "123375",
+   1650,
+   "high",
+   "sig 1.00 from 6030 rva 124ee5"
+  ],
+  "@CanExtendLifetime@16": [
+   "123b20",
+   16,
+   "high",
+   "6030 match (3052); fpcolor probes check"
+  ],
+  "@Sizeext@4": [
+   "130357",
+   230,
+   "high",
+   "sig 1.00 from 6030 rva 131ec1"
+  ],
+  "@PogoFixOPEXITGOTOs@4": [
+   "14a3e5",
+   536,
+   "high",
+   "sig 1.00 from 6030 rva 14c0c5"
+  ],
+  "@PogoOptRemoveDeadCode@4": [
+   "153e34",
+   370,
+   "high",
+   "sig 1.00 from 6030 rva 155b0e"
+  ]
+ },
+ "probes": {
+  "107852f3": "@Color@4+pop",
+  "10785e03": "@ChoosePhysReg@12+cand",
+  "1078437c": "@Spillcosts@12+blkend",
+  "1078441c": "@Spillcosts@12+died",
+  "1078d6d2": "@Spillcosts@12+liveref",
+  "1078d6fc": "@Spillcosts@12+livethru",
+  "107b4bb8": "@Color@4+splitrm",
+  "1078a61d": "@ChoosePhysReg@12+nbr",
+  "107b6c06": "@ChoosePhysReg@12+nbrpref",
+  "10785d91": "@ChoosePhysReg@12+avail",
+  "1078ae1a": "@ChoosePhysReg@12+pref",
+  "10799870": "@ChoosePhysReg@12+partner",
+  "1078423a": "@InsertInList@8+6",
+  "107b5610": "@Spillcosts@12+pref21",
+  "1078c7f7": "@Spillcosts@12+pref22",
+  "1079c573": "@Spillcosts@12+pref23",
+  "1073f924": "@Spillcosts@12+pref24",
+  "107b5a81": "@Spillcosts@12+pref25",
+  "107840b2": "@Spillcosts@12+pref26",
+  "107113cc": "@FPColor@4+pop",
+  "107113e0": "@FPColor@4+kept",
+  "107eb98d": "@FPColor@4+split",
+  "10710baf": "@FPSpillWorthless@12+drop",
+  "10788836": "@SchComputeStaticPriority@4+edge",
+  "107ac71b": "@RegBuildGlobalConflict@4+ev8",
+  "1078c53b": "@RegBuildGlobalConflict@4+ev9",
+  "1078672d": "@RegBuildGlobalConflict@4+ev10",
+  "1078a68e": "@RegBuildGlobalConflict@4+ev11",
+  "10799242": "@RegBuildGlobalConflict@4+ev12",
+  "107993a1": "@RegBuildGlobalConflict@4+ev13",
+  "1079915e": "@RegBuildGlobalConflict@4+ev14",
+  "10784210": "@SpillObvious@16+so",
+  "107b5b7b": "@UpdateAffectedGlobregs@20+isp",
+  "10740a11": "@UpdateAffectedGlobregs@20+nbr8",
+  "107b5d21": "@UpdateAffectedGlobregs@20+nbr",
+  "1078423f": "@InsertInList@8+rec",
+  "107852f8": "@Color@4+poprec",
+  "10712e64": "@Spill@8+needlives",
+  "10740857": "@CmdUpdateCost@12+imm",
+  "107e8f0f": "@CmdUpdateCost@12+imm1",
+  "107e8f60": "@CmdUpdateCost@12+two",
+  "10749581": "@CmdUpdateCost@12+gen",
+  "10730bac": "@CmdProcessBytePressure@12+and",
+  "10736ffe": "@InsertSplitPoints@28+byte",
+  "107b4f83": "@NewLiveRanges@4+piece",
+  "107b6afe": "@RewriteSplitGlobregs@12+usepiece",
+  "107b68ff": "@RewriteSplitGlobregs@12+defpiece",
+  "1078fc7d": "@GrgAirlockEnterloads@12+enter",
+  "10780c8a": "@Color@4+entry",
+  "10711102": "@FPSpillcosts@8+fpblk",
+  "10710fee": "@FPSpillcosts@8+fpedge",
+  "10711246": "@FPSpillcosts@8+fpuse",
+  "10711773": "@FPSpillcosts@8+fpenter",
+  "10711b29": "@FPSpillcosts@8+fpdef",
+  "10711946": "@FPAddToPriorityList@8+fpins",
+  "1070e2cc": "@FPRemoveSplitGlobregs@8+fprm",
+  "1070e28e": "@FPSpillWorthless@12+fpkeep"
+ },
+ "globals": {
+  "_CurFunc": "10881d70",
+  "_RegName": "10867e40",
+  "weights": "1088067c",
+  "_NextIntPos": "108a7d08",
+  "_IntPhysRegs": "108a9734",
+  "_RegSym": "108a97a0",
+  "_SCHED_ccc": "108a8014",
+  "_issueArray": "108a8028",
+  "_OpSchedInfo": "108a7db4",
+  "_Speed": "108a9204",
+  "_RegMap": "108a74ec",
+  "_regAvail1": "108a7b18",
+  "_GetRegCursor": "108b0228",
+  "_GetRegCount": "108b022c",
+  "_RegUsedTbl": "108a7634"
+ },
+ "slots": {
+  "sbv": {
+   "bits": 32,
+   "next": 4,
+   "words": 3
+  },
+  "v13": true
+ },
+ "hooks": {
+  "slots": [
+   "1079d16a=g10881d70>0>0>4$,s1,g108a789c>0,g108a7898>0,s2",
+   "1079d2d9={SYM:eax},eax>0>0x1c,eax>0>0x18",
+   "1079d235={LOD:eax}",
+   "1079d3a5=edi,ebp,esi>4",
+   "10734868=edi,{SYM:s4}",
+   "107348bf={LOD:eax}",
+   "1079dac6={SYM:s1},g108a7888>0,s3",
+   "107ad452=edi,ebx>4",
+   "107ad49f=edi",
+   "107ad4d7={LOD:eax}",
+   "1079db64={LOD:eax}",
+   "10722fa3=edi",
+   "107b8ab8=ebx",
+   "1079d424=s7,s5,s9,s8",
+   "107349db=s7",
+   "1079d487=ebx,edi,ebp,g108a7898>0,g108a9124>0>0x50,g108a9124>0>0x8c,g108a7884>0,g1088336c>0>0x1ea,g108a9214>0,g108a9124>0>0x3c,g108a91cc>0",
+   "1079d51c=s6,s7,eax",
+   "1079d53d=esi,esi>0x3c,ecx"
+  ],
+  "symkeys": {
+   "init": "107798a6",
+   "alloc": "1076c2c5=eax,g108a911c>0,a0,a1,a2,a3,a4,a5,a6,a7,a8/xeax>0x1c,eax",
+   "free": "1076ce97=esi>0x1c,esi>4",
+   "free2": "107a89fc=esi>0x1c,esi>4",
+   "uservar": "10776b83=eax>4$,eax,eax>0x28/xeax",
+   "equivp": "10791d7f=eax,ebx,s6",
+   "splice": "1078ebc4=s6>0x28>0x18>4$,s6>0x14/xeax",
+   "read": "10776d16/xeax",
+   "opt": "10774580=g10881d70>0>0>4$",
+   "gc": "10773dac",
+   "hshwalk": "107a556f/xeax",
+   "hshasg": "1076f051/xeax",
+   "pool": "1076cfcb/xeax>4>0x1c",
+   "getinl": "1078e567=s1>4>0x28>0x18>4$,s1>4>0x14/xeax",
+   "sort": "10792193=a0,eax>0x10,eax>8,eax>0x34>0x18>0x1c,eax>0x30,eax>0>0x10,eax>0>8,eax>0>0x34>0x18>0x1c,eax>0>0x30,eax>0x28>0>0x34>0x18>0x1c,eax>0>0x28>0>0x34>0x18>0x1c/xedi>4,edi>0x14,eax>8,eax>0x10,eax>0x18>0x1c,eax>0x28>8,eax>0x28>0x18>0x1c,eax>0>8,eax>0>0x10,eax>0>0x18>0x1c,eax>0>0x28>8,eax>0>0x28>0x18>0x1c",
+   "sortx": "107701d4/xeax>0x28>0x28>8,eax>0x28>0x28>0x18>0x1c,eax>0x28>0x28>0x34>0x18>0x1c,eax>0x28>0x28>0x30,eax>0x28>0x28>0>8,eax>0x28>0x28>0>0x18>0x1c,eax>0x28>0>0x28>8,eax>0x28>0>0x28>0x18>0x1c,eax>0x28>0>0x28>0x34>0x18>0x1c,eax>0x28>0>0x28>0x30,eax>0x28>0>0x28>0>8,eax>0x28>0>0x28>0>0x18>0x1c,eax,eax>4,eax>8,eax>0x10,eax>0x28,eax>0x28>8,eax>0x28>0x10,eax>0x28>4,eax>0x28>0x18>0x1c,eax>0x28>0x18>4,eax>0x28>0x18>0x14,eax>0x28>0x18,eax>0x28>0x34,eax>0x28>0x34>8,eax>0x28>0x34>0x18>0x1c,eax>0x28>0x34>0x18>4,eax>0x28>0x34>0x18>0x14,eax>0x28>0x30,eax>0x28>0x34>8,eax>0x28>0x34>0x18>0x14,eax>0x28>0,eax>0x28>0>8,eax>0x28>0>0x10,eax>0x28>0>4,eax>0x28>0>0x18>0x1c,eax>0x28>0>0x18>4,eax>0x28>0>0x18>0x14,eax>0x28>0>0x18,eax>0x28>0>0x34,eax>0x28>0>0x34>8,eax>0x28>0>0x34>0x18>0x1c,eax>0x28>0>0x34>0x18>4,eax>0x28>0>0x34>0x18>0x14,eax>0x28>0>0x30,eax>0x28>0>0x34>8,eax>0x28>0>0x34>0x18>0x14,eax>0x28>0>0,eax>0x28>0>0>8,eax>0x28>0>0>0x10,eax>0x28>0>0>4,eax>0x28>0>0>0x18>0x1c,eax>0x28>0>0>0x18>4,eax>0x28>0>0>0x18>0x14,eax>0x28>0>0>0x18,eax>0x28>0>0>0x34,eax>0x28>0>0>0x34>8,eax>0x28>0>0>0x34>0x18>0x1c,eax>0x28>0>0>0x34>0x18>4,eax>0x28>0>0>0x34>0x18>0x14,eax>0x28>0>0>0x30,eax>0x28>0>0>0x34>8,eax>0x28>0>0>0x34>0x18>0x14,eax>0x28>0>0>0,eax>0x28>0>0>0>8,eax>0x28>0>0>0>0x10,eax>0x28>0>0>0>4,eax>0x28>0>0>0>0x18>0x1c,eax>0x28>0>0>0>0x18>4,eax>0x28>0>0>0>0x18>0x14,eax>0x28>0>0>0>0x18,eax>0x28>0>0>0>0x34,eax>0x28>0>0>0>0x34>8,eax>0x28>0>0>0>0x34>0x18>0x1c,eax>0x28>0>0>0>0x34>0x18>4,eax>0x28>0>0>0>0x34>0x18>0x14,eax>0x28>0>0>0>0x30,eax>0x28>0>0>0>0x34>8,eax>0x28>0>0>0>0x34>0x18>0x14,eax>0x28>0>0>0>0",
+   "sort3": "10770243=edi>0x28>0>0>8,edi>0x28>0>0>0x10,edi>0x28>0>0>0x18>0x1c,edi>0x28>0>0>0x28>8,edi>0x28>0>0>0x28>0x18>0x1c,edi>0x28>0>0>0x34>0x18>0x1c,edi>0x28>0>0>0x30,edi>0x28>0>0>0>8,edi>0x28>0>0>0>0x10,edi>0x28>0>0>0>0x18>0x1c,edi>0x28>0>0>0>0x34>0x18>0x1c,edi>0x28>0>0>0>0>8"
+  },
+  "default": [
+   "@Color@4=s1",
+   "@Spillcosts@12=s1,s2,s3"
+  ],
+  "regs": [
+   "@Color@4=g10881d70>0>0>4$,g10881d70>0>0x38,g10881d70>0>8>0>0x1c%",
+   "@OrderGlobregs@12=s1",
+   "107852f3=ebp,ebp>0xc,ebp>0x40,ebp>0x24,ebp>0x44,ebp>0x1c,ebp>0>0x1c,ebp>0>4,ebp>0>0>4$,ebx",
+   "@ChoosePhysReg@12=s1/xa1,a1>0x10>0x1c~10867e40$",
+   "10785e03=esi~10867e40$,esi~1088067c",
+   "@SpillOrDefer@12=ecx",
+   "@HandleCurrUncolorable@8=ecx",
+   "@Spillcosts@12",
+   "1078437c=eax,ebp,s8",
+   "1078441c=eax,eax>0x18,edx,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "1078d6d2=eax,eax>0x18,edx,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "1078d6fc=eax,edx,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "107b4bb8=ecx",
+   "1078a61d=edi,edi>0x1c,edi>0x20>0>0,edi>0x20>0>8,edi>0x20>0>4>8,edi>0x40,edi>0x10,edi>0>0>4$,edi>0>0x1c,edi>0>4",
+   "107b6c06=edi,esi>4>0x1c,esi>8",
+   "10785d91=s8,s8>0x1c,s8>0x20>0>0,s8>0x20>0>8,s8>0x20>0>4>8",
+   "1078ae1a=eax>4>0x1c,eax>8",
+   "10799870=esi,esi>0x1c,esi>0x10",
+   "@InsertInList@8=eax,eax>0x1c,eax>0x20>0>0,eax>0x20>0>8,eax>0x20>0>4>8,eax>0x40,eax>0x38>4>0x1c,eax>0x38>8,eax>0x38>0>4>0x1c,eax>0x38>0>8,eax>0x38>0>0>4>0x1c,eax>0x38>0>0>8",
+   "1078423a=eax,eax>0x38>0>0>0>4>0x1c,eax>0x38>0>0>0>8,eax>0x38>0>0>0>0>4>0x1c,eax>0x38>0>0>0>0>8,eax>0x38>0>0>0>0>0>4>0x1c,eax>0x38>0>0>0>0>0>8,eax>0x38>0>0>0>0>0>0>4>0x1c,eax>0x38>0>0>0>0>0>0>8",
+   "@InsertByBenefit@8",
+   "107b5610=edi,edi>0x1c,esi>0x10>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "1078c7f7=edi,edi>0x1c,esi>0x10>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "1079c573=edi,edi>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "1073f924=esi,esi>0x1c,ebp>0x10>0x1c,ebp,ebp>4,ebp>0x1c,esi>0x10",
+   "107b5a81=ebx,ebx>0x1c,ebp>0x10>0x1c,ebp,ebp>4,ebp>0x1c,ebx>0x10",
+   "107840b2=ebx,ebx>0x1c,ebp>0x1c,ebp,ebp>4,ebp>0x1c,ebx>0x10",
+   "107113cc=edi,edi>0xc,edi>0x40,edi>0x24,edi>0x44,edi>0x1c,edi>0>0x1c,edi>0>4,edi>0>0>4$",
+   "107113e0=edi",
+   "107eb98d=edi",
+   "10710baf=esi,esi>0xc,esi>0x40,esi>0x24,esi>0x44,esi>0x1c,esi>0>0x1c,esi>0>4,esi>0>0>4$"
+  ],
+  "il_spec": "=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%+",
+  "il_default": [
+   "@dop2_PreLowerGlobalOpts@4",
+   "@dop2_Codegen@4",
+   "@dop2_PostLowerPreRegAllocGlobalOpts@4",
+   "@FgEarlyTailDup@4",
+   "@Globregs@4",
+   "@Color@4",
+   "@dop2_CodegenUpdate@4",
+   "@dop2_CodegenFinish@4",
+   "@dop2_FinalFlowOpts@4",
+   "@FgCodeMotion@4",
+   "@FgCoalesceLabels@4",
+   "@dop2_PreEncode@4",
+   "@MscClean@4",
+   "@MdmSuperHack@4",
+   "@dop2_EncodeAndRelated@4",
+   "@EncEmitFunc@4"
+  ],
+  "sched": [
+   "@Schedule@8=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%",
+   "@SchSchedGraph@4=g108a8014>0",
+   "@SchAddToReadyList@4=ecx>0x1c,ecx>0x28,ecx>0x34,ecx>0x20,ecx>0x3c,ecx>0x30,g108a8014>0,ecx>0x38,ecx>0x1c>4",
+   "@SchSelectInstrs@4=g108a8014>0/xeax,g108a8014>0,g108a8028>0>0x1c,g108a802c>0>0x1c,g108a8030>0>0x1c",
+   "@MdmSuperHack@4=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%",
+   "10788836=esi>0x1c,eax>0xc>0x1c,eax>0x14,eax>0x10,esi>0x38"
+  ],
+  "scratch": [
+   "@RegSimpleAssign@4=g10881d70>0>0>4$",
+   "@RegAssign@8=s1>0x1c>0x1c,g108a7d08>0>0~10867e40$,s2,s2!/xeax>0x1c~10867e40$,a1>0x1c>0x30>0x1c~10867e40$",
+   "@CmdSetNextPos@8=eax",
+   "@Encode@4=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%"
+  ],
+  "scratch_x": [
+   "@RegSimpleAssign@4=g10881d70>0>0>4$,g108a9204>0",
+   "@RegAssign@8=s1>0x1c>0x1c,g108a7d08>0>0~10867e40$,s2,s2!,s1>0x1c,s1>8,s1>0x1c>4,s1>0x1c>0x30>0x1c,g108a74ec#9,g108a7b14#9,g108a7d08>0>0/xeax>0x1c~10867e40$,a1>0x1c>0x30>0x1c~10867e40$,eax>0x1c,g108a7d08>0>0,a1>0x1c>0x30>0x1c",
+   "@CmdSetNextPos@8=eax,ecx",
+   "@Encode@4=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%",
+   "@RegResetRegMap@4=eax>0x18",
+   "@RegSpill@12",
+   "@RegFixConflict@8=s2",
+   "@RegBuildGlobalConflict@4",
+   "107ac71b=esi",
+   "1078c53b=esi",
+   "1078672d=ebx",
+   "1078a68e=edi",
+   "10799242=edi",
+   "107993a1=eax",
+   "1079915e=ebx>0x1c"
+  ],
+  "regs_dec": [
+   "10784210=eax,eax>0x1c,eax>0x24,eax>0x40,eax>0x3c>4,eax>4,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "@Spill@8=s2,s2>0x1c",
+   "@CmdSubstDef@12=s1/xa1",
+   "@ColRemoveGlobregFromHashTable@8=ebx,ebx>0x1c",
+   "@RestrictToReg@4=s1/xa1",
+   "@ForceSingleBlockLives@4=ebx",
+   "@ForceNoAirlocks@4=s1",
+   "@BetterToDefer@4=s1,ecx/xeax",
+   "@FoldAwaySplitGlobreg@4=s1/xa1",
+   "107b5b7b=esi",
+   "10740a11=esi",
+   "107b5d21=esi",
+   "1078423f=eax,eax>4,eax>0x24,eax>0x28,eax>0x2c,eax>0x34,eax>0xc,eax>0x44,eax>0x3c>4,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "107852f8=ebp,ebp>4,ebp>0x24,ebp>0x28,ebp>0x2c,ebp>0x34,ebp>0x20>0,ebp>0x3c>4,ebp>0x3c>4~10868a80,ebp>0x3c>0x2c>0x10,g108a9204>0",
+   "@TryToRecalc@4=s1",
+   "10712e64=eax",
+   "10740857=esi,eax",
+   "107e8f0f=esi",
+   "107e8f60=esi",
+   "10749581=esi>0x1c,eax",
+   "10730bac=esi,g108b0050>0>0>0,g108b0050>0>0>8,g108b0050>0>0>4>8",
+   "10736ffe=s34,g108b0050>0>0>0,g108b0050>0>0>8,g108b0050>0>0>4>8",
+   "107b4f83=eax,eax>0x1c,esi,esi>0x1c",
+   "107b6afe=eax,eax>0x1c,ebp,ebp>0x1c",
+   "107b68ff=eax,eax>0x1c,ebp,ebp>0x1c",
+   "1078fc7d=esi,esi>0x1c,eax",
+   "10780c8a=g10882150>0,g108a92d4>0>0x1c,g108a92d4>0>0x30>0x1c,g108a92d4>0>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c,g108a92d4>0>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x30>0x1c",
+   "@GrgNewGlobreg@4=eax/xeax,eax>0x1c"
+  ],
+  "regs_fp": [
+   "10711102=ebp,s6",
+   "10710fee=esi,esi>0x1c,s6,s7,ebp>0xc",
+   "10711246=edi,edi>0x1c,edi>0xc,ecx,s6,s5,s5>4,ebp>0x14",
+   "10711773=esi,esi>0x1c,eax,ebp,edi,edi>4",
+   "10711b29=esi,esi>0x1c,eax,ebp,edi,edi>4",
+   "10711946=edi,edi>0x1c,edi>0xc,edi>0x40,edi>0x44,edi>0x24,ebp,edi>0>0>4$,edi>0>0x1c,edi>0>4,edi>0>8>0>4$,edi>0>0x24,edi>0>8>0x24",
+   "@FPSpillcosts@8",
+   "@FPRemoveSplitGlobregs@8=eax>0>0,eax>0>8,eax>0>4>0,eax>0>4>8,eax>0>4>4>0,eax>0>4>4>8,eax>0>4>4>4>0,eax>0>4>4>4>8",
+   "@FPCheckColorability@12=s2,s2>0x1c,g10881d70>0>8>0>0x1c&/xeax",
+   "@InsertColoredLifetimeEndSplit@16=s1,s1>0x14,s2>0x1c,s3,s3>0x1c,s3>0>0>4$,s3>0>0x1c,s3>0>4/xeax",
+   "@SplitAtMismatchedFlowJoinPoints@8=/xeax",
+   "@SplitAtPostDefEndPoints@8=/xeax",
+   "@CanExtendLifetime@16=/xeax",
+   "@FPUpdateRegisterPressure@16=/xeax,eax>0>0,eax>0>8,eax>0>4>0,eax>0>4>8",
+   "@FPInitialRegPressure@8=g10881d70>0>8>0>0x1c&/xeax,eax>0>0,eax>0>8,eax>0>4>0,eax>0>4>8",
+   "1070e2cc=ecx,ecx>0x1c,ecx>0>0>4$,ecx>0>0x1c,ecx>0>4",
+   "1070e28e=esi,esi>0x1c,esi>0>0>4$,esi>0>0x1c,esi>0>4",
+   "@ColMakeSplitPoint@16=ecx,ecx>4,ecx>0x14,eax,s2>0>0,s2>0>8,s2>0>4>0,s2>0>4>8",
+   "@FPMakeSplitPoint@8=ecx,ecx>4,ecx>0x14,s1>0>0,s1>0>8,s1>0>4>0,s1>0>4>8"
+  ],
+  "regs_cand": [
+   "107936fe=esi,esi>0x14,esi>0xa,esi>0x18,esi>0x18>4,esi>0x18>8>0,esi>0x18>0x1c,esi>0x18>0>4$",
+   "10793759=esi>0x18"
+  ],
+  "origin": {
+   "ra": "@RewriteAsReal@4=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%",
+   "rp": "@Riscify@4=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%",
+   "gr": "@GetReg@8=s1>0#3,s2,g108b0228>0,s8,g108a9734#8,g108b022c>0,g108a7634#9/xeax",
+   "rm": "@MdmAvoidMOBStalls@4=g10881d70>0>0>4$,g10881d70>0>8>0>0x1c%"
+  }
+ },
+ "opnames": {
+  "24a": "OPILLEGAL",
+  "24b": "OPICONST",
+  "24d": "OPFCONST",
+  "24f": "OPREG",
+  "250": "OPLOCAL",
+  "252": "OPBASED",
+  "253": "OPINDEXED",
+  "254": "OPLOCALSCALED",
+  "255": "OPSCALED",
+  "256": "OPSYMOFF",
+  "258": "OPSEGOFF",
+  "259": "OPEXTERNAL",
+  "25a": "OPINTERNAL",
+  "25b": "OPLABOFF",
+  "25d": "OPFRAMESIZE",
+  "25e": "OPREGSET",
+  "25f": "OPSYMSET",
+  "263": "OPASSIGN",
+  "264": "OPLOAD",
+  "266": "OPCONVERT",
+  "269": "OPPAREN",
+  "26a": "OPENTERLOAD",
+  "26b": "OPEXITSAVE",
+  "26d": "OPHARDINTRIN",
+  "26e": "OPLEA",
+  "271": "OPMBARG",
+  "272": "OPMBASSIGN",
+  "274": "OPRET",
+  "275": "OPPHI",
+  "277": "OPINLINEARGS",
+  "278": "OPADD",
+  "279": "OPSUB",
+  "27a": "OPMUL",
+  "27c": "OPSHL",
+  "27d": "OPAND",
+  "27e": "OPOR",
+  "27f": "OPXOR",
+  "283": "OPSHR",
+  "288": "OPCMP",
+  "28f": "OPSPADJUST",
+  "290": "OPCALL",
+  "291": "OPBRANCH",
+  "292": "OPGOTO",
+  "293": "OPCATCHRET",
+  "294": "OPFINALLYCALL",
+  "296": "OPSCOPEGOTO",
+  "298": "OPONERROR",
+  "299": "OPEXITGOTO",
+  "29b": "OPSWITCH",
+  "29c": "OPSCOPEEXIT",
+  "29d": "OPQUESTION",
+  "29e": "OPINTRINSIC",
+  "29f": "OPTUPLIST",
+  "2a0": "OPASM",
+  "2a1": "OPTRY",
+  "2a4": "OPFINALLYEND",
+  "2ab": "OPSIDEEFFECT",
+  "2ac": "OPSCOPEINDEX",
+  "2ad": "OPPUSHSTATE",
+  "2ae": "OPPOPSTATE",
+  "2af": "OPDTORACTION",
+  "2b1": "OPEHTRY",
+  "2b2": "OPCATCH",
+  "2b3": "OPEHENDTRY",
+  "2b4": "OPEHRET",
+  "2b5": "OPNEWSTATE",
+  "2b7": "OPARGPLACE",
+  "2b9": "OPCORRETHROW",
+  "2bc": "OPCOMOBJECT",
+  "2bf": "OPASSUME",
+  "2c0": "OPASSUMEEXPR",
+  "2c1": "OPPROBE",
+  "2c3": "OPLABEL",
+  "2c4": "OPBLOCK",
+  "2c5": "OPENTRY",
+  "2c6": "OPEXIT",
+  "2c7": "OPSPLITPOINT",
+  "2c8": "OPPROLOGEND",
+  "2c9": "OPEPILOGSTART",
+  "2cb": "OPBLKEND",
+  "2d0": "OPUSERLABEL",
+  "2d1": "OPSEGMENT",
+  "2d3": "OPUSERSTATEMENT",
+  "2d4": "OPDEADCATCHRET",
+  "24c": "OPSCONST",
+  "24e": "OPTEXT",
+  "251": "OPGLOBAL",
+  "257": "OPSYMSEG",
+  "25c": "OPPCREL",
+  "260": "OPARG",
+  "261": "OPOUTARG",
+  "262": "OPMGDCONVERT",
+  "265": "OPSTORE",
+  "267": "OPNOT",
+  "268": "OPNEG",
+  "26c": "OPHASH",
+  "276": "OPRHO",
+  "27b": "OPMULHI",
+  "280": "OPDIV",
+  "281": "OPREM",
+  "282": "OPDIVREM",
+  "289": "OPEQ",
+  "28a": "OPNE",
+  "28b": "OPLT",
+  "28c": "OPGT",
+  "28d": "OPLE",
+  "28e": "OPGE",
+  "295": "OPFINALLYRET",
+  "297": "OPSCOPEEXITGOTO",
+  "29a": "OPLEAVE",
+  "2a2": "OPTRYEND",
+  "2a3": "OPFINALLY",
+  "2a5": "OPEXCEPT",
+  "2a6": "OPEXCEPTEND",
+  "2a7": "OPFILTERSTART",
+  "2a8": "OPFILTER",
+  "2a9": "OPFILTEREND",
+  "2aa": "OPKILLREGS",
+  "2b0": "OPDTOREND",
+  "2b6": "OPSETSTATE",
+  "2b8": "OPCORTHROW",
+  "2ba": "OPEHFINALLY",
+  "2bb": "OPEHFINALLYEND",
+  "2ca": "OPBLKSTART",
+  "2cc": "OPINLINE",
+  "2cd": "OPINTERLOCK",
+  "2ce": "OPALIGNCODE",
+  "2cf": "OPEMPTYBLOCK",
+  "2d2": "OPSTATEMENT"
+ },
+ "opsched": [
+  "1086bb00",
+  "249"
+ ],
+ "regs_cand_xclass": "4000",
+ "regs_events": {
+  "27": [
+   "pop",
+   1,
+   null
+  ],
+  "28": [
+   "out",
+   "x87 stack"
+  ],
+  "29": [
+   "out",
+   "split"
+  ],
+  "30": [
+   "pop",
+   1,
+   "spill (worthless)"
+  ]
+ },
+ "regs_ops": {
+  "enterload": "26a",
+  "last": "249"
+ },
+ "force": {
+  "reg": {
+   "at": "10785e1a",
+   "gr": "s8",
+   "best": [
+    "ebx",
+    "s4"
+   ],
+   "regavail": "108a7b14"
+  },
+  "slot": {
+   "at": "1079d5c5",
+   "nelem": "108a789c",
+   "num2sym": "108a7894",
+   "lod": "108a7890",
+   "colours": "108a788c",
+   "ncolours": "108a7888",
+   "func": "108a9124",
+   "cap": "3c",
+   "flags": "8c",
+   "alloca": "80",
+   "nohome": "46",
+   "cookie": "50",
+   "gscopy": "0",
+   "overlays": "108ac140",
+   "colour": "1079d48d",
+   "nparams": "108a7898",
+   "step": "ecx",
+   "elem": {
+    "at": "1079dacb",
+    "sym": "s2",
+    "ret": "s1",
+    "npar": "ecx"
+   }
+  },
+  "fpreg": {
+   "at": "1071195a",
+   "web": "edi"
+  },
+  "spill": {
+   "at": "10784210",
+   "web": "eax"
+  },
+  "swap": {
+   "at": "107712e9",
+   "tup": "edi"
+  },
+  "sched": {
+   "pick": "107886ce",
+   "region": "1078893e",
+   "ready": "108a8040",
+   "entry": "108a8024",
+   "exit": "108a8020",
+   "lex": "36",
+   "unit": "3a",
+   "fl": "3c",
+   "bad": "10788641",
+   "badkind": "1",
+   "speed": "108a9204",
+   "last": "108a8044",
+   "unitloc": "ebp",
+   "busy": "108a7d8c",
+   "busyloc": "ebx",
+   "busyloc2": "-"
+  },
+  "scratch": {
+   "at": "10794e8a",
+   "tmp": "edx",
+   "leaf": "s9",
+   "regmap": "108a74ec",
+   "regavail": "108a7b14",
+   "conflicts": "108a73c4",
+   "regsym": "108a97a0",
+   "next": "108a7d08",
+   "list": "108a9734"
+  },
+  "flow": {
+   "tail": [
+    "107ac80c",
+    -1,
+    "s1",
+    "s2",
+    "-"
+   ],
+   "walk": [
+    "107ac90f",
+    -1,
+    "s6",
+    "-",
+    "-"
+   ],
+   "size": [
+    "107afab8",
+    -1,
+    "ebp",
+    "edi",
+    "-"
+   ],
+   "copy": [
+    "107ac40a",
+    -1,
+    "esi",
+    "eax",
+    "s4"
+   ],
+   "move": [
+    "1079af16",
+    8,
+    "eax",
+    "s1",
+    "-"
+   ],
+   "jcchead": [
+    "1078ceb5",
+    4,
+    "s1",
+    "-",
+    "-"
+   ],
+   "dohead": [
+    "107ac958",
+    8,
+    "s1",
+    "s2",
+    "-"
+   ],
+   "ftail": [
+    "1079aa64",
+    4,
+    "s1",
+    "-",
+    "-"
+   ],
+   "cross": [
+    "1079adde",
+    4,
+    "s1",
+    "-",
+    "-"
+   ]
+  },
+  "riscify": {
+   "getreg": "10786b9d",
+   "cursor": "108b0228",
+   "list": "108a9734",
+   "count": "108b022c"
+  },
+  "inline": {
+   "top": "1077a716",
+   "sict": "1078e0c2",
+   "icgd": "1078e318",
+   "cc": "1078e157",
+   "cand": "eax",
+   "node": "99",
+   "nfl": "69"
+  }
+ },
+ "absent_functions": [
+  "BuildLiveOnEntryAndExitSets",
+  "FbvSetBit",
+  "FgDFOReorderLoopRecog",
+  "FgDFOReorderLoopRecogEx",
+  "GoptOptimizeInstr",
+  "GoptQuickConstantFoldCompare",
+  "GoptRehashMemRefs",
+  "GrgFreeUnusedImmeds",
+  "LateGlobalOptimize",
+  "LoFinishFinalLower",
+  "MscAvoidStoreForwardStalls",
+  "MscGSMakeProtectedCopy",
+  "MscRVO",
+  "MscRVOProcessFunc",
+  "NColFoldTooCheap",
+  "NColor",
+  "RegSimpleAssignBody",
+  "RemoveSplitGlobregs",
+  "SSGetUnameW",
+  "SsaOptimize",
+  "SsaOptimizeEnd",
+  "StkGSBufferLevel",
+  "SymNewEquiv",
+  "Vectorize",
+  "Vectorize_Finish",
+  "WpaRangeGlobopt",
+  "X87MapGFxToSTx",
+  "dop2_PostCodegenFlowOpts"
+ ]
+}

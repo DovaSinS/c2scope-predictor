@@ -1,0 +1,10 @@
+[project]
+name = "c2scope"
+version = "0.1.0"
+description = "Tracer, register-allocation model and search tools for MSVC c2.dll (13.00.9044, 13.10, 14.00, 15.00, 17.00 x64)"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "capstone==5.0.7",
+    "pefile==2024.8.26",
+]

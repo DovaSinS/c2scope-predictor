@@ -1,0 +1,14 @@
+[package]
+name = "slots"
+version.workspace = true
+edition.workspace = true
+description = "The stack-slot packer replay of tools/c2slots.py (Model, what-if edits) and the search loops of c2slots.py search / slotwant.py"
+
+[dependencies]
+c2core.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+regex.workspace = true
+rayon.workspace = true
+trace.workspace = true
+indexmap.workspace = true

@@ -1,0 +1,28 @@
+﻿[package]
+name = "f4pred"
+version = "0.11.0"
+edition = "2021"
+
+[[bin]]
+name = "f4pred"
+path = "src/main.rs"
+
+[dependencies]
+c2core = { path = "../tools/c2rs/crates/core" }
+symkeys = { path = "../tools/c2rs/crates/symkeys" }
+rasim = { path = "../tools/c2rs/crates/rasim" }
+metrics = { path = "../tools/c2rs/crates/metrics" }
+slots = { path = "../tools/c2rs/crates/slots" }
+sched = { path = "../tools/c2rs/crates/sched" }
+merges = { path = "../tools/c2rs/crates/merges" }
+loadcse = { path = "../tools/c2rs/crates/loadcse" }
+icount = { path = "../tools/c2rs/crates/icount" }
+trace = { path = "../tools/c2rs/crates/trace" }
+ncolsim = { path = "../tools/c2rs/crates/ncolsim" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+indexmap = "2"
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,349 @@
+//! c2sched17.simulate: the x64 scheduler of cl 17.00 (K8 and Atom models, breakable edges), docs/c2/sched17.md
+//! 1.6-1.8, 6.x, 7. A line-by-line port: the ready list's order, its stable sorts and every rule are the Python's.
+
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+/// One issue-probe / predicted_sel entry (the fields simulate reads).
+#[derive(Clone, Debug)]
+pub struct Sel {
+    pub node: Option<i64>,
+    pub lex: i64,
+    pub stat: i64,
+    pub dyn_: Option<i64>,
+    pub succ: Vec<(i64, i64)>,
+    pub op: String,
+    pub u: Option<i64>,
+    pub lat: i64,
+    pub opc: Option<i64>,
+    pub flags: i64,
+    pub dec: Option<Option<i64>>,
+    pub port: Option<i64>,
+    pub thr: Option<i64>,
+}
+
+fn int(v: Option<&Value>) -> Option<i64> {
+    v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)).or_else(|| x.as_bool().map(|b| b as i64)))
+}
+
+impl Sel {
+    pub fn from_value(x: &Value) -> Sel {
+        Sel {
+            node: int(x.get("node")),
+            lex: int(x.get("lex")).unwrap_or(0),
+            stat: int(x.get("static")).unwrap_or(0),
+            dyn_: int(x.get("dyn")),
+            succ: x.get("succ").and_then(|v| v.as_array()).map(|a| a.iter().map(|p| (int(p.get(0)).unwrap_or(0), int(p.get(1)).unwrap_or(0))).collect())
+                .unwrap_or_default(),
+            op: x.get("op").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            u: int(x.get("u")),
+            lat: int(x.get("lat")).unwrap_or(0),
+            opc: int(x.get("opc")),
+            flags: int(x.get("flags")).unwrap_or(0),
+            dec: x.get("dec").map(|v| int(Some(v))),
+            port: int(x.get("port")),
+            thr: int(x.get("thr")),
+        }
+    }
+}
+
+const FUSIBLE: [&str; 7] = ["cmp", "test", "add", "sub", "and", "inc", "dec"];
+
+fn caps(u: i64) -> i64 {
+    match u {
+        0 => 10,
+        1 => 4,
+        2 | 3 | 4 => 5,
+        _ => 10,
+    }
+}
+
+fn atom_caps(u: i64) -> i64 {
+    match u {
+        0 => 1,
+        1 => 5,
+        2 => 1,
+        _ => 0,
+    }
+}
+
+/// c2sched17.atom_can_pair
+pub fn atom_can_pair(pa: i64, pb: i64) -> bool {
+    match pa {
+        0x10 => pb == 0x40 || pb == 0x20,
+        0x20 => pb == 0x40 || pb == 0x10,
+        0x30 => false,
+        _ => pb == 0x40 || pb == 0x10 || pb == 0x20,
+    }
+}
+
+/// Whether simulate can run without the c2.dll tables (dec for K8, port / thr for Atom precomputed).
+pub fn have_tables(sel: &[Sel], atom: bool) -> bool {
+    sel.iter().all(|s| if atom { s.port.is_some() && s.thr.is_some() } else { s.dec.is_some() })
+}
+
+struct Pe {
+    p: i64,
+    kb: i64,
+    live: bool,
+}
+
+/// c2sched17.simulate(region, issue_rate, traced_bonus, breaks, model) -> lexical indices (None: a node is None)
+pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str) -> Option<Vec<i64>> {
+    let atom = model == "atom";
+    let issue_rate = if atom { 2 } else { issue_rate };
+    if sel.is_empty() || sel.iter().any(|s| s.node.is_none()) {
+        return None;
+    }
+    // by = {node: entry} (the last entry of a node wins; the order is the first insertion's)
+    let mut keys: Vec<i64> = vec![];
+    let mut by: HashMap<i64, &Sel> = HashMap::new();
+    for s in sel {
+        let n = s.node.unwrap();
+        if by.insert(n, s).is_none() {
+            keys.push(n);
+        }
+    }
+    let mut npred: HashMap<i64, i64> = keys.iter().map(|&n| (n, 0)).collect();
+    let mut nbreak: HashMap<i64, i64> = keys.iter().map(|&n| (n, 0)).collect();
+    let mut preds: HashMap<i64, Vec<Pe>> = keys.iter().map(|&n| (n, vec![])).collect();
+    for s in sel {
+        for &(to, lat) in &s.succ {
+            if npred.contains_key(&to) {
+                *npred.get_mut(&to).unwrap() += 1;
+                let kb = if breaks { lat >> 16 & 0x1f } else { 0 };
+                *nbreak.get_mut(&to).unwrap() += (kb != 0) as i64;
+                preds.get_mut(&to).unwrap().push(Pe { p: s.node.unwrap(), kb, live: true });
+            }
+        }
+    }
+    let mut est: HashMap<i64, i64> = keys.iter().map(|&n| (n, 0)).collect();
+    let mut dyn_: HashMap<i64, i64> = keys.iter().map(|&n| (n, by[&n].stat)).collect();
+    let port: HashMap<i64, i64> = if atom { keys.iter().map(|&n| (n, by[&n].port.unwrap_or(0))).collect() } else { HashMap::new() };
+    let thr: HashMap<i64, i64> = if atom { keys.iter().map(|&n| (n, by[&n].thr.unwrap_or(0))).collect() } else { HashMap::new() };
+    let dec: HashMap<i64, Option<i64>> = if !atom { keys.iter().map(|&n| (n, by[&n].dec.unwrap_or(None))).collect() } else { HashMap::new() };
+    let mut busy: HashMap<i64, i64> = HashMap::new();
+    let mut ready: Vec<i64> = keys.iter().cloned().filter(|n| npred[n] == nbreak[n]).collect();
+    let mut nlive: HashMap<i64, i64> = keys.iter().map(|&n| (n, by[&n].succ.len() as i64)).collect();
+    let mut extra: HashMap<i64, Vec<(i64, i64)>> = keys.iter().map(|&n| (n, vec![])).collect();
+    let mut lexorder = keys.clone();
+    lexorder.sort_by_key(|n| by[n].lex);
+    let mut issued_set: HashSet<i64> = HashSet::new();
+    let mut out = vec![];
+    let mut cycle: i64 = 0;
+    let jcc: HashSet<i64> = keys.iter().cloned().filter(|n| by[n].op == "_jcc").collect();
+    let can_pair = |port: &HashMap<i64, i64>, a: i64, b: i64| atom_can_pair(port[&a], port[&b]);
+    let mut guard = 0;
+    while !ready.is_empty() && guard < 100000 {
+        guard += 1;
+        let mut issued: Vec<i64> = vec![];
+        let sortkey = |dyn_: &HashMap<i64, i64>, n: &i64| -> (i64, i64) {
+            if traced_bonus { (-by[n].dyn_.unwrap_or(0), by[n].lex) } else { (-dyn_[n], by[n].lex) }
+        };
+        ready.sort_by_key(|n| sortkey(&dyn_, n));
+        if !traced_bonus {
+            if atom {
+                // pairing(cycle)
+                if ready.len() >= 2 {
+                    if let Some(ai) = ready.iter().position(|x| est[x] <= cycle) {
+                        let a = ready[ai];
+                        if port[&a] != 0x30 {
+                            let pa = port[&a];
+                            let mut b: Option<i64> = None;
+                            for &x in &ready[ai + 1..] {
+                                if est[&x] > cycle || !can_pair(&port, a, x) {
+                                    continue;
+                                }
+                                let px = port[&x];
+                                if pa == 0x40 && px == 0x20 {
+                                    if b.is_none() || port[&b.unwrap()] == 0x40 {
+                                        b = Some(x);
+                                    }
+                                    continue;
+                                }
+                                let want = match pa {
+                                    0x40 => 0x10,
+                                    0x10 => 0x20,
+                                    _ => 0x10,
+                                };
+                                if px == want {
+                                    b = Some(x);
+                                    break;
+                                }
+                                if b.is_none() && px == 0x40 {
+                                    b = Some(x);
+                                }
+                            }
+                            if b.is_none() {
+                                b = by[&a].succ.iter().map(|&(to, lat)| (to, lat)).find(|&(to, lat)| {
+                                    npred.get(&to) == Some(&1) && (lat & 0xffff) == 0 && est[&to] <= cycle && can_pair(&port, a, to)
+                                }).map(|(to, _)| to);
+                            }
+                            if let Some(b) = b {
+                                dyn_.insert(a, by[&a].stat + (1 << 25));
+                                dyn_.insert(b, by[&b].stat + (1 << 25));
+                            }
+                        }
+                    }
+                }
+            } else if ready.len() >= 2 {
+                // dynamic(cycle)
+                let snap = ready.clone();
+                for &a in &snap {
+                    dyn_.insert(a, by[&a].stat);
+                    if est[&a] > cycle {
+                        continue;
+                    }
+                    if ["bswap", "rcl", "rcr", "rol", "ror"].contains(&by[&a].op.as_str()) {
+                        dyn_.insert(a, by[&a].stat + (1 << 30));
+                        continue;
+                    }
+                    let mut b = ready.iter().cloned().find(|&x| x != a && est[&x] <= cycle);
+                    if b.is_none() {
+                        b = by[&a].succ.iter().find(|&&(to, lat)| {
+                            npred.get(&to) == Some(&1) && (lat & 0xffff) == 0 && est[&to] <= cycle
+                        }).map(|&(to, _)| to);
+                    }
+                    let b = match b {
+                        Some(b) => b,
+                        None => continue,
+                    };
+                    if (dec[&a] == Some(3)) != (dec[&b] == Some(3)) {
+                        continue;
+                    }
+                    dyn_.insert(a, by[&a].stat + 8);
+                    dyn_.insert(b, by[&b].stat + 8);
+                }
+            }
+        }
+        for slot in 0..issue_rate {
+            ready.sort_by_key(|n| sortkey(&dyn_, n));
+            let mut pick: Option<(i64, i64)> = None;
+            for &n in &ready {
+                let s = by[&n];
+                let u = s.u.filter(|&u| u != 0).unwrap_or(0);
+                let bu = *busy.get(&u).unwrap_or(&0);
+                let d = bu.max(0);
+                let full = if atom {
+                    // atom_unit_busy
+                    let av = |k: i64| *busy.get(&k).unwrap_or(&0) < atom_caps(k);
+                    if !av(u) {
+                        true
+                    } else if u == 0 {
+                        if *busy.get(&1).unwrap_or(&0) > 0 || (!av(2) && s.lat > 1) {
+                            true
+                        } else {
+                            slot != 0 && !can_pair(&port, issued[0], n)
+                        }
+                    } else if !(av(0) && av(if u == 1 { 2 } else { 1 })) {
+                        true
+                    } else {
+                        slot != 0 && !can_pair(&port, issued[0], n)
+                    }
+                } else {
+                    bu >= caps(u)
+                };
+                if full {
+                    continue;
+                }
+                // held(n)
+                if !atom && FUSIBLE.contains(&s.op.as_str()) && s.succ.len() == 1 {
+                    let to = s.succ[0].0;
+                    if jcc.contains(&to) && *npred.get(&to).unwrap_or(&0) != 1 {
+                        continue;
+                    }
+                }
+                // waits(n, cycle)
+                if breaks && preds[&n].iter().any(|pe| pe.live && pe.kb >= 0x10 && !issued_set.contains(&pe.p)
+                    && npred[&pe.p] == nbreak[&pe.p] && est[&pe.p] <= cycle + 1)
+                {
+                    continue;
+                }
+                if est[&n] > cycle + d {
+                    continue;
+                }
+                pick = Some((n, d));
+                break;
+            }
+            let (n, d) = match pick {
+                Some(p) => p,
+                None => break,
+            };
+            let pos = ready.iter().position(|&x| x == n).unwrap();
+            ready.remove(pos);
+            out.push(by[&n].lex);
+            issued.push(n);
+            issued_set.insert(n);
+            if breaks && npred[&n] > 0 {
+                let mut k = 0;
+                while k < preds[&n].len() {
+                    let (live, p0, kb) = {
+                        let pe = &preds[&n][k];
+                        (pe.live, pe.p, pe.kb)
+                    };
+                    if live && !issued_set.contains(&p0) {
+                        preds.get_mut(&n).unwrap()[k].live = false;
+                        *npred.get_mut(&n).unwrap() -= 1;
+                        *nbreak.get_mut(&n).unwrap() -= (kb != 0) as i64;
+                        let p = p0;
+                        *nlive.get_mut(&p).unwrap() -= 1;
+                        if nlive[&p] == 0 {
+                            let lp = by[&p].lex;
+                            let cp = lexorder.iter().cloned().find(|m| by[m].lex > lp && by[m].flags & 0x20 != 0);
+                            if let Some(cp) = cp {
+                                extra.get_mut(&p).unwrap().push((cp, 0));
+                                *npred.get_mut(&cp).unwrap() += 1;
+                                preds.get_mut(&cp).unwrap().push(Pe { p, kb: 0, live: true });
+                                *nlive.get_mut(&p).unwrap() += 1;
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            let mut succs: Vec<(i64, i64)> = by[&n].succ.clone();
+            succs.extend(extra[&n].iter().cloned());
+            for (to, lat) in succs {
+                if !npred.contains_key(&to) {
+                    continue;
+                }
+                let pi = match preds[&to].iter().position(|x| x.p == n && x.live) {
+                    Some(i) => i,
+                    None => continue,
+                };
+                let kb = preds[&to][pi].kb;
+                preds.get_mut(&to).unwrap()[pi].live = false;
+                let e = est.get_mut(&to).unwrap();
+                *e = (*e).max((lat & 0xffff) + d + cycle);
+                let was = npred[&to] == nbreak[&to];
+                if kb != 0 {
+                    *nbreak.get_mut(&to).unwrap() -= 1;
+                }
+                *npred.get_mut(&to).unwrap() -= 1;
+                if !was && npred[&to] == nbreak[&to] {
+                    ready.push(to);
+                }
+            }
+        }
+        for &n in &issued {
+            let s = by[&n];
+            let u = s.u.filter(|&u| u != 0).unwrap_or(0);
+            if atom {
+                if let Some(o) = s.opc {
+                    if 0 < o && o < 0x4f5 {
+                        let b = (*busy.get(&u).unwrap_or(&0)).max(thr[&n]);
+                        busy.insert(u, b);
+                    }
+                }
+                continue;
+            }
+            let b = (*busy.get(&u).unwrap_or(&0)).max(0) + s.lat;
+            busy.insert(u, b);
+        }
+        cycle += 1;
+        for v in busy.values_mut() {
+            *v -= 1;
+        }
+    }
+    Some(out)
+}

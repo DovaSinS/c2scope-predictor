@@ -1,0 +1,18 @@
+[package]
+name = "c2force"
+version.workspace = true
+edition.workspace = true
+description = "tools/c2force.py: compiles with c2's choices forced from a directive file, as an oracle (agent N, wave 3)"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+metrics.workspace = true
+ncolsim.workspace = true
+slots.workspace = true
+lift2il.workspace = true
+lift64.workspace = true
+il2c.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true

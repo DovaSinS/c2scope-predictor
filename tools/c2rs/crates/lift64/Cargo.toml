@@ -1,0 +1,13 @@
+[package]
+name = "lift64"
+version.workspace = true
+edition.workspace = true
+description = "lift2il64 (x64 machine code -> IL -> C++), regfix64, ehlocal64, ehobj64, tidy64, tidycheck64"
+
+[dependencies]
+c2core.workspace = true
+eh64.workspace = true
+metrics.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "il2c_od"
+version.workspace = true
+edition.workspace = true
+description = "il2c_od: the /Od shape of lifted C++ (tools/il2c_od.py)"
+
+[dependencies]
+c2core.workspace = true
+regex.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "degoto"
+version.workspace = true
+edition.workspace = true
+description = "degoto: lifted C++ without goto (tools/degoto.py)"
+
+[dependencies]
+regex.workspace = true
